@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "cad_workbench"
+version = "0.4.5"
+name = "CAD Workbench"
+tagline = "Solid modeling and STEP exchange inside Blender"
+maintainer = "CAD Workbench contributors"
+type = "add-on"
+blender_version_min = "5.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+platforms = ["windows-x64"]
+
+[permissions]
+files = "Read and write STEP files and exchange CAD geometry locally"

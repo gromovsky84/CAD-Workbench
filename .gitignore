@@ -1,0 +1,17 @@
+# Bundled Python + OCP runtime (≈190 MB), unpacked from a release ZIP; see CLAUDE.md
+/vendor/
+# Build and test outputs
+/dist/
+tests/out/
+__pycache__/
+*.pyc
+# Old release ZIPs and legacy snapshots kept for reference only
+*.zip
+/.cad-wheels/
+/cad_workbench/
+/CAD-Workbench-0.8.0-windows-x64/
+# Local notes for the AI assistant (not published)
+/CLAUDE.md
+
+# Local test scenes
+/Blender scenes/

@@ -1,0 +1,966 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Direct BRep operations with viewport handles and editable history."""
+
+import json
+import math
+import subprocess
+import time
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from mathutils import Vector
+
+from . import (
+    ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY, BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, PRIMITIVE_KEY, SURFACE_KEY, apply_solid,
+    drag_resolution, hide_history_source, millimeters_per_unit, rebuild_history, run_engine,
+    solid_payload, start_engine_request,
+)
+from . import cad_interaction, chamfers, direct, operation_preview, sketch_editor, viewport
+from . import viewport_dialog
+
+
+FEATURE_KEY = "cad_workbench_direct_feature"
+FEATURES = {
+    "FILLET": ("Fillet Edge", "Radius (mm)", "edge"),
+    "PUSH_FACE": ("Push Face", "Distance (mm)", "face"),
+    "CHAMFER": ("Chamfer Edge", "Distance (mm)", "edge"),
+}
+FILLET_PROFILES = (
+    ("ROUND", "Round", "Constant circular radius across the selected edges"),
+    ("VARIABLE", "Variable", "Vary the circular radius from one end of an open edge to the other"),
+    ("CONIC", "Conic", "Tangent conic cross-section with adjustable tension"),
+    ("G2", "G2", "Curvature-continuous cross-section with adjustable tension"),
+    ("CHORDAL", "Chordal", "Circular section sized by the chord between its two contact points"),
+)
+TENSION_PROFILES = {"CONIC", "G2"}
+SHEET_FILLET_PROFILES = {"ROUND", "VARIABLE"}
+MERGE_FLUSH_TOOLTIP = "Join neighboring faces when the push makes their surfaces level within 0.005 mm"
+ENGINE_RESTART_SECONDS = 0.8
+ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+_review_previews = {}
+
+
+class CADWORKBENCH_PG_fillet_options(bpy.types.PropertyGroup):
+    profile: EnumProperty(name="Profile", items=FILLET_PROFILES)
+    tension: FloatProperty(name="Tension", description="Change the shape between the two contact edges",
+                           default=0.5, min=0.0, max=1.0, precision=2)
+    end_radius: FloatProperty(name="End Radius (mm)", default=2.0, min=0.001, precision=3)
+    clamp_size: BoolProperty(name="Clamp Size", description=chamfers.CLAMP_TOOLTIP)
+    overdrive: BoolProperty(name="Overdrive", description=chamfers.OVERDRIVE_TOOLTIP)
+
+
+def default_fillet_profile(obj, profile):
+    if obj.get(SURFACE_KEY) and profile not in SHEET_FILLET_PROFILES:
+        return "ROUND"
+    return profile
+
+
+def draw_fillet_options(layout, context, feature):
+    if feature not in {"FILLET", "EDIT_FILLET"}:
+        return
+    panel = layout.box()
+    panel.label(text="Fillet", icon="MOD_BEVEL")
+    options = context.scene.cad_workbench_fillet_options
+    panel.prop(options, "clamp_size")
+    panel.prop(options, "overdrive")
+    if feature == "FILLET":
+        selection = context.window_manager.cad_workbench_selection
+        if len(selection.edge_indices) > 1:
+            panel.label(text="Round · Edge set")
+        else:
+            panel.prop(options, "profile")
+            profile = default_fillet_profile(context.active_object, options.profile)
+            if profile != options.profile:
+                panel.label(text="Open sheets use Round or Variable", icon="INFO")
+            if profile in TENSION_PROFILES:
+                panel.prop(options, "tension", slider=True)
+            if profile == "VARIABLE":
+                panel.prop(options, "end_radius")
+    button = panel.operator("cad_workbench.direct_feature", text="Fillet Settings", icon="PREFERENCES")
+    button.kind = "FILLET"
+    button.edit_selected = feature == "EDIT_FILLET"
+
+
+def settings_for(obj):
+    return json.loads(obj[FEATURE_KEY])
+
+
+def union_context(context, source, pending, updated_settings):
+    original = source
+    earlier = []
+    seen = set()
+    while original is not None and FEATURE_KEY in original and original not in seen:
+        seen.add(original)
+        if pending.get(original, {}).get("removed_step"):
+            original = original.cad_workbench_operand_a
+            continue
+        updated = updated_settings.get(original)
+        settings = updated[1] if updated is not None else settings_for(original)
+        previous = original.cad_workbench_operand_a
+        if settings["kind"] != "FILLET" or previous is None or BREP_KEY not in previous:
+            return None
+        if settings["distance"] > 0:
+            if settings.get("profile", "ROUND") != "ROUND" or settings.get("trim_intersections"):
+                return None
+            earlier.append({**settings, "source": pending.get(previous, {}).get("brep", previous[BREP_KEY])})
+        original = previous
+    if original is None or pending.get(original, {}).get("boolean_kind", original.get(BOOLEAN_KEY)) != "FUSE":
+        return None
+    operands = original.cad_workbench_operand_a, original.cad_workbench_operand_b
+    if any(obj is None or BREP_KEY not in obj for obj in operands):
+        return None
+    payload = []
+    for obj in operands:
+        operand = solid_payload(context, obj, pending[obj]["brep"] if obj in pending else None)
+        operand["cylinder"] = obj.get(PRIMITIVE_KEY) == "CYLINDER"
+        payload.append(operand)
+    data = {"operands": payload}
+    if earlier:
+        data["base"] = pending.get(original, {}).get("brep", original[BREP_KEY])
+        data["earlier"] = earlier[::-1]
+    return data
+
+
+def feature_request(source, settings, pending=None):
+    result = (pending or {}).get(source)
+    kind = settings["kind"]
+    if source is None or not source.get(BREP_KEY):
+        raise ValueError("The CAD feature source is missing.")
+    if kind == "PUSH_FACE" and (not result["solid"] if result is not None else source.get(SURFACE_KEY)):
+        raise ValueError("Select a movable face of a solid CAD body.")
+    parameter = FEATURES[kind][2]
+    request = {"action": kind, "brep": result["brep"] if result is not None else source[BREP_KEY],
+               parameter: settings[parameter], "distance": settings["distance"]}
+    if kind in {"FILLET", "CHAMFER"} and settings.get("edges"):
+        request["edges"] = settings["edges"]
+    if kind == "PUSH_FACE":
+        request["merge_flush"] = settings.get("merge_flush", True)
+        if settings.get("faces"):
+            request["faces"] = settings["faces"]
+        junctions = result.get("junction_edges", ()) if result is not None else json.loads(source.get(JUNCTIONS_KEY, "[]"))
+        if junctions:
+            request["junction_edges"] = junctions
+    if kind == "FILLET":
+        request["profile"] = settings.get("profile", "ROUND")
+        request["tension"] = settings.get("tension", 0.5)
+        made_by = (result or {}).get("boolean_kind", source.get(BOOLEAN_KEY) or source.get(ACCEPTED_BOOLEAN_KEY))
+        if request["profile"] == "ROUND" and made_by == "CUT":
+            request["simplify_cut"] = True
+        if request["profile"] == "VARIABLE":
+            request["end_radius"] = settings["end_radius"]
+        if settings.get("trim_intersections"):
+            request["trim_intersections"] = True
+    if kind in {"FILLET", "CHAMFER"} and settings.get("overdrive") and request.get("profile", "ROUND") == "ROUND":
+        request["overdrive"] = True
+    return request
+
+
+def modeling_request(context, source, settings, pending=None, *, updated_settings=None):
+    request = feature_request(source, settings, pending)
+    if request.get("profile") == "ROUND":
+        union = union_context(context, source, pending or {}, updated_settings or {})
+        if union is not None:
+            request["union"] = union
+    return request
+
+
+def build_feature(context, source, settings, pending=None, *, updated_settings=None, moving=False, clamp_size=False):
+    request = modeling_request(context, source, settings, pending, updated_settings=updated_settings)
+    if moving and request.get("profile") == "ROUND":
+        request["trim_intersections"] = True
+    if settings["kind"] == "FILLET" and settings["distance"] == 0:
+        stored = (pending or {}).get(source)
+        result = stored if stored is not None else run_engine(context, {"action": "PREVIEW", "brep": request["brep"]})
+        solid = result.get("solid", bool(result.get("solid_count")))
+        restored = {**result, "brep": request["brep"], "solid": solid, "fillet_faces": []}
+        restored.pop("trimmed_fillet", None)
+        if JUNCTIONS_KEY in source and "junction_edges" not in restored:
+            restored["junction_edges"] = json.loads(source[JUNCTIONS_KEY])
+        return restored
+    return run_engine(context, chamfers.clamp_request(request, clamp_size))
+
+
+def detect_legacy_faces(context, obj):
+    if FEATURE_KEY not in obj or FILLET_FACES_KEY in obj:
+        return
+    settings = settings_for(obj)
+    if settings["kind"] != "FILLET":
+        return
+    model = viewport.geometry(context, obj)
+    if model is None or model.fillet_faces is not None:
+        return
+    model.fillet_faces = set()
+    try:
+        result = build_feature(context, obj.cad_workbench_operand_a, settings)
+    except ERRORS:
+        return
+    if result["brep"] == obj[BREP_KEY]:
+        model.fillet_faces = set(result["fillet_faces"])
+    else:
+        scale = millimeters_per_unit(context.scene)
+        if (model.faces == result["face_indices"] and model.triangles == result["triangles"]
+                and len(model.vertices) == len(result["vertices"])
+                and all((point - Vector(sample) / scale).length < 1e-7
+                        for point, sample in zip(model.vertices, result["vertices"]))):
+            model.fillet_faces = set(result["fillet_faces"])
+    if model.fillet_faces:
+        obj[FILLET_FACES_KEY] = json.dumps(sorted(model.fillet_faces))
+
+
+def selected_feature(context):
+    obj = context.active_object
+    if not cad_interaction.is_body(obj) or sketch_editor.session(context) is not None:
+        return None
+    selection = context.window_manager.cad_workbench_selection
+    if selection.body != obj or not selection.index or not obj.select_get():
+        return None
+    model = viewport.geometry(context, obj)
+    if model is None:
+        return None
+    if selection.edge_indices and model.fillet_edges.issuperset(selection.edge_indices):
+        return "FILLET"
+    if len(selection.face_indices) > 1:
+        if (not obj.get(SURFACE_KEY) and model.solid_count == 1
+                and all(1 <= face <= len(model.types) and model.types[face - 1] == "Plane"
+                        for face in selection.face_indices)):
+            return "PUSH_FACE"
+        return None
+    if selection.single_face:
+        if model.fillet_faces and selection.index in model.fillet_faces and FEATURE_KEY in obj:
+            return "EDIT_FILLET"
+        if obj.get(SURFACE_KEY):
+            return None
+        if direct.selected_cylinder_face(context) is not None:
+            return None
+        if model.cylinder and model.cylinder["face"] == selection.index:
+            return "PUSH_FACE"
+        if model.solid_count == 1 and selection.index <= len(model.types) and model.types[selection.index - 1] == "Plane":
+            return "PUSH_FACE"
+    return None
+
+
+def handle_pose(context, kind):
+    obj = context.active_object
+    selection = context.window_manager.cad_workbench_selection
+    point = obj.matrix_world @ Vector(selection.point)
+    axis = obj.matrix_world.to_3x3() @ Vector(selection.axis)
+    rotation = context.region_data.view_rotation
+    eye = rotation @ Vector((0, 0, 1))
+    up = rotation @ Vector((0, 1, 0))
+    if kind == "PUSH_FACE":
+        cylinder = viewport.geometry(context, obj).cylinder
+        if cylinder and cylinder["face"] == selection.index:
+            scale = millimeters_per_unit(context.scene)
+            base = Vector(cylinder["base"]) / scale
+            direction = Vector(cylinder["axis"])
+            local = Vector(selection.point)
+            center = base + direction * (local - base).dot(direction)
+            radial = (local - center).normalized() * (cylinder["radius"] / scale)
+            return direct.radial_handle(context, obj, center, direction, radial)
+    if kind == "FILLET":
+        tangent = axis.normalized()
+        model = viewport.geometry(context, obj)
+        inverse_transpose = obj.matrix_world.to_3x3().inverted_safe().transposed()
+        normals = model.blend_normal(selection.index, Vector(selection.point))
+        axis = sum(((inverse_transpose @ normal).normalized() for normal in normals), Vector((0, 0, 0)))
+        axis -= tangent * axis.dot(tangent)
+        if axis.length_squared < 1e-8:
+            axis = tangent.orthogonal()
+        axis.normalize()
+    elif kind == "EDIT_FILLET":
+        # Point along the fillet face's normal under the handle; straight up only when it faces the camera.
+        normal = axis.normalized() if axis.length_squared > 1e-12 else up
+        axis = up if abs(normal.dot(eye)) > 0.998 else normal
+    elif abs(axis.normalized().dot(eye)) > 0.998:
+        # In a head-on view, dragging up increases the offset along the exact normal.
+        axis = up * axis.length
+    return point, axis
+
+
+class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
+    bl_idname = "cad_workbench.direct_feature"
+    bl_label = "CAD Direct Operation"
+    bl_description = "Set the size of the selected CAD feature"
+    bl_options = {"UNDO"}
+
+    kind: EnumProperty(items=[(key, label, "") for key, (label, _, _) in FEATURES.items()])
+    target: StringProperty(options={"HIDDEN"})
+    source: StringProperty(options={"HIDDEN"})
+    element: IntProperty(default=0, options={"HIDDEN"})
+    edge_set: StringProperty(options={"HIDDEN"})
+    face_set: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    distance: FloatProperty(default=1, precision=3)
+    profile: EnumProperty(name="Profile", items=FILLET_PROFILES, options={"SKIP_SAVE"})
+    tension: FloatProperty(name="Tension", description="Change the shape between the two contact edges",
+                           default=0.5, min=0.0, max=1.0, precision=2, options={"SKIP_SAVE"})
+    end_radius: FloatProperty(name="End Radius (mm)", default=2.0, min=0.001, precision=3, options={"SKIP_SAVE"})
+    clamp_size: BoolProperty(name="Clamp Size", description=chamfers.CLAMP_TOOLTIP, options={"SKIP_SAVE"})
+    overdrive: BoolProperty(name="Overdrive", description=chamfers.OVERDRIVE_TOOLTIP, options={"SKIP_SAVE"})
+    merge_flush: BoolProperty(name="Merge Flush Faces", default=True, description=MERGE_FLUSH_TOOLTIP,
+                              options={"SKIP_SAVE"})
+    drag: BoolProperty(options={"HIDDEN"})
+    edit_selected: BoolProperty(options={"HIDDEN"})
+    review: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.kind == "CHAMFER":
+            return "Set an equal-distance chamfer on the selected edges"
+        if properties.kind != "FILLET":
+            return "Offset selected faces along their normals. Hold Ctrl to snap" if properties.drag else "Set the face offset"
+        if not properties.drag:
+            return "Set the fillet profile, size and tension with a preview"
+        if properties.edit_selected:
+            return "Drag to resize the fillet. Reduce it to zero to restore the original edge"
+        return "Drag outward for Fillet or inward for Chamfer. Esc cancels"
+
+    def dragging_chamfer(self):
+        return self.kind == "FILLET" and self.drag and not self.edit_selected and not self.target and self.distance < 0
+
+    def drag_label(self):
+        if self.dragging_chamfer():
+            return "Chamfer Edge"
+        return "Resize Fillet" if self.edit_selected else FEATURES[self.kind][0]
+
+    def settings(self, amount=None):
+        distance = self.distance if amount is None else amount
+        settings = {"kind": self.kind, FEATURES[self.kind][2]: self.element, "distance": distance}
+        if self.kind == "PUSH_FACE":
+            if self.face_set:
+                settings["faces"] = json.loads(self.face_set)
+            if not self.merge_flush:
+                settings["merge_flush"] = False
+        if self.kind in {"FILLET", "CHAMFER"}:
+            if self.edge_set:
+                settings["edges"] = json.loads(self.edge_set)
+            if self.overdrive and (self.kind == "CHAMFER" or self.profile == "ROUND" or self.dragging_chamfer()):
+                settings["overdrive"] = True
+            if self.dragging_chamfer():
+                return {**settings, "kind": "CHAMFER", "distance": abs(distance)}
+        if self.kind == "FILLET":
+            if self.profile != "ROUND":
+                settings["profile"] = self.profile
+                if self.profile == "VARIABLE":
+                    settings["end_radius"] = self.end_radius
+                if self.profile in TENSION_PROFILES:
+                    settings["tension"] = self.tension
+            elif getattr(self, "trim_intersections", False):
+                settings["trim_intersections"] = True
+        return settings
+
+    def invoke(self, context, event):
+        from . import cad_ui
+
+        if self.drag and cad_interaction.body_double_click(context, event, event.shift):
+            return bpy.ops.cad_workbench.select_topology("INVOKE_DEFAULT", extend=event.shift, body_click=True)
+        if self.drag and self.kind == "FILLET" and (event.shift or event.alt):
+            return bpy.ops.cad_workbench.select_topology("INVOKE_DEFAULT", extend=event.shift, loop=event.alt)
+        if not self.properties.is_property_set("clamp_size"):
+            self.clamp_size = context.scene.cad_workbench_fillet_options.clamp_size
+        if not self.properties.is_property_set("overdrive"):
+            self.overdrive = context.scene.cad_workbench_fillet_options.overdrive
+        handoff = self.take_over_review(context) if self.drag else None
+        if self.edit_selected:
+            if selected_feature(context) != "EDIT_FILLET":
+                return {"CANCELLED"}
+            self.target = context.active_object.name
+        elif self.drag:
+            self.target = ""
+        if self.target:
+            obj = bpy.data.objects.get(self.target)
+            if obj is None or FEATURE_KEY not in obj:
+                return {"CANCELLED"}
+            settings = settings_for(obj)
+            self.kind = settings["kind"]
+            self.element = settings[FEATURES[self.kind][2]]
+            if not self.review:
+                self.distance = settings["distance"]
+            self.edge_set = json.dumps(settings["edges"]) if settings.get("edges") else ""
+            self.face_set = json.dumps(settings["faces"]) if settings.get("faces") else ""
+            if not self.properties.is_property_set("merge_flush"):
+                self.merge_flush = settings.get("merge_flush", True)
+            self.profile = settings.get("profile", "ROUND")
+            self.tension = settings.get("tension", 0.5)
+            self.end_radius = settings.get("end_radius", 2.0)
+            self.trim_intersections = settings.get("trim_intersections", False)
+            self.overdrive = settings.get("overdrive", False)
+        else:
+            selected_kind = "FILLET" if self.kind == "CHAMFER" else self.kind
+            if selected_feature(context) != selected_kind:
+                self.report({"INFO"}, "Select an edge shared by two faces or a movable face of a solid.")
+                return {"CANCELLED"}
+            self.source = context.active_object.name
+            selection = context.window_manager.cad_workbench_selection
+            self.element = selection.index
+            self.edge_set = json.dumps(selection.edge_indices) if len(selection.edge_indices) > 1 else ""
+            self.face_set = json.dumps(selection.face_indices) if len(selection.face_indices) > 1 else ""
+            if self.kind in {"FILLET", "CHAMFER"} and not self.edge_set:
+                options = context.scene.cad_workbench_fillet_options
+                if not self.properties.is_property_set("profile"):
+                    self.profile = default_fillet_profile(context.active_object, options.profile)
+                if not self.properties.is_property_set("tension"):
+                    self.tension = options.tension
+                if not self.properties.is_property_set("end_radius"):
+                    self.end_radius = options.end_radius
+        label = "Resize Fillet" if self.edit_selected else FEATURES[self.kind][0]
+        if not self.drag:
+            if operation_preview.available(context):
+                self.dialog_object = obj if self.target else context.active_object
+                self.dialog_source = self.dialog_object.cad_workbench_operand_a if self.target else self.dialog_object
+                self.dialog_snapshot, self.dialog_result, self.dialog_error = _review_previews.get(
+                    context.area.as_pointer(), (None, None, ""),
+                ) if self.review else (None, None, "")
+                self.dialog_preview = operation_preview.OperationPreview(
+                    context, replace=(self.dialog_object,), matrix=self.dialog_object.matrix_world,
+                )
+                request = self.dialog_request(context)
+                if self.dialog_result is not None:
+                    self.dialog_preview.request = self.dialog_preview.completed = request
+                    self.dialog_preview.result = self.dialog_result
+                    self.dialog_preview.show(self.dialog_result)
+                else:
+                    self.check(context)
+            return (viewport_dialog.start(self, context, label)
+                    or context.window_manager.invoke_props_dialog(self, title=label))
+
+        point, axis = handle_pose(context, "EDIT_FILLET" if self.edit_selected else self.kind)
+        scale = millimeters_per_unit(context.scene)
+        start = location_3d_to_region_2d(context.region, context.region_data, point)
+        end = location_3d_to_region_2d(context.region, context.region_data, point + axis / scale)
+        delta = end - start if end is not None and start is not None else Vector((0, 0))
+        if self.kind == "FILLET" and start is not None:
+            # Keep radius sensitivity stable when the actual 3D axis points towards the camera.
+            up = context.region_data.view_rotation @ Vector((0, 1, 0))
+            end = location_3d_to_region_2d(context.region, context.region_data, point + up / scale)
+            if end is not None:
+                upright = end - start
+                if upright.length_squared > 1e-8:
+                    direction = upright if delta.length < 0.1 * upright.length else delta
+                    delta = direction.normalized() * upright.length
+        if delta.length_squared < 1e-6:
+            return {"CANCELLED"}
+        self.screen_to_mm = delta / delta.length_squared
+        self.mouse_start = Vector((event.mouse_x, event.mouse_y))
+        self.start_distance = handoff if handoff is not None else self.distance if self.edit_selected else 0.0
+        self.distance = self.start_distance
+        self.typed = ""
+        self.preview_amount = None
+        self.preview_result = None
+        self.last_attempt = self.start_distance
+        self.preview_error = ""
+        self.preview_status = None
+        self.clamp_limits = {}
+        self.last_valid_sizes = {}
+        self.job = None
+        self.job_amount = None
+        self.preview_source = context.active_object
+        self.model_source = self.preview_source.cad_workbench_operand_a if self.edit_selected else self.preview_source
+        if self.model_source is None or BREP_KEY not in self.model_source:
+            return {"CANCELLED"}
+        self.source_brep = self.model_source[BREP_KEY]
+        self.snap_origin = self.snap_axis = None
+        self.snap_pointer = None
+        if self.kind == "PUSH_FACE" and viewport.geometry(context, self.model_source).types[self.element - 1] == "Plane":
+            from . import snapping
+
+            selection = context.window_manager.cad_workbench_selection
+            self.snap_axis, self.snap_unit = snapping.face_snap_axis(
+                self.model_source.matrix_world, Vector(selection.axis), scale,
+            )
+            self.snap_origin = point
+        self.awaiting_confirmation = False
+        self.review_drag = False
+        # Previews while dragging are meshed coarser; the released size gets the scene's mesh (refine_preview).
+        self.drag_mesh = drag_resolution(context)
+        interval = 1 / 60
+        self.timer = context.window_manager.event_timer_add(interval, window=context.window)
+        cad_ui.set_active_tool(context, label)
+        context.area.header_text_set(f"{label}   {self.distance:.3f} mm")
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def take_over_review(self, context):
+        """A drag on the arrow while this body's settings panel is still open: close that panel and go on from
+        its size and options. Returns the size the drag starts from, or None when no such panel is open."""
+        for panel in list(viewport_dialog._open_panels):
+            old = panel.operator
+            try:
+                if (panel.area != context.area or not isinstance(old, CADWORKBENCH_OT_direct_feature)
+                        or old.drag or getattr(old, "dialog_object", None) != context.active_object):
+                    continue
+            except ReferenceError:
+                continue
+            if self.kind != "FILLET" and old.kind != self.kind:
+                continue
+            start = -old.distance if old.kind == "CHAMFER" and self.kind == "FILLET" else old.distance
+            if self.kind == "FILLET" and old.kind == "FILLET":
+                self.profile, self.tension, self.end_radius = old.profile, old.tension, old.end_radius
+            self.clamp_size, self.overdrive = old.clamp_size, old.overdrive
+            old.superseded = True
+            panel.cancel(context)
+            return start
+        return None
+
+    def can_switch_shape(self):
+        # A new edge feature can turn into the other kind; a History step keeps its kind.
+        return self.kind in {"FILLET", "CHAMFER"} and not self.target and not self.drag
+
+    def draw(self, context):
+        size_label = FEATURES[self.kind][1]
+        if self.kind == "PUSH_FACE" and self.face_set:
+            viewport_dialog.note(self.layout, f"{len(json.loads(self.face_set))} faces selected", icon="FACESEL")
+        if self.kind in {"FILLET", "CHAMFER"}:
+            viewport_dialog.note(self.layout, chamfers.edges_caption(self.edge_set), icon="EDGESEL")
+        if self.can_switch_shape():
+            shape = self.layout.row(align=True)
+            shape.prop_enum(self, "kind", "FILLET", text="Fillet")
+            shape.prop_enum(self, "kind", "CHAMFER", text="Chamfer")
+        if self.kind == "FILLET":
+            profiles = self.layout.row(align=True)
+            profiles.enabled = not self.edge_set
+            profiles.prop(self, "profile")
+            if self.profile in TENSION_PROFILES:
+                size_label = "Setback (mm)"
+            elif self.profile == "CHORDAL":
+                size_label = "Chord Width (mm)"
+            elif self.profile == "VARIABLE":
+                size_label = "Start Radius (mm)"
+        self.layout.prop(self, "distance", text=size_label)
+        if self.kind == "PUSH_FACE":
+            self.layout.prop(self, "merge_flush")
+        if self.kind == "FILLET" and self.profile in TENSION_PROFILES:
+            self.layout.prop(self, "tension", slider=True)
+        if self.kind == "FILLET" and self.profile == "VARIABLE":
+            self.layout.prop(self, "end_radius")
+        preview = getattr(self, "dialog_preview", None)
+        if (self.kind == "PUSH_FACE" and preview is not None
+                and preview.request == preview.completed and preview.result is not None
+                and "aligned_distance" in preview.result):
+            self.layout.label(text=f"Merged at {preview.result['aligned_distance']:.3f} mm", icon="INFO")
+        if self.kind in {"FILLET", "CHAMFER"}:
+            self.layout.prop(self, "clamp_size")
+            if self.kind == "CHAMFER" or self.profile == "ROUND":
+                self.layout.prop(self, "overdrive")
+            chamfers.draw_size_limit(self.layout, preview)
+        if error := (preview.error if preview is not None else getattr(self, "dialog_error", "")):
+            message = self.layout.row()
+            message.alert = True
+            message.label(text=error, icon="ERROR")
+
+    def dialog_request(self, context):
+        source = self.dialog_source
+        if source is None or self.dialog_object.hide_get():
+            return None
+        if self.kind == "FILLET" and self.distance == 0 and self.target:
+            return viewport.preview_request(source)
+        if self.distance > 0 or (self.kind == "PUSH_FACE" and self.distance < 0):
+            return self.feature_request(context, source, self.settings())
+        return None
+
+    def feature_request(self, context, source, settings, seed=0.0):
+        request = modeling_request(context, source, settings)
+        return chamfers.clamp_request(request, self.clamp_size and settings["kind"] in {"FILLET", "CHAMFER"}, seed)
+
+    def check(self, context):
+        if (panel := getattr(self, "viewport_panel", None)) is not None and self.kind in {"FILLET", "CHAMFER"}:
+            panel.title = "Resize Fillet" if self.edit_selected else FEATURES[self.kind][0]
+        if preview := getattr(self, "dialog_preview", None):
+            try:
+                preview.queue(self.dialog_request(context))
+            except ERRORS as error:
+                preview.queue(None)
+                preview.error = str(error)
+        return True
+
+    def clear_dialog_preview(self, context):
+        if preview := getattr(self, "dialog_preview", None):
+            preview.close()
+
+    def drag_size(self):
+        sign = -1 if self.distance < 0 else 1
+        if self.clamp_size and sign in self.clamp_limits:
+            return sign * min(abs(self.distance), self.clamp_limits[sign]["applied_distance"])
+        return self.distance
+
+    def update_preview(self, context, *, queue=True):
+        from . import cad_ui
+
+        obj = self.preview_source
+        refreshed = False
+        if self.job is not None and self.job.ready():
+            self.job_seconds = time.monotonic() - self.job.started
+            try:
+                result = self.job.result()
+                applied = result.get("applied_distance")
+                self.preview_amount = math.copysign(applied, self.job_amount) if applied is not None else self.job_amount
+                self.preview_result = result
+                if applied is not None:
+                    sign = -1 if self.job_amount < 0 else 1
+                    self.last_valid_sizes[sign] = applied
+                    if result.get("clamped"):
+                        self.clamp_limits[sign] = result
+                        self.last_attempt = self.preview_amount
+                # A result for an older size of the same sign is shown while the next one is computed: Push
+                # Face used to wait for a result of the exact current size, so a moving drag showed nothing new.
+                show_result = abs(self.distance) >= 0.001 and self.distance * self.job_amount > 0
+                if show_result:
+                    model = viewport.Geometry(result, millimeters_per_unit(context.scene))
+                    viewport.feature_preview(obj, model)
+                self.preview_error = ""
+            except ERRORS as error:
+                self.preview_error = str(error)
+                self.preview_result = self.preview_amount = None
+                viewport.feature_preview(obj)
+            refreshed = True
+            self.job = None
+        amount = self.drag_size()
+        if abs(amount) < 0.001:
+            if self.last_attempt is not None or refreshed or self.preview_status is None:
+                original = viewport.geometry(context, self.model_source) if self.edit_selected else None
+                viewport.feature_preview(obj, original)
+                refreshed = True
+            self.preview_result = self.preview_amount = self.last_attempt = None
+            self.preview_error = ""
+        elif queue and self.job is None and amount != self.last_attempt:
+            try:
+                sign = -1 if amount < 0 else 1
+                if amount != self.distance:
+                    self.preview_amount = self.last_attempt = amount
+                    self.preview_result = self.clamp_limits[sign]
+                    viewport.feature_preview(obj, viewport.Geometry(self.preview_result, millimeters_per_unit(context.scene)))
+                    self.preview_error = ""
+                    refreshed = True
+                else:
+                    seed = self.last_valid_sizes.get(sign, 0.0)
+                    request = self.feature_request(context, self.model_source, self.settings(amount), seed)
+                    self.job = start_engine_request(context, {**request, "draft_mesh": True},
+                                                    resolution=self.drag_mesh)
+                    if self.job is not None:
+                        self.job_amount = self.last_attempt = amount
+                        self.preview_error = ""
+            except ERRORS as error:
+                self.last_attempt, self.preview_error = amount, str(error)
+        label = self.drag_label()
+        detail = self.preview_error or ("Size limit" if amount != self.distance else "")
+        status = f"{label}   {abs(amount):.3f} mm" if self.dragging_chamfer() else f"{label}   {amount:.3f} mm"
+        if detail:
+            status += f"   {detail}"
+        if status != self.preview_status:
+            self.preview_status = status
+            cad_ui.set_active_tool(context, label)
+            context.area.header_text_set(status)
+        elif refreshed:
+            context.area.tag_redraw()
+
+    def measure_drag(self, context, event, *, exact=False):
+        from . import snapping
+
+        event = snapping.fine_event(self, event, self.mouse_start)
+        mouse = Vector((event.mouse_x, event.mouse_y))
+        delta = (mouse - self.mouse_start).dot(self.screen_to_mm)
+        self.distance = self.start_distance + round(delta, 2)
+        if self.kind == "FILLET" and snapping.modes(context, event) & snapping.GRID_MODES:
+            self.distance = snapping.step_value(context, self.distance)
+        if self.snap_origin is not None:
+            if not exact:
+                self.snap_pointer = snapping.pointer_event(event)
+            self.distance = snapping.face_offset(context, event, self.snap_origin, self.snap_axis,
+                                                 self.snap_unit, self.distance, exact=exact)
+
+    def confirm_drag(self, context):
+        if self.job is not None and not self.job.ready():
+            elapsed = time.monotonic() - self.job.started
+            if (self.job_amount != self.drag_size()
+                    and elapsed < getattr(self, "job_seconds", 0.0) - ENGINE_RESTART_SECONDS):
+                # The running preview is for an older size (a slow fillet on many edges) and would take
+                # longer to finish than restarting the engine for the released size.
+                self.job.cancel()
+                self.job = None
+        if self.job is not None and not self.job.ready():
+            if time.monotonic() - self.job.started < 30:
+                self.awaiting_confirmation = True
+                return {"RUNNING_MODAL"}
+            self.job.worker.close()
+            self.job = None
+        self.awaiting_confirmation = False
+        if self.job is not None:
+            self.update_preview(context, queue=False)
+        if self.clamp_size and self.kind in {"FILLET", "CHAMFER"}:
+            amount = self.drag_size()
+            if abs(amount) >= 0.001 and amount != self.last_attempt:
+                self.update_preview(context)
+                if self.job is not None:
+                    self.awaiting_confirmation = True
+                    return {"RUNNING_MODAL"}
+            self.distance = amount
+            if self.preview_amount == amount:
+                self.preview_amount = self.last_attempt = self.distance
+        if not self.edit_selected and abs(self.distance) < 0.001:
+            self.finish_drag(context)
+            return {"CANCELLED"}
+        self.refine_preview(context)
+        if self.review_drag:
+            return self.open_review(context)
+        try:
+            if self.preview_error and self.last_attempt == self.distance:
+                raise ValueError(self.preview_error)
+            outcome = self.apply_feature(context)
+        except ERRORS as error:
+            self.preview_error = str(error)
+            self.last_attempt = self.distance
+            viewport.feature_preview(self.preview_source)
+            context.area.header_text_set(f"{self.preview_error}  ·  Move or type a new size, Enter to apply")
+            context.area.tag_redraw()
+            self.report({"WARNING"}, self.preview_error)
+            return {"RUNNING_MODAL"}
+        self.finish_drag(context)
+        return outcome
+
+    def refine_preview(self, context):
+        """Mesh the released size's coarse drag result at the scene's Preview Quality (a PREVIEW of its B-rep,
+        not a new build)."""
+        result = self.preview_result
+        if result is None or self.preview_amount != self.distance or "triangles" not in result:
+            return   # drag meshes are coarser and skip relax_faces, even at Low
+        try:
+            fine = run_engine(context, {"action": "PREVIEW", "brep": result["brep"],
+                                        "adaptive": self.kind in {"FILLET", "CHAMFER"}})
+        except ERRORS:
+            return   # keep the coarse mesh; the B-rep is the same
+        self.preview_result = {**result, **fine}
+        viewport.feature_preview(self.preview_source,
+                                 viewport.Geometry(self.preview_result, millimeters_per_unit(context.scene)))
+
+    def open_review(self, context):
+        settings = self.settings()
+        result = self.preview_result if self.preview_amount == self.distance else None
+        if result is not None:
+            settings = chamfers.applied_size(settings, result)
+        error = self.preview_error if self.last_attempt == self.distance else ""
+        key = context.area.as_pointer()
+        self.finish_drag(context)
+        _review_previews[key] = (settings, self.source_brep), result, error
+        try:
+            bpy.ops.cad_workbench.direct_feature(
+                "INVOKE_DEFAULT", review=True, kind=settings["kind"], target=self.target,
+                distance=settings["distance"], face_set=self.face_set, merge_flush=self.merge_flush,
+                profile=self.profile, tension=self.tension,
+                end_radius=settings.get("end_radius", self.end_radius), clamp_size=self.clamp_size,
+                overdrive=self.overdrive,
+            )
+        finally:
+            _review_previews.pop(key, None)
+        return {"CANCELLED"}
+
+    def finish_drag(self, context):
+        from . import cad_ui, snapping
+
+        snapping.show_axis_cue(context)
+        if self.timer is not None:
+            context.window_manager.event_timer_remove(self.timer)
+            self.timer = None
+        if self.job is not None:
+            self.job.abandoned = True
+            self.job = None
+        try:
+            viewport.feature_preview(self.preview_source)
+        except ReferenceError:
+            pass
+        if context.area is not None:
+            context.area.header_text_set(None)
+            cad_ui.set_active_tool(context)
+
+    def cancel(self, context):
+        self.clear_dialog_preview(context)
+        if self.drag and getattr(self, "timer", None) is not None:
+            self.finish_drag(context)
+
+    def modal(self, context, event):
+        if getattr(self, "superseded", False):
+            return {"CANCELLED"}   # its panel was handed to an arrow drag (take_over_review)
+        if (panel_result := viewport_dialog.forward(self, context, event)) is not None:
+            return panel_result
+        if not cad_interaction.in_workspace(context) or event.type in {"ESC", "RIGHTMOUSE"}:
+            self.finish_drag(context)
+            return {"CANCELLED"}
+        if (event.type == "LEFTMOUSE" and event.value == "RELEASE") or (
+            event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS"
+        ):
+            self.review_drag = event.type == "LEFTMOUSE"
+            if self.kind == "FILLET":
+                if event.type == "LEFTMOUSE" and not self.typed:
+                    self.measure_drag(context, event)
+                    if self.edit_selected:
+                        self.distance = max(0.0, self.distance)
+                return self.confirm_drag(context)
+            pointer = event if event.type == "LEFTMOUSE" else self.snap_pointer
+            if not self.typed and pointer is not None:
+                self.measure_drag(context, pointer, exact=True)
+            return self.confirm_drag(context)
+        if event.type == "TIMER":
+            if self.awaiting_confirmation:
+                return self.confirm_drag(context)
+            self.update_preview(context)
+            return {"RUNNING_MODAL"}
+        if self.awaiting_confirmation:
+            return {"RUNNING_MODAL"}
+        if not self.typed and (event.type == "MOUSEMOVE" or (
+                self.snap_origin is not None and event.type in {"LEFT_ALT", "RIGHT_ALT", "LEFT_CTRL", "RIGHT_CTRL"})):
+            self.measure_drag(context, event)
+        elif event.value == "PRESS" and event.type == "BACK_SPACE":
+            self.typed = self.typed[:-1]
+        elif event.value == "PRESS" and event.unicode and event.unicode in "0123456789.,+-":
+            self.typed += event.unicode.replace(",", ".")
+        if self.typed:
+            from . import snapping
+
+            snapping.show_axis_cue(context)
+            try:
+                typed = float(self.typed)
+                if math.isfinite(typed) and abs(typed) < 1e9:
+                    self.distance = typed
+            except ValueError:
+                pass
+        if self.kind == "FILLET" and self.edit_selected and self.distance < 0.001:
+            self.distance = 0
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        try:
+            if preview := getattr(self, "dialog_preview", None):
+                request = self.dialog_request(context)
+                self.dialog_result = preview.take(request, wait=True) if request and request["action"] != "PREVIEW" else None
+                self.dialog_snapshot = self.settings(), self.dialog_source.get(BREP_KEY)
+            return self.apply_feature(context)
+        except ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        finally:
+            self.clear_dialog_preview(context)
+
+    def apply_feature(self, context):
+        obj = bpy.data.objects.get(self.target) if self.target else None
+        if self.target and (obj is None or FEATURE_KEY not in obj):
+            return {"CANCELLED"}
+        if obj is not None and self.kind == "PUSH_FACE":
+            previous = settings_for(obj)
+            if not self.properties.is_property_set("face_set") and previous.get("faces"):
+                self.face_set = json.dumps(previous["faces"])
+            if not self.properties.is_property_set("merge_flush"):
+                self.merge_flush = previous.get("merge_flush", True)
+        if obj is not None and self.kind == "FILLET":
+            previous = settings_for(obj)
+            self.trim_intersections = previous.get("trim_intersections", False)
+            if not self.properties.is_property_set("overdrive"):
+                self.overdrive = previous.get("overdrive", False)   # History edits pass only the size
+            if not self.properties.is_property_set("profile"):
+                self.profile = previous.get("profile", "ROUND")
+            if not self.properties.is_property_set("tension"):
+                self.tension = previous.get("tension", 0.5)
+            if not self.properties.is_property_set("end_radius"):
+                self.end_radius = previous.get("end_radius", 2.0)
+            if not self.properties.is_property_set("edge_set") and previous.get("edges"):
+                self.edge_set = json.dumps(previous["edges"])
+        source = obj.cad_workbench_operand_a if obj is not None else bpy.data.objects.get(self.source or "")
+        if source is None and not self.source and not self.target:
+            source = context.active_object
+        if self.kind == "FILLET" and self.distance == 0 and obj is None:
+            return {"CANCELLED"}
+        settings = self.settings()
+        if (source and getattr(self, "dialog_snapshot", None) == (settings, source.get(BREP_KEY))
+                and self.dialog_result is not None):
+            result = self.dialog_result
+        elif (getattr(self, "preview_amount", None) == self.distance and self.preview_result is not None
+                and source and source.get(BREP_KEY) == self.source_brep):
+            result = self.preview_result
+        else:
+            result = build_feature(context, source, settings,
+                                   clamp_size=self.clamp_size and settings["kind"] in {"FILLET", "CHAMFER"})
+        settings = chamfers.applied_size(settings, result)
+        if "aligned_distance" in result:
+            settings["distance"] = result["aligned_distance"]
+        if settings["kind"] == "CHAMFER":
+            size = {key: value for key, value in settings.items() if key != "kind"}
+            chamfers.add_chamfer(context, source, size, result)
+            context.scene.cad_workbench_fillet_options.clamp_size = self.clamp_size
+            context.scene.cad_workbench_fillet_options.overdrive = self.overdrive
+            cad_interaction.clear_selection(context)
+            return {"FINISHED"}
+        if obj is None:
+            obj = apply_solid(context, f"CAD {FEATURES[self.kind][0]}", result)
+            obj.parent = source
+            obj.cad_workbench_operand_a = source
+            hide_history_source(context, source)
+        else:
+            rebuild_history(context, {obj: result})
+        obj[FEATURE_KEY] = json.dumps(settings)
+        if settings["kind"] == "FILLET":
+            context.scene.cad_workbench_fillet_options.clamp_size = self.clamp_size
+            context.scene.cad_workbench_fillet_options.overdrive = self.overdrive
+        cad_interaction.clear_selection(context)
+        return {"FINISHED"}
+
+
+class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
+    bl_idname = "CADWORKBENCH_GGT_direct_feature"
+    bl_label = "CAD Direct Modeling"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "WINDOW"
+    bl_options = {"3D", "PERSISTENT"}
+
+    @classmethod
+    def poll(cls, context):
+        from . import cad_ui
+
+        return (cad_interaction.in_workspace(context) and not cad_ui.menu_is_open(context)
+                and cad_ui.active_tool_label(context) not in {
+                    "Extrude Face", "Split Face", "Edit Surface", "Move Vertex", "Offset Curve",
+                }
+                and selected_feature(context) is not None)
+
+    def setup(self, context):
+        self.arrow = self.gizmos.new("GIZMO_GT_arrow_3d")
+        self.properties = self.arrow.target_set_operator(CADWORKBENCH_OT_direct_feature.bl_idname)
+        self.properties.drag = True
+        self.arrow.alpha = self.arrow.alpha_highlight = 1
+        self.arrow.line_width = 2.0
+        self.arrow.scale_basis = 0.85
+        self.arrow.use_draw_modal = True
+
+    def draw_prepare(self, context):
+        kind = selected_feature(context)
+        self.arrow.hide = kind is None
+        if kind is None:
+            return
+        fillet = kind in {"FILLET", "EDIT_FILLET"}
+        self.properties.kind = "FILLET" if fillet else kind
+        self.properties.edit_selected = kind == "EDIT_FILLET"
+        if kind == "FILLET":
+            options = context.scene.cad_workbench_fillet_options
+            edges = context.window_manager.cad_workbench_selection.edge_indices
+            self.properties.profile = "ROUND" if len(edges) > 1 else default_fillet_profile(context.active_object, options.profile)
+            self.properties.tension = options.tension
+            self.properties.end_radius = options.end_radius
+        self.arrow.color = (0.94, 0.58, 0.21) if fillet else direct.FACE_HANDLE_COLOR
+        self.arrow.color_highlight = (1.0, 0.88, 0.6) if fillet else direct.FACE_HANDLE_HIGHLIGHT
+        self.arrow.line_width = 2.0 if fillet else 3.0
+        point, axis = handle_pose(context, kind)
+        matrix = axis.normalized().to_track_quat("Z", "Y").to_matrix().to_4x4()
+        matrix.translation = point
+        self.arrow.matrix_basis = matrix
+
+
+CLASSES = (CADWORKBENCH_PG_fillet_options, CADWORKBENCH_OT_direct_feature, CADWORKBENCH_GGT_direct_feature)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.cad_workbench_fillet_options = PointerProperty(type=CADWORKBENCH_PG_fillet_options)
+
+
+def unregister():
+    del bpy.types.Scene.cad_workbench_fillet_options
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)

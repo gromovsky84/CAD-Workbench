@@ -1,0 +1,434 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offset curves and add real CAD edges or wall thickness to a body."""
+
+import json
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from mathutils import Vector
+
+from . import BREP_KEY, SURFACE_KEY, apply_solid, cad_interaction, cad_matrix, curves, hide_history_source
+from . import millimeters_per_unit
+from . import operation_preview, rebuild_history, run_engine
+
+
+KEY = "cad_workbench_offset_feature"
+MODES = (
+    ("CURVE", "Curve", "Create a separate offset curve in the same plane"),
+    # Kept for history steps saved before In Face was merged into Along Body; not offered in the UI.
+    ("FACE", "In Face", "Inset a closed boundary to divide a planar face"),
+    ("SECTION", "Along Body", "Negative distance divides the solid's faces at a shifted section; "
+                              "positive distance insets the boundary inside its planar face"),
+)
+CORNERS = (("ROUND", "Round", "Connect offset segments with arcs"),
+           ("SHARP", "Sharp", "Extend offset segments until they meet"))
+
+
+def selection(context):
+    obj = context.active_object
+    if curves.is_profile(obj):
+        return obj, {}
+    if not cad_interaction.is_body(obj):
+        return None, {}
+    picked = context.window_manager.cad_workbench_selection
+    if picked.body == obj and picked.single_face:
+        return obj, {"face": picked.index}
+    edges = picked.edges_by_body.get(str(obj.session_uid), ())
+    return (obj, {"edge": edges[0], "edges": list(edges)}) if edges else (None, {})
+
+
+def settings(obj):
+    return json.loads(obj[KEY])
+
+
+def feature_request(context, source, config, pending=None, section=None):
+    if source is None:
+        raise ValueError("The offset source is missing.")
+    frame = source.matrix_world.to_3x3()
+    try:
+        inverse = frame.inverted()
+    except ValueError as error:
+        raise ValueError("The source must have nonzero scale along its axes.") from error
+    request = {
+        **config, "action": config["kind"],
+        "matrix": [row[:3] + [0.0] for row in cad_matrix(context, source)],
+        "inverse": [list(row) + [0.0] for row in inverse],
+        "normal": list((inverse.transposed() @ Vector((0, 0, 1))).normalized()),
+    }
+    if curves.is_profile(source):
+        request["profile"] = curves.profile_payload(context, source)
+    else:
+        updated = (pending or {}).get(source)
+        request["brep"] = updated["brep"] if updated is not None else source[BREP_KEY]
+    if section is not None:
+        # The custom profile in the same frame as the path: world orientation around the path's origin.
+        matrix = cad_matrix(context, section)
+        origin = cad_matrix(context, source)
+        request["section"] = {
+            "profile": curves.profile_payload(context, section),
+            "matrix": [row[:3] + [row[3] - base[3]] for row, base in zip(matrix, origin)],
+        }
+    return request
+
+
+class OffsetDialog:
+    def start_controls(self, context, source, target):
+        """Viewport panel + manipulator when a 3D view is available; returns None otherwise."""
+        if source is None or not operation_preview.available(context) or context.region_data is None:
+            return None
+        from .offset_interaction import OffsetControls
+
+        self.source_name = source.name
+        self.controls = OffsetControls(context, self, source, target)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        return self.controls.modal(context, event)
+
+    def start_dialog(self, context, source, replace):
+        if source is None:
+            return {"CANCELLED"}
+        self.source_name = source.name
+        if operation_preview.available(context):
+            self.preview = operation_preview.OperationPreview(
+                context, replace=replace, matrix=(replace[0] if replace else source).matrix_world,
+            )
+            self.check(context)
+        return context.window_manager.invoke_props_dialog(self, width=350)
+
+    def section_object(self, target, config):
+        """A second input curve (the Pipe's custom profile); other tools have none."""
+        return None
+
+    def check(self, context):
+        if preview := getattr(self, "preview", None):
+            try:
+                source, target, config = self.parameters(context)
+                preview.replace = frozenset(obj.session_uid for obj in (target or source,)
+                                            if obj is not None and config.get("mode") != "CURVE")
+                preview.queue(feature_request(context, source, config,
+                                              section=self.section_object(target, config)))
+            except curves.ERRORS as error:
+                preview.queue(None)
+                preview.error = str(error)
+        return True
+
+    def draw_error(self):
+        if (preview := getattr(self, "preview", None)) and preview.error:
+            self.layout.label(text=preview.error, icon="ERROR")
+
+    def cancel(self, context):
+        if controls := getattr(self, "controls", None):
+            controls.close(context)
+        if preview := getattr(self, "preview", None):
+            preview.close()
+
+    def execute(self, context):
+        try:
+            source, target, config = self.parameters(context)
+            section = self.section_object(target, config)
+            request = feature_request(context, source, config, section=section)
+            preview = getattr(self, "preview", None)
+            result = (preview.take(request, wait=True) if preview is not None else None) or run_engine(context, request)
+            if "profile" in result:
+                curves.create_profile(context, "CAD Offset Curve", source.matrix_world.copy(),
+                                      wire=result["profile"], geometry=result)
+            elif target is None:
+                target = apply_solid(context, f"CAD {self.bl_label}", result)
+                target.parent = target.cad_workbench_operand_a = source
+                target.cad_workbench_operand_b = section
+                target[KEY] = json.dumps(config)
+                hide_history_source(context, source)
+                if section is not None:
+                    hide_history_source(context, section)
+                context.view_layer.update()
+            else:
+                target.cad_workbench_operand_b = section
+                rebuild_history(context, {target: result})
+                target[KEY] = json.dumps(config)
+            cad_interaction.clear_selection(context)
+        except curves.ERRORS as error:
+            self.cancel(context)
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+    def target_settings(self):
+        target = bpy.data.objects.get(self.target) if self.target else None
+        config = settings(target) if target is not None and KEY in target else None
+        if self.target and (config is None or config["kind"] != self.kind):
+            raise ValueError("The original CAD operation is missing.")
+        return target, config
+
+
+class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
+    bl_idname = "cad_workbench.offset_curve"
+    bl_label = "Offset Curve"
+    bl_description = "Make a parallel curve, inset a planar face, or split a solid's faces at a shifted section"
+    bl_options = {"UNDO"}
+    kind = "OFFSET_CURVE"
+
+    mode: EnumProperty(name="Result", items=MODES, options={"SKIP_SAVE"})
+    corners: EnumProperty(name="Corners", items=CORNERS)
+    distance: FloatProperty(name="Distance (mm)", default=-5, description="Change the sign to offset in the opposite direction")
+    target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == "OBJECT" and cad_interaction.in_workspace(context)
+                and (selection(context)[0] is not None or is_feature(context.active_object, cls.kind)))
+
+    def invoke(self, context, event):
+        if not self.target and is_feature(context.active_object, self.kind) and selection(context)[0] is None:
+            self.target = context.active_object.name
+        target, config = self.target_settings()
+        if target is not None:
+            source = target.cad_workbench_operand_a
+            self.mode, self.distance, self.corners = config["mode"], config["distance"], config["corners"]
+        else:
+            source, self.topology = selection(context)
+            if not self.properties.is_property_set("mode"):
+                self.mode = "SECTION" if self.topology else "CURVE"
+        self.has_body = cad_interaction.is_body(source)
+        if (started := self.start_controls(context, source, target)) is not None:
+            return started
+        return self.start_dialog(context, source, (target,) if target else ())
+
+    panel_title = "Offset Curve"
+
+    def panel_rows(self):
+        rows = [[("Distance", "distance", "", 1)]]
+        if uses_corners(self.mode, self.distance):
+            rows.insert(0, [("Round", "corners", "ROUND", 1), ("Sharp", "corners", "SHARP", 1)])
+        if self.has_body and not self.target:
+            rows.insert(0, [("Curve", "mode", "CURVE", 1), ("Along Body", "mode", "SECTION", 1.3)])
+        return rows
+
+    def parameters(self, context):
+        target, saved = self.target_settings()
+        if target is not None:
+            values = {name: getattr(self, name) if self.properties.is_property_set(name) else saved[name]
+                      for name in ("distance", "corners")}
+            return target.cad_workbench_operand_a, target, {**saved, **values}
+        if hasattr(self, "topology"):
+            source, topology = bpy.data.objects.get(self.source_name), self.topology
+        else:
+            source, topology = selection(context)
+        mode = self.mode if self.properties.is_property_set("mode") else ("SECTION" if topology else "CURVE")
+        return source, None, {**topology, "kind": self.kind, "mode": mode,
+                              "distance": self.distance, "corners": self.corners}
+
+    def draw(self, context):
+        if self.has_body and not self.target:
+            row = self.layout.row(align=True)
+            row.prop_enum(self, "mode", "CURVE")
+            row.prop_enum(self, "mode", "SECTION")
+        if uses_corners(self.mode, self.distance):
+            self.layout.row(align=True).prop(self, "corners", expand=True)
+        self.layout.prop(self, "distance")
+        self.draw_error()
+
+
+def uses_corners(mode, distance):
+    """Round/Sharp only changes curve offsets (and old In Face steps); Along Body insets stay sharp."""
+    return mode in {"CURVE", "FACE"}
+
+
+def is_feature(obj, kind):
+    return obj is not None and KEY in obj and settings(obj)["kind"] == kind
+
+
+class CADWORKBENCH_OT_thicken(OffsetDialog, bpy.types.Operator):
+    bl_idname = "cad_workbench.thicken"
+    bl_label = "Thicken"
+    bl_description = "Give an open CAD surface or sewn shell solid walls"
+    bl_options = {"UNDO"}
+    kind = "THICKEN"
+
+    distance: FloatProperty(name="Thickness (mm)", default=-2, description="Signed thickness along the surface normals")
+    target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (context.mode == "OBJECT" and cad_interaction.in_workspace(context)
+                and (is_feature(obj, cls.kind) or (cad_interaction.is_body(obj) and obj.get(SURFACE_KEY))))
+
+    def invoke(self, context, event):
+        if not self.target and is_feature(context.active_object, self.kind):
+            self.target = context.active_object.name
+        target, config = self.target_settings()
+        source = target.cad_workbench_operand_a if target else context.active_object
+        if config is not None:
+            self.distance = config["distance"]
+        if (started := self.start_controls(context, source, target)) is not None:
+            return started
+        return self.start_dialog(context, source, (target,) if target else ())
+
+    panel_title = "Thicken"
+
+    def panel_rows(self):
+        return [[("Thickness", "distance", "", 1)]]
+
+    def parameters(self, context):
+        target, config = self.target_settings()
+        source = target.cad_workbench_operand_a if target else (
+            bpy.data.objects.get(self.source_name) if hasattr(self, "source_name") else context.active_object
+        )
+        distance = config["distance"] if config is not None and not self.properties.is_property_set("distance") else self.distance
+        return source, target, {"kind": self.kind, "distance": distance}
+
+    def draw(self, context):
+        self.layout.prop(self, "distance")
+        self.draw_error()
+
+
+PIPE_SHAPES = (
+    ("ROUND", "Round", "Circular tube"),
+    ("POLYGON", "Polygon", "Regular polygon profile (3 sides = triangle)"),
+    ("CUSTOM", "Custom", "Sweep another selected closed curve along the path"),
+)
+
+
+def closed_profile(context, obj):
+    try:
+        return curves.profile_payload(context, obj).get("closed", False)
+    except curves.ERRORS:
+        return False
+
+
+class CADWORKBENCH_OT_pipe(OffsetDialog, bpy.types.Operator):
+    bl_idname = "cad_workbench.pipe"
+    bl_label = "Pipe"
+    bl_description = ("Sweep a round, polygon or custom closed profile along a curve, spline or line into a solid. "
+                      "For a custom profile select the closed profile curve together with the path curve")
+    bl_options = {"UNDO"}
+    kind = "PIPE"
+
+    shape: EnumProperty(name="Profile", items=PIPE_SHAPES, default="ROUND")
+    distance: FloatProperty(name="Radius (mm)", default=2, min=.001, description="Radius of the tube profile")
+    sides: IntProperty(name="Sides", default=6, min=3, max=64, description="Polygon sides (3 = triangle)")
+    rotation: FloatProperty(name="Rotation (°)", default=0, description="Turns the profile around the curve")
+    twist: FloatProperty(name="Twist (°)", default=0,
+                         description="Turns the profile gradually along the path, from 0 at the start to this angle")
+    clamp: BoolProperty(name="Clamp", default=False,
+                        description="Limit the radius to the largest that keeps the coils and bends apart")
+    section: StringProperty(name="Profile Curve", options={"HIDDEN", "SKIP_SAVE"},
+                            description="Closed curve swept as the custom profile")
+    target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    panel_title = "Pipe"
+    panel_numbers = {
+        "distance": ("mm", 0.05, .001, None, False),
+        "sides": ("", 0.08, 3, 64, True),
+        "rotation": ("°", 0.5, None, None, False),
+        "twist": ("°", 1.0, None, None, False),
+    }
+    VALUES = ("shape", "distance", "sides", "rotation", "twist", "clamp")
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (context.mode == "OBJECT" and cad_interaction.in_workspace(context)
+                and (is_feature(obj, cls.kind) or curves.is_profile(obj)))
+
+    def invoke(self, context, event):
+        if not self.target and is_feature(context.active_object, self.kind):
+            self.target = context.active_object.name
+        target, config = self.target_settings()
+        source = target.cad_workbench_operand_a if target else context.active_object
+        if target is None and not self.section:
+            others = [obj for obj in context.selected_objects if obj != source and curves.is_profile(obj)]
+            if len(others) == 1:
+                other = others[0]
+                # The closed curve is the profile; when both are closed the active one is the path.
+                if closed_profile(context, source) and not closed_profile(context, other):
+                    source, other = other, source
+                self.section = other.name
+                if not self.properties.is_property_set("shape"):
+                    self.shape = "CUSTOM"
+        elif target is not None and target.cad_workbench_operand_b is not None:
+            self.section = target.cad_workbench_operand_b.name
+        if config is not None:
+            for name in self.VALUES:
+                if name in config:
+                    setattr(self, name, config[name])
+            if "shape" not in config:
+                self.shape, self.sides = ("POLYGON", config["sides"]) if config.get("sides") else ("ROUND", 6)
+        elif not self.properties.is_property_set("distance") and context.region_data is not None:
+            # Start at a size that is visible in the current view.
+            view = context.region_data.view_distance * millimeters_per_unit(context.scene)
+            radius = view * .01
+            if source is not None and curves.SPIRAL_KEY in source:
+                # Neighbouring turns must not grow into each other.
+                spiral = json.loads(source[curves.SPIRAL_KEY])
+                if spiral.get("turns", 0) > 1:
+                    radius = min(radius, abs(spiral["length"]) / spiral["turns"] * .2)
+            self.distance = float(f"{max(.01, radius):.2g}")
+        if (started := self.start_controls(context, source, target)) is not None:
+            return started
+        return self.start_dialog(context, source, (target,) if target else ())
+
+    def section_object(self, target, config):
+        if config.get("shape") != "CUSTOM":
+            return None
+        section = bpy.data.objects.get(self.section) if self.section else None
+        if section is None and target is not None:
+            section = target.cad_workbench_operand_b
+        if section is None:
+            raise ValueError("Select a closed curve as the custom profile together with the path curve.")
+        return section
+
+    def panel_rows(self):
+        shapes = [("Round", "shape", "ROUND", 1), ("Polygon", "shape", "POLYGON", 1)]
+        if self.section:
+            shapes.append(("Custom", "shape", "CUSTOM", 1))
+        rows = [shapes]
+        if self.shape == "POLYGON":
+            rows.append([("Sides", "sides", "", 1)])
+        if self.shape != "CUSTOM":
+            # Clamp sits next to the radius it limits (True: an on/off toggle).
+            rows.append([("Radius", "distance", "", 1), ("Clamp", "clamp", True, .42)])
+        if self.shape != "ROUND":
+            rows.append([("Rotation", "rotation", "", 1), ("Twist", "twist", "", 1)])
+        return rows
+
+    def parameters(self, context):
+        target, config = self.target_settings()
+        source = target.cad_workbench_operand_a if target else (
+            bpy.data.objects.get(self.source_name) if hasattr(self, "source_name") else context.active_object
+        )
+        values = {name: getattr(self, name) for name in self.VALUES}
+        if config is not None:
+            values = {name: values[name] if self.properties.is_property_set(name) or name not in config
+                      else config[name] for name in values}
+        return source, target, {"kind": self.kind, **values}
+
+    def draw(self, context):
+        self.layout.prop(self, "shape", expand=True)
+        if self.shape == "POLYGON":
+            self.layout.prop(self, "sides")
+        if self.shape != "CUSTOM":
+            self.layout.prop(self, "distance")
+            self.layout.prop(self, "clamp")
+        if self.shape != "ROUND":
+            self.layout.prop(self, "rotation")
+            self.layout.prop(self, "twist")
+        self.draw_error()
+
+
+CLASSES = (CADWORKBENCH_OT_offset_curve, CADWORKBENCH_OT_thicken, CADWORKBENCH_OT_pipe)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+
+
+def unregister():
+    from . import offset_interaction
+
+    offset_interaction.clear()
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)
