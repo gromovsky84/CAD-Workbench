@@ -1,0 +1,51 @@
+# CAD Workbench for Blender
+
+A hybrid CAD add-on for Blender built on **Open CASCADE (OCCT)**: direct modeling (drag edges and faces, fillets, push/pull) combined with a parametric **History** you can edit at any time. Exact B-rep geometry, STEP import/export, live previews. UX inspired by Plasticity.
+
+> 🇷🇺 Гибридный CAD-аддон для Blender на ядре Open CASCADE: прямое моделирование и параметрическая история. Руководство на русском: [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+
+## Features
+
+- **Primitives:** box, cylinder, sphere drawn with the mouse, with vertex/edge/face snapping.
+- **Sketches & curves:** line, rectangle, circle, arc, spline, polyline, spiral, trim, offset, bridge curves (G0/G1/G2), regions, extrude.
+- **Direct editing:** fillet (round, conic, G2, chordal, variable, Overdrive), chamfer, push face, change diameter, split face, cut by curve, remove face, control-point surface editing with refit.
+- **Surfaces:** loft (with guides and G1/G2 to bodies), revolve, patch, sew, thicken, pipe.
+- **Bodies:** union / cut / intersection, mirror, align, arrays (along curve, on surface, radial, rectangular).
+- **History:** edit any step and dependent steps rebuild; freeze, delete or accept history.
+- **Exchange:** STEP import/export, mesh copies for rendering.
+
+## Requirements
+
+- Windows x64
+- Blender 5.3 (5.2 should work but is not tested)
+- [Microsoft Visual C++ Redistributable 2015–2022 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+
+## Installation
+
+1. Download the ZIP from [Releases](../../releases).
+2. If an older version is installed, remove it first (**Edit → Preferences → Add-ons → CAD Workbench → Uninstall**) and restart Blender.
+3. **Edit → Preferences → Get Extensions → ▾ → Install from Disk**, select the ZIP (do not unpack it). Python and OCCT are bundled; no internet connection is needed.
+4. Click **CAD** in the 3D Viewport header to enter the workspace.
+
+## Documentation
+
+- User guide (Russian): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- Detailed feature notes: [src/cad_workbench/README.md](src/cad_workbench/README.md)
+
+## Building from source
+
+The release ZIP bundles a portable Python 3.12 runtime with OCP in `vendor/runtime` (not stored in this repository). With it in place:
+
+```
+vendor\runtime\python.exe tools\build.py
+```
+
+## License
+
+CAD Workbench is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)).
+
+The release ZIP bundles third-party components, unmodified, under their own licenses (texts included in `runtime/LICENSE.txt` and `runtime/licenses`):
+
+- [Open CASCADE Technology 8.0.1](https://github.com/Open-Cascade-SAS/OCCT): LGPL-2.1 with the OCCT exception
+- [CadQuery OCP 8.0.1.1](https://github.com/CadQuery/OCP): Apache-2.0
+- [CPython 3.12](https://www.python.org/): PSF License
