@@ -29,8 +29,11 @@ _cache = OrderedDict()
 _temporary = {}
 _feature_previews = {}
 _face_extrusions = {}
+BODY_COLOR = (0.57, 0.65, 0.73)   # unselected CAD bodies (Studio and Flat lighting)
 BODY_TINT = (0.81, 0.69, 0.53, 1.0)
+SURFACE_CURVE_COLOR = (0.10, 0.30, 0.85, 1.0)   # curves a Loft or Patch is built from (dark blue)
 BODY_OUTLINE = (1.0, 0.56, 0.20, 1.0)
+SELECTED_EDGE = (1.0, 0.58, 0.15, 1.0)   # selected edges and selected curves alike
 WIRE_COLOR = (0.70, 0.79, 0.89, 0.86)
 
 
@@ -101,13 +104,20 @@ void main()
   if (flip != 0) {
     uv.x = -uv.x;
   }
-  vec3 light = texture(matcap, uv * 0.496 + 0.5).rgb;
-  fragColor = vec4(vertexColor.rgb * light, vertexColor.a);
+  /* Blender's MatCaps hold a diffuse and a specular layer: the base colour takes the diffuse light, the
+     specular highlight is added on top when Specular Lighting is on. */
+  vec2 at = uv * 0.496 + 0.5;
+  vec3 light = vertexColor.rgb * texture(matcap, at).rgb;
+  if (specular != 0) {
+    light += texture(matcapSpecular, at).rgb;
+  }
+  fragColor = vec4(light, vertexColor.a);
 }
 """
 
 _matcap_shader = None
-_matcaps = {}          # MatCap file path -> GPUTexture
+_matcaps = {}          # MatCap file path -> (diffuse GPUTexture, specular GPUTexture or None)
+MATCAP_BASE = (0.8, 0.8, 0.8)   # Blender's default material colour, which its MatCap shading multiplies
 _matcap_loading = set()
 
 
@@ -124,7 +134,9 @@ def matcap_shader():
         info.push_constant("MAT4", "normalMatrix")
         info.push_constant("INT", "perspective")
         info.push_constant("INT", "flip")
+        info.push_constant("INT", "specular")
         info.sampler(0, "FLOAT_2D", "matcap")
+        info.sampler(1, "FLOAT_2D", "matcapSpecular")
         info.vertex_in(0, "VEC3", "pos")
         info.vertex_in(1, "VEC3", "nor")
         info.vertex_in(2, "VEC4", "color")
@@ -136,25 +148,78 @@ def matcap_shader():
     return _matcap_shader
 
 
+def matcap_layers(path):
+    """The diffuse and specular layers of a MatCap EXR as RGBA float rows, bottom row first, or None.
+    Blender's own image loader gives only the first layer of these multilayer files."""
+    try:
+        import OpenImageIO as oiio
+        import numpy as np
+    except ImportError:
+        return None
+    image = oiio.ImageInput.open(path)
+    if image is None:
+        return None
+    try:
+        spec = image.spec()
+        pixels = image.read_image(0, 0, 0, spec.nchannels, "float")
+    finally:
+        image.close()
+    if pixels is None:
+        return None
+    names = list(spec.channelnames)
+
+    def layer(prefix):
+        picks = [names.index(f"{prefix}{channel}") if f"{prefix}{channel}" in names else None for channel in "RGBA"]
+        if any(index is None for index in picks[:3]):
+            return None
+        rgba = np.ones((spec.height, spec.width, 4), dtype=np.float32)
+        for slot, index in enumerate(picks):
+            if index is not None:
+                rgba[:, :, slot] = pixels[:, :, index]
+        return np.ascontiguousarray(rgba[::-1])
+
+    diffuse = layer("diffuse.")
+    if diffuse is None:
+        diffuse = layer("")
+    return (diffuse, layer("specular.")) if diffuse is not None else None
+
+
+def _texture(rows):
+    height, width = rows.shape[:2]
+    return gpu.types.GPUTexture((width, height), format="RGBA16F",
+                                data=gpu.types.Buffer("FLOAT", rows.size, rows.ravel().tolist()))
+
+
 def _load_matcap(path):
-    """Copy a MatCap image into a GPU texture of our own (a timer: blend data cannot change while drawing)."""
+    """Copy a MatCap image into GPU textures of our own (a timer: blend data cannot change while drawing)."""
     import bpy
 
     _matcap_loading.discard(path)
     try:
-        image = bpy.data.images.load(path, check_existing=False)
-    except RuntimeError:
-        _matcaps[path] = None
-        return None
-    try:
-        # image.size/pixels stay empty for a freshly loaded EXR; the GPU upload reads the file itself
-        source = gpu.texture.from_image(image)
-        _matcaps[path] = gpu.types.GPUTexture((source.width, source.height), format="RGBA16F",
-                                              data=source.read())
+        layers = matcap_layers(path)
     except Exception:
-        _matcaps[path] = None
-    finally:
-        bpy.data.images.remove(image)
+        layers = None
+    if layers is not None:
+        try:
+            diffuse, specular = layers
+            _matcaps[path] = _texture(diffuse), (_texture(specular) if specular is not None else None)
+        except Exception:
+            layers = None
+    if layers is None:
+        try:
+            image = bpy.data.images.load(path, check_existing=False)
+        except RuntimeError:
+            _matcaps[path] = None
+            return None
+        try:
+            # image.size/pixels stay empty for a freshly loaded EXR; the GPU upload reads the file itself
+            source = gpu.texture.from_image(image)
+            _matcaps[path] = gpu.types.GPUTexture((source.width, source.height), format="RGBA16F",
+                                                  data=source.read()), None
+        except Exception:
+            _matcaps[path] = None
+        finally:
+            bpy.data.images.remove(image)
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
             if area.type == "VIEW_3D":
@@ -566,7 +631,7 @@ class Geometry:
     def draw_fill(self, selection, selected, temporary, *, transparent=False, extrusion=False):
         if self.triangles:
             vertices = self.vertices if temporary is None else temporary
-            color = BODY_TINT if self.whole_selected(selection, selected) else (0.57, 0.65, 0.73, 1.0)
+            color = BODY_TINT if self.whole_selected(selection, selected) else (*BODY_COLOR, 1.0)
             if extrusion:
                 color = (0.52, 0.50, 0.91, 1.0)
             if transparent:
@@ -599,7 +664,7 @@ class Geometry:
             return
         whole = self.whole_selected(selection, selected)
         if show_edges or not self.triangles:
-            self.draw_base_edges(whole, scale, wireframe)
+            self.draw_base_edges(whole, scale, wireframe, surface_curve=getattr(selection, "surface_curve", False))
         if self.triangles and outline and (whole or (wireframe and show_edges and not self.batches.get("edges"))):
             self.draw_outline(scale, perspective, BODY_OUTLINE if whole else WIRE_COLOR)
         if selection.mode == "EDGE" and 0 < selection.index <= len(self.edges):
@@ -608,7 +673,7 @@ class Geometry:
             line = ([point for index in indices if 0 < index <= len(self.edges) for point in self.line_vertices(index)]
                     if key not in self.batches else None)
             if line or key in self.batches:
-                self.draw_lines(key, line, (1, 0.58, 0.15, 1), 3 * scale)
+                self.draw_lines(key, line, SELECTED_EDGE, 3 * scale)
         if wireframe and selection.mode == "FACE" and selection.faces:
             key = "edge", ("face", selection.faces)
             boundary = {edge for face in selection.faces if 0 < face <= len(self.face_edges)
@@ -644,7 +709,7 @@ class Geometry:
         if points:
             self.draw_points(("point", indices), points, (1, 0.48, 0.12, 1), 12)
 
-    def draw_base_edges(self, whole, scale, wireframe):
+    def draw_base_edges(self, whole, scale, wireframe, *, surface_curve=False):
         if "edges" not in self.batches:
             lines, transitions, junctions = [], [], []
             for index in range(1, len(self.edges) + 1):
@@ -657,13 +722,16 @@ class Geometry:
                     self.prepare_lines(key, batch)
             self.batches.setdefault("edges", None)
         for key, color, width in (
-            ("edges", BODY_OUTLINE if whole and not self.triangles else (0.11, 0.15, 0.20, 0.95), 2 if whole and not self.triangles else 1.35),
+            ("edges", SELECTED_EDGE if whole and not self.triangles else (0.11, 0.15, 0.20, 0.95), 3 if whole and not self.triangles else 1.35),
             ("transitions", (0.075, 0.11, 0.15, 1), 1.55),
             ("junctions", (0.09, 0.22, 0.34, 1), 2.1),
         ):
             if self.batches.get(key) is not None:
-                self.draw_lines(key, None, (BODY_OUTLINE if whole else WIRE_COLOR) if wireframe else color,
-                                width * scale)
+                if surface_curve and not whole and not self.triangles:
+                    color, width = SURFACE_CURVE_COLOR, 1.6
+                elif wireframe:
+                    color = BODY_OUTLINE if whole else WIRE_COLOR
+                self.draw_lines(key, None, color, width * scale)
 
     def surface_buffers(self, vertices, *, moving=False):
         """Per (vertex, face) slots with the exact surface normal OCCT gave (or the mean of the triangle
@@ -711,7 +779,8 @@ class Geometry:
             selected = set(selected_faces)
             if lighting[0] == "MATCAP":
                 # Blender's MatCap multiplies the base colour; the texture gives the light.
-                colors = [selected_color if face in selected else color for face in faces]
+                base = (*MATCAP_BASE, color[3]) if tuple(color[:3]) == BODY_COLOR else color
+                colors = [selected_color if face in selected else base for face in faces]
                 shader = matcap_shader()
                 batch = batch_for_shader(shader, "TRIS", {"pos": positions, "nor": normals, "color": colors},
                                          indices=triangles)
@@ -748,7 +817,12 @@ class Geometry:
             shader.uniform_float("normalMatrix", normal_matrix)
             shader.uniform_int("perspective", int(bool(region is None or region.is_perspective)))
             shader.uniform_int("flip", int(lighting[2]))
-            shader.uniform_sampler("matcap", lighting[1])
+            diffuse, specular = lighting[1]
+            shader.uniform_sampler("matcap", diffuse)
+            shader.uniform_sampler("matcapSpecular", specular or diffuse)
+            shading = getattr(getattr(bpy.context, "space_data", None), "shading", None)
+            shader.uniform_int("specular", int(specular is not None and bool(
+                getattr(shading, "show_specular_highlight", True))))
         batch.draw(shader)
 
     def silhouette_indices(self, eye, perspective, *, face=0):

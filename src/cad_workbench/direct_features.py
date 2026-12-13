@@ -39,6 +39,7 @@ MERGE_FLUSH_TOOLTIP = "Join neighboring faces when the push makes their surfaces
 ENGINE_RESTART_SECONDS = 0.8
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 _review_previews = {}
+_push_drag = None   # the running Push Face arrow drag: its arrow follows the dragged size
 
 
 class CADWORKBENCH_PG_fillet_options(bpy.types.PropertyGroup):
@@ -240,7 +241,28 @@ def selected_feature(context):
     return None
 
 
-def handle_pose(context, kind):
+def push_offset(context, obj):
+    """The size a Push Face on `obj` shows now (its arrow drag, else its open settings panel), so the arrow
+    sits on the pushed face instead of inside the body."""
+    drag = _push_drag
+    try:
+        if drag is not None and drag.preview_source == obj:
+            return drag.drag_size()
+    except ReferenceError:
+        pass
+    for panel in viewport_dialog._open_panels:
+        operator = panel.operator
+        try:
+            if (panel.area == context.area and isinstance(operator, CADWORKBENCH_OT_direct_feature)
+                    and operator.kind == "PUSH_FACE" and not operator.drag and not operator.target
+                    and getattr(operator, "dialog_object", None) == obj):
+                return operator.distance
+        except ReferenceError:
+            continue
+    return 0.0
+
+
+def handle_pose(context, kind, *, follow=True):
     obj = context.active_object
     selection = context.window_manager.cad_workbench_selection
     point = obj.matrix_world @ Vector(selection.point)
@@ -249,15 +271,20 @@ def handle_pose(context, kind):
     eye = rotation @ Vector((0, 0, 1))
     up = rotation @ Vector((0, 1, 0))
     if kind == "PUSH_FACE":
+        scale = millimeters_per_unit(context.scene)
+        offset = push_offset(context, obj) / scale if follow else 0.0
         cylinder = viewport.geometry(context, obj).cylinder
         if cylinder and cylinder["face"] == selection.index:
-            scale = millimeters_per_unit(context.scene)
             base = Vector(cylinder["base"]) / scale
             direction = Vector(cylinder["axis"])
             local = Vector(selection.point)
             center = base + direction * (local - base).dot(direction)
-            radial = (local - center).normalized() * (cylinder["radius"] / scale)
+            radius = cylinder["radius"] / scale
+            radial = (local - center).normalized() * max(radius + offset, radius * 0.05)
             return direct.radial_handle(context, obj, center, direction, radial)
+        if offset and axis.length_squared > 1e-12:
+            # The face moves along its normal; world units follow the body's scale along it.
+            point = obj.matrix_world @ (Vector(selection.point) + Vector(selection.axis).normalized() * offset)
     if kind == "FILLET":
         tangent = axis.normalized()
         model = viewport.geometry(context, obj)
@@ -360,6 +387,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             self.clamp_size = context.scene.cad_workbench_fillet_options.clamp_size
         if not self.properties.is_property_set("overdrive"):
             self.overdrive = context.scene.cad_workbench_fillet_options.overdrive
+        self.held_panel = None
         handoff = self.take_over_review(context) if self.drag else None
         if self.edit_selected:
             if selected_feature(context) != "EDIT_FILLET":
@@ -425,6 +453,8 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                     or context.window_manager.invoke_props_dialog(self, title=label))
 
         point, axis = handle_pose(context, "EDIT_FILLET" if self.edit_selected else self.kind)
+        if self.kind == "PUSH_FACE":
+            face_point, _ = handle_pose(context, self.kind, follow=False)
         scale = millimeters_per_unit(context.scene)
         start = location_3d_to_region_2d(context.region, context.region_data, point)
         end = location_3d_to_region_2d(context.region, context.region_data, point + axis / scale)
@@ -439,6 +469,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                     direction = upright if delta.length < 0.1 * upright.length else delta
                     delta = direction.normalized() * upright.length
         if delta.length_squared < 1e-6:
+            self.release_panel(context)
             return {"CANCELLED"}
         self.screen_to_mm = delta / delta.length_squared
         self.mouse_start = Vector((event.mouse_x, event.mouse_y))
@@ -457,6 +488,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         self.preview_source = context.active_object
         self.model_source = self.preview_source.cad_workbench_operand_a if self.edit_selected else self.preview_source
         if self.model_source is None or BREP_KEY not in self.model_source:
+            self.release_panel(context)
             return {"CANCELLED"}
         self.source_brep = self.model_source[BREP_KEY]
         self.snap_origin = self.snap_axis = None
@@ -468,7 +500,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             self.snap_axis, self.snap_unit = snapping.face_snap_axis(
                 self.model_source.matrix_world, Vector(selection.axis), scale,
             )
-            self.snap_origin = point
+            self.snap_origin = face_point   # snapped sizes are measured from the face before the push
         self.awaiting_confirmation = False
         self.review_drag = False
         # Previews while dragging are meshed coarser; the released size gets the scene's mesh (refine_preview).
@@ -477,12 +509,20 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         self.timer = context.window_manager.event_timer_add(interval, window=context.window)
         cad_ui.set_active_tool(context, label)
         context.area.header_text_set(f"{label}   {self.distance:.3f} mm")
+        if self.held_panel is not None:
+            # The settings panel stays on screen during the drag; only its preview gives way to the drag's.
+            self.held_panel.operator.dialog_preview.queue(None)
+        if self.kind == "PUSH_FACE":
+            global _push_drag
+            _push_drag = self
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
     def take_over_review(self, context):
-        """A drag on the arrow while this body's settings panel is still open: close that panel and go on from
-        its size and options. Returns the size the drag starts from, or None when no such panel is open."""
+        """A drag on the arrow while this body's settings panel is still open: go on from its size and options.
+        The panel stays on screen (held) and takes the released size back; one it cannot take is closed.
+        Returns the size the drag starts from, or None when no such panel is open."""
+        target = context.active_object.name if self.edit_selected and context.active_object else ""
         for panel in list(viewport_dialog._open_panels):
             old = panel.operator
             try:
@@ -497,10 +537,62 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             if self.kind == "FILLET" and old.kind == "FILLET":
                 self.profile, self.tension, self.end_radius = old.profile, old.tension, old.end_radius
             self.clamp_size, self.overdrive = old.clamp_size, old.overdrive
-            old.superseded = True
-            panel.cancel(context)
+            if getattr(old, "dialog_preview", None) is not None and old.target == target:
+                self.held_panel, self.held_distance = panel, old.distance
+            else:
+                old.superseded = True
+                panel.cancel(context)
             return start
         return None
+
+    def release_panel(self, context):
+        """Give the held settings panel back its own preview after a cancelled drag."""
+        panel, self.held_panel = getattr(self, "held_panel", None), None
+        if panel is None:
+            return
+        try:
+            if panel in viewport_dialog._open_panels:
+                panel.operator.distance = self.held_distance
+                panel.operator.check(context)
+                from . import cad_ui
+
+                cad_ui.set_active_tool(context, panel.title)
+                panel.area.tag_redraw()
+        except ReferenceError:
+            pass
+
+    def hand_back(self, context):
+        """The drag ends in the settings panel that stayed open: it takes the released size and its preview."""
+        panel = self.held_panel
+        old = panel.operator
+        settings = self.settings()
+        if settings["kind"] != old.kind and not old.can_switch_shape():
+            return None
+        result = self.preview_result if self.preview_amount == self.distance else None
+        if result is not None:
+            settings = chamfers.applied_size(settings, result)
+        error = self.preview_error if self.last_attempt == self.distance else ""
+        self.finish_drag(context)
+        self.held_panel = None
+        old.kind = settings["kind"]
+        old.distance = settings["distance"]
+        old.dialog_snapshot = settings, self.source_brep
+        old.dialog_result, old.dialog_error = result, error
+        preview = old.dialog_preview
+        request = old.dialog_request(context)
+        if result is not None:
+            preview.request = preview.completed = request
+            preview.result, preview.error = result, ""
+            preview.show(result)
+        else:
+            preview.queue(request)
+            preview.error = error
+        old.check(context)
+        from . import cad_ui
+
+        cad_ui.set_active_tool(context, panel.title)
+        panel.area.tag_redraw()
+        return {"CANCELLED"}
 
     def can_switch_shape(self):
         # A new edge feature can turn into the other kind; a History step keeps its kind.
@@ -641,6 +733,13 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                         self.preview_error = ""
             except ERRORS as error:
                 self.last_attempt, self.preview_error = amount, str(error)
+        if (panel := getattr(self, "held_panel", None)) is not None and not self.dragging_chamfer():
+            try:
+                if panel.operator.kind == self.kind and panel.operator.distance != amount:
+                    panel.operator.distance = amount   # the held panel shows the dragged size
+                    panel.area.tag_redraw()
+            except ReferenceError:
+                self.held_panel = None
         label = self.drag_label()
         detail = self.preview_error or ("Size limit" if amount != self.distance else "")
         status = f"{label}   {abs(amount):.3f} mm" if self.dragging_chamfer() else f"{label}   {amount:.3f} mm"
@@ -698,9 +797,16 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                 self.preview_amount = self.last_attempt = self.distance
         if not self.edit_selected and abs(self.distance) < 0.001:
             self.finish_drag(context)
+            self.release_panel(context)
             return {"CANCELLED"}
         self.refine_preview(context)
         if self.review_drag:
+            if self.held_panel is not None:
+                if (handed := self.hand_back(context)) is not None:
+                    return handed
+                panel, self.held_panel = self.held_panel, None
+                panel.operator.superseded = True
+                panel.cancel(context)
             return self.open_review(context)
         try:
             if self.preview_error and self.last_attempt == self.distance:
@@ -715,6 +821,11 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             self.report({"WARNING"}, self.preview_error)
             return {"RUNNING_MODAL"}
         self.finish_drag(context)
+        if (panel := self.held_panel) is not None:
+            # Enter applied the dragged size: the panel it was taken from has nothing left to apply.
+            self.held_panel = None
+            panel.operator.superseded = True
+            panel.cancel(context)
         return outcome
 
     def refine_preview(self, context):
@@ -756,6 +867,9 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
     def finish_drag(self, context):
         from . import cad_ui, snapping
 
+        global _push_drag
+        if _push_drag is self:
+            _push_drag = None
         snapping.show_axis_cue(context)
         if self.timer is not None:
             context.window_manager.event_timer_remove(self.timer)
@@ -783,6 +897,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             return panel_result
         if not cad_interaction.in_workspace(context) or event.type in {"ESC", "RIGHTMOUSE"}:
             self.finish_drag(context)
+            self.release_panel(context)
             return {"CANCELLED"}
         if (event.type == "LEFTMOUSE" and event.value == "RELEASE") or (
             event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS"

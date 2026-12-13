@@ -1,6 +1,6 @@
 """Fillet Edge settings panel open, the fillet arrow still works: hovering it highlights it (the panel no longer
-eats mouse moves), dragging it goes on from the panel's radius, and releasing reopens one panel at the new
-radius, with the edge still selected."""
+eats mouse moves), dragging it goes on from the panel's radius, and releasing hands the new radius back to the
+same panel (it stays on screen during the drag), with the edge still selected."""
 import gc
 import sys
 import traceback
@@ -202,9 +202,9 @@ def reopened():
     screenshot("after_arrow_drag")
     old = state["operator"]
     distance = open_now[0].operator.distance if open_now else None
-    ok = (len(open_now) == 1 and open_now[0].operator is not old and distance is not None
+    ok = (len(open_now) == 1 and open_now[0].operator is old and distance is not None
           and distance > state["start"] + 0.5)
-    log("PASS" if ok else "FAIL", "dragging the arrow goes on from the panel radius and reopens one panel",
+    log("PASS" if ok else "FAIL", "dragging the arrow goes on from the panel radius and keeps its panel",
         f"{state['start']:.3f} -> {distance} panels={len(open_now)}")
     picked = list(bpy.context.window_manager.cad_workbench_selection.edge_indices) or [
         bpy.context.window_manager.cad_workbench_selection.index]
@@ -217,7 +217,7 @@ def reopened():
 
 @step
 def closed():
-    log("PASS" if not panels() else "FAIL", "Esc closes the reopened panel", len(panels()))
+    log("PASS" if not panels() else "FAIL", "Esc closes the panel", len(panels()))
     return None
 
 

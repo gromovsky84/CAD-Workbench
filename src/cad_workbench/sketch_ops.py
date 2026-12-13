@@ -2,6 +2,7 @@
 """Open CASCADE trim, planar regions and extrusion from a selected region."""
 
 import json
+import math
 
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
@@ -24,6 +25,25 @@ def relative_profile(context, obj, reference, overrides=None):
         reference_local = reference.matrix_parent_inverse @ reference.matrix_basis
         return transformed_profile(context, obj, reference_local.inverted_safe() @ obj_local, overrides)
     return profile_in_plane(context, obj, reference.matrix_world, overrides)
+
+
+def flat_profile(item):
+    """Snap a profile placed on its sketch plane up to float rounding exactly onto it (z = 0). A curve on a
+    tilted face plane is stored a few nanometres off the plane, and OCCT rejects a face whose edges miss it."""
+    m = item["matrix"]
+    if max(abs(m[2][0]), abs(m[2][1]), abs(m[0][2]), abs(m[1][2])) > 1e-5 or abs(m[2][3]) > 0.02:
+        return item
+    a, c, b, d = m[0][0], m[1][0], m[0][1], m[1][1]
+    sx, sy = math.hypot(a, c), math.hypot(b, d)
+    if sx < 1e-12 or sy < 1e-12:
+        return item
+    angle = math.atan2(c, a)
+    flip = -1 if a * d - b * c < 0 else 1
+    cos, sin = math.cos(angle), math.sin(angle)
+    m = [[cos * sx, -sin * sy * flip, 0.0, m[0][3]],
+         [sin * sx, cos * sy * flip, 0.0, m[1][3]],
+         [0.0, 0.0, m[2][2] / abs(m[2][2]) if abs(m[2][2]) > 1e-12 else 1.0, 0.0]]
+    return {**item, "matrix": m}
 
 
 def profile_in_plane(context, obj, matrix, overrides=None):
@@ -65,7 +85,8 @@ def build_regions(context, sources, overrides=None, reference=None, *, allow_emp
         reference = sources[0]
     return run_engine(context, {
         "action": "REGIONS", "allow_empty": allow_empty,
-        "curves": [relative_profile(context, obj, reference, overrides) for obj in sources if not obj.get(curves.TRIM_REMOVED_KEY)],
+        "curves": [flat_profile(relative_profile(context, obj, reference, overrides))
+                   for obj in sources if not obj.get(curves.TRIM_REMOVED_KEY)],
     })
 
 

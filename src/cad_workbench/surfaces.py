@@ -51,7 +51,9 @@ def selection(context, kind):
         elif kind == "LOFT" and obj.get(BREP_KEY):
             if selected.body == obj and selected.single_face:
                 sections.append((obj, selected.index))
-            elif len(edges := edge_groups.get(str(obj.session_uid), ())) == 1:
+            elif edges := edge_groups.get(str(obj.session_uid), ()):
+                # Several picked edges of one body (a Loft's side is an edge per segment): the Whole Side span
+                # takes the side they lie on from the first one.
                 sections.append((obj, -edges[0]))
             elif obj.get(curves.REGION_KEY):
                 sections.append((obj, 1))
@@ -233,6 +235,8 @@ def surface_request(context, sources, config, pending=None, changed_profiles=Non
             request["continuity"] = tuple(config["continuity"])
         if "tension" in config:
             request["tension"] = tuple(config["tension"])
+        if "seam_smoothing" in config:
+            request["seam_smoothing"] = config["seam_smoothing"]
     return request
 
 
@@ -313,6 +317,10 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
     end_continuity: EnumProperty(name="End", items=CONTINUITIES)
     start_tension: tension_property("Start Tension")
     end_tension: tension_property("End Tension")
+    seam_smoothing: FloatProperty(
+        name="Seam Smoothing", min=0.0, max=5.0, default=1.0, precision=2,
+        description="Degrees a G1 Loft may lean off a side made of several faces so their seams leave no crease "
+                    "across it. 0 follows the faces exactly")
     edge_span: EnumProperty(name="Edges", items=(
         ("SIDE", "Whole Side", "Loft from the whole open side (or opening) a picked edge lies on"),
         ("EDGE", "One Edge", "Loft from the picked edge only"),
@@ -353,6 +361,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             legacy = ("G1", "G1") if config.get("tangent") else ("G0", "G0")
             self.start_continuity, self.end_continuity = config.get("continuity", legacy)
             self.start_tension, self.end_tension = config.get("tension", (1.0, 1.0))
+            self.seam_smoothing = config.get("seam_smoothing", 1.0)
             self.edge_span = "SIDE" if config.get("edge_chain", False) else "EDGE"
             self.tangent = False
             guide_start = len(config["faces"]) - config.get("guide_count", 0)
@@ -415,6 +424,10 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             row = self.layout.row(align=True)
             row.label(text="Edges")
             row.prop(self, "edge_span", expand=True)
+            if self.edge_span == "SIDE" and any(
+                    section.face < 0 and mode != "G0" for section, mode in
+                    ((sections[0], self.start_continuity), (sections[-1], self.end_continuity))):
+                self.layout.prop(self, "seam_smoothing", text="Seam Smoothing (deg)")
         row = self.layout.row()
         row.enabled = not any(item.guide for item in self.sections) and self.start_continuity == self.end_continuity == "G0"
         row.prop(self, "ruled", text="Ruled (straight between sections)")
@@ -525,6 +538,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
         config = {"kind": "LOFT", "faces": [face for _, face in all_inputs], "guide_count": len(guides),
                   "ruled": self.ruled, "continuity": modes,
                   "tension": [round(self.start_tension, 4), round(self.end_tension, 4)],
+                  "seam_smoothing": round(self.seam_smoothing, 4),
                   "edge_chain": self.edge_span == "SIDE"}
         return sources, config
 

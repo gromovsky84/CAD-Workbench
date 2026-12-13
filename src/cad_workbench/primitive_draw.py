@@ -9,7 +9,6 @@ from . import cad_interaction, cad_ui, curves, millimeters_per_unit, sketch_edit
 
 
 OBJECT_MODES = snapping.GEOMETRY_MODES | snapping.FACE_MODES
-DEFAULT_MODES = {"VERTEX", "EDGE", "EDGE_MIDPOINT", "FACE"}
 BOX_OPTIONS = (("C", "centered", "From Center"), ("S", "square", "Square Base"))
 _placement_grids = {}
 _box_draws = {}
@@ -81,7 +80,7 @@ def snap_modes(context, event):
         return set(), set()
     configured = snapping.modes(context, event)
     objects, grid = configured & OBJECT_MODES, configured & snapping.GRID_MODES
-    return (objects, grid) if objects or grid else (DEFAULT_MODES, set())
+    return objects, grid
 
 
 def plane_point(context, event, frame, *, exact, project=False):

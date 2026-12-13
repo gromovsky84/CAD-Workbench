@@ -122,6 +122,120 @@ def loft_sheet_side_g1():
 
 
 
+@case("Loft from the joined sides of a Loft and the Loft built on from it to a curve beside them, at large size")
+def loft_joined_sides():
+    k = 20   # metre-sized sheets
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+
+    def line(a, b):
+        return {"profile": {"kind": "POLY", "closed": False, "segments": [[[v * k for v in a], [v * k for v in b]]]},
+                "matrix": identity}
+
+    def edge_between(brep, a, b):
+        edges = engine.shape_index(engine.read_shape(brep), TopAbs_EDGE)
+        for i in range(1, edges.Extent() + 1):
+            edge = engine.shape_cast("Edge")(edges.FindKey(i))
+            ends = {tuple(round(v / k, 3) for v in BRep_Tool.Pnt_s(vertex).Coord())
+                    for vertex in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))}
+            if ends == {a, b}:
+                return i
+        raise AssertionError(f"no edge from {a} to {b}")
+
+    first = call({"action": "LOFT", "sections": [line((0, 0, 0), (100, 0, 0)), line((0, 100, 0), (100, 100, 0))]})
+    top = edge_between(first["brep"], (0, 100, 0), (100, 100, 0))
+    second = call({"action": "LOFT", "sections": [{"brep": first["brep"], "matrix": identity, "edge": top},
+                                                  line((0, 150, -30), (100, 150, -30))]})
+    side_a = edge_between(first["brep"], (100, 0, 0), (100, 100, 0))
+    side_b = edge_between(second["brep"], (100, 100, 0), (100, 150, -30))
+    result = call({"action": "LOFT", "sections": [
+        {"brep": second["brep"], "matrix": identity, "edge": side_b, "chain": True},
+        line((200, 0, 0), (200, 150, -30)),
+        {"brep": first["brep"], "matrix": identity, "edge": side_a, "chain": True},
+    ]})
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(engine.read_shape(result["brep"]), props)
+    expected = 100 * (100 + math.hypot(50, 30)) * k * k
+    assert abs(props.Mass() - expected) < expected * 0.05, f"area {props.Mass():.0f}, expected about {expected:.0f}"
+    return summary(result)
+
+
+def joined_sheets(k, second_continuity):
+    """A flat sheet, a sheet lofted on from its far edge down to a line (with the given continuity at that edge),
+    and the side items of both sheets at x = 100 k, which continue each other."""
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+
+    def line(a, b):
+        return {"profile": {"kind": "POLY", "closed": False, "segments": [[[v * k for v in a], [v * k for v in b]]]},
+                "matrix": identity}
+
+    def edge_between(brep, a, b):
+        edges = engine.shape_index(engine.read_shape(brep), TopAbs_EDGE)
+        for i in range(1, edges.Extent() + 1):
+            edge = engine.shape_cast("Edge")(edges.FindKey(i))
+            ends = {tuple(round(v / k, 3) for v in BRep_Tool.Pnt_s(vertex).Coord())
+                    for vertex in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))}
+            if ends == {a, b}:
+                return i
+        raise AssertionError(f"no edge from {a} to {b}")
+
+    first = call({"action": "LOFT", "sections": [line((0, 0, 0), (100, 0, 0)), line((0, 100, 0), (100, 100, 0))]})
+    top = edge_between(first["brep"], (0, 100, 0), (100, 100, 0))
+    second = call({"action": "LOFT", "continuity": [second_continuity, "G0"],
+                   "sections": [{"brep": first["brep"], "matrix": identity, "edge": top},
+                                line((0, 150, -30), (100, 150, -30))]})
+    side_a = {"brep": first["brep"], "matrix": identity, "edge": edge_between(first["brep"], (100, 0, 0), (100, 100, 0)),
+              "chain": True}
+    side_b = {"brep": second["brep"], "matrix": identity,
+              "edge": edge_between(second["brep"], (100, 100, 0), (100, 150, -30)), "chain": True}
+    return side_a, side_b, line
+
+
+@case("G1 and G2 Loft from the joined sides of a Loft and the Loft built on from it with G1, at large size")
+def loft_joined_sides_tangent():
+    k = 20
+    side_a, side_b, line = joined_sheets(k, "G1")
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE
+    out = []
+    for mode in ("G1", "G2"):
+        try:
+            result = call({"action": "LOFT", "continuity": [mode, "G0"],
+                           "sections": [side_b, line((200, 0, 30), (200, 150, 0)), side_a]})
+        except Exception as error:
+            if mode == "G2" and "G2" in str(error):
+                out.append(f"G2 refused: {error}")
+                continue
+            raise
+        shape = engine.read_shape(result["brep"])
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(shape, props)
+        # One sheet across both sides: about 100 k wide and as long as the joined side.
+        assert props.Mass() > 100 * 150 * k * k * 0.9, f"{mode}: area {props.Mass():.0f} is too small"
+        out.append(f"{mode}: {summary(result)}")
+    return "; ".join(out)
+
+
+@case("G1 Loft from joined sides that meet at a crease is refused with a clear message")
+def loft_joined_sides_crease():
+    side_a, side_b, line = joined_sheets(20, "G0")
+    try:
+        engine.run({"action": "LOFT", "continuity": ["G1", "G0"],
+                    "sections": [side_b, line((200, 0, 30), (200, 150, 0)), side_a]})
+    except ValueError as error:
+        assert "joined sides" in str(error), str(error)
+        return str(error)
+    raise AssertionError("a G1 Loft across a crease was built")
+
+
 @case("Loft through a curve network between edges of two bodies (sections + guides), at large size")
 def loft_network_between_bodies():
     from OCP.BRep import BRep_Tool
@@ -161,6 +275,57 @@ def loft_network_between_bodies():
               through((40 * k, 40 * k, 20 * k), (60 * k, 30 * k, 20 * k), (80 * k, 20 * k, 10 * k))]
     result = call({"action": "LOFT", "sections": sections, "guides": guides, "continuity": ["G0", "G0"]})
     return summary(result)
+
+
+@case("G1 Loft from a three-face sheet side to a spline, from a user's scene: no ripple bands at the face joints")
+def loft_joint_ripple():
+    from OCP.BRep import BRep_Tool
+    from OCP.GeomLProp import GeomLProp_SLProps
+
+    import json
+
+    request = json.loads((ROOT / "tests" / "data" / "loft_joint_ripple.json").read_text())
+    result = call(request)
+    surface = BRep_Tool.Surface_s(next(iter(engine.shape_faces(engine.read_shape(result["brep"])))))
+    u0, u1, v0, v1 = surface.Bounds()
+    worst = 0.0
+    for v in (0.25, 0.5, 0.75):
+        for k in range(401):
+            props = GeomLProp_SLProps(surface, u0 + (u1 - u0) * k / 400, v0 + (v1 - v0) * v, 2, 1e-9)
+            if props.IsCurvatureDefined():
+                worst = max(worst, abs(props.MaxCurvature()))
+    # Two samples 0.1 % of the length apart at each joint made bands of curvature 0.03-0.09 /mm (radius ~10 mm
+    # on a 20 m surface); the side faces turning at different rates across their seams left dents of 2e-3 /mm.
+    # Smoothed, the surface stays below 1e-3.
+    assert worst < 1e-3, f"curvature spike {worst:.2e} /mm"
+    return f"{summary(result)} max curvature {worst:.1e}"
+
+
+@case("G1 Loft from a three-face side walked backwards, from a user's scene: no crease at the seams, Seam Smoothing 0")
+def loft_seam_crease():
+    import json
+    from OCP.BRep import BRep_Tool
+    from OCP.GeomLProp import GeomLProp_SLProps
+
+    request = json.loads((ROOT / "tests" / "data" / "loft_seam_crease.json").read_text())
+    out = []
+    for smoothing in (None, 0.0):
+        if smoothing is not None:
+            request["seam_smoothing"] = smoothing
+        result = call(request)
+        surface = BRep_Tool.Surface_s(next(iter(engine.shape_faces(engine.read_shape(result["brep"])))))
+        u0, u1, v0, v1 = surface.Bounds()
+        worst = 0.0
+        for v in (0.3, 0.5, 0.7):
+            for k in range(401):
+                props = GeomLProp_SLProps(surface, u0 + (u1 - u0) * k / 400, v0 + (v1 - v0) * v, 2, 1e-9)
+                if props.IsCurvatureDefined():
+                    worst = max(worst, abs(props.MaxCurvature()), abs(props.MinCurvature()))
+        # The side's joints were placed as if it ran forwards (0.47 instead of 0.53) and OCCT sized the end
+        # tangents unevenly there: a crease of 4e-3 /mm across the middle. Smooth, it stays near 1e-3.
+        assert worst < 1.5e-3, f"curvature spike {worst:.2e} /mm (smoothing {smoothing})"
+        out.append(f"{smoothing}: {summary(result)} max curvature {worst:.1e}")
+    return "; ".join(out)
 
 
 @case("Loft G1 from a sheet side to very different sections (plate fails, interpolated surface)")
@@ -378,6 +543,8 @@ def loft_g1_guides():
 @case("Loft between two open boxes with two guides, from a user's scene (guide ends 0.2 microns off the corners)")
 def loft_guides_scene():
     import json
+    import json
+
     request = json.loads((ROOT / "tests" / "data" / "loft_guides_scene.json").read_text(encoding="utf-8"))
     out = [summary(call(request))]
     try:
@@ -1171,6 +1338,56 @@ def _try(request):
         return engine.run(request)
     except Exception as error:   # noqa: BLE001
         return {"error": str(error)}
+
+
+@case("Fillet round a rectangle extruded from a side face of a 9.5 m box (float32 placement), plain and Overdrive")
+def fillet_face_rectangle():
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Pnt
+
+    big = call({"action": "PRIMITIVE", "primitive": "BOX", "dimensions": [9500, 8500, 7500], "start_mm": 0.0,
+                "centered": True})
+    polygon = BRepBuilderAPI_MakePolygon()
+    for x, y in ((0, 0), (2373.13, 0), (2373.13, -2175.016), (0, -2175.016)):
+        polygon.Add(gp_Pnt(x, y, 0))
+    polygon.Close()
+    region = engine.pack_shape(BRepBuilderAPI_MakeFace(polygon.Wire(), True).Face())
+    # The sketch frame on the box's +X face, as Blender's float32 matrices give it: tilted ~4e-7, microns off.
+    noise = 4.33e-7
+    base = {"brep": big["brep"], "matrix": [[0, 1, noise, 2275.0], [noise, 0, 1, -1412.731],
+                                            [1, -noise, noise, -4750.005]]}
+    body = call({"action": "EXTRUDE_FACE", "brep": region, "face": 1, "distance": 6534.82, "join": True, "base": base})
+    shape = engine.read_shape(body["brep"])
+    volume = engine.solid_volume(shape)
+    junction = []
+    for index, edge in enumerate(engine.unique_shapes(shape, TopAbs_EDGE), 1):
+        curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(edge))
+        ends = curve.Value(curve.FirstParameter()), curve.Value(curve.LastParameter())
+        if all(abs(p.Z()) < 1 and -1 < p.X() < 2374 and -2176 < p.Y() < 1 for p in ends):
+            junction.append(index)
+            tolerance = BRep_Tool.Tolerance_s(engine.shape_cast("Edge")(edge))
+            assert tolerance < 1e-4, f"junction edge {index} tolerance {tolerance}"
+    assert len(junction) == 4, junction
+    out, plain = [], {}
+    for overdrive in (False, True):
+        for size in (150.0, 300.0, 371.0, 600.0, 1365.0):
+            result = call({"action": "FILLET", "brep": body["brep"], "edge": junction[0], "edges": junction,
+                           "distance": size, "overdrive": overdrive})
+            gain = engine.solid_volume(engine.read_shape(result["brep"])) - volume
+            # Concave fillets add about perimeter x r^2 x (1 - pi/4); Overdrive must keep the body.
+            expected = 2 * (2373.13 + 2175.016) * size ** 2 * (1 - math.pi / 4)
+            if size <= 600:   # at 1365 mm the mitred corners add a third on top of the straight runs
+                assert 0.9 * expected < gain < 1.25 * expected, (overdrive, size, gain, expected)
+            if overdrive:
+                # Overdrive's corners meet in the plain fillet's mitre (square ends left a notch and a fin).
+                assert abs(gain - plain[size]) < 0.002 * plain[size], (size, gain, plain[size])
+            else:
+                plain[size] = gain
+        out.append(("overdrive " if overdrive else "") + "150-1365 mm")
+    return ", ".join(out)
 
 
 @case("Dragging a FILLET past its limit without Clamp Size: a larger size than one that failed fails at once")

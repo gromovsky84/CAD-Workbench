@@ -32,6 +32,7 @@ MODELING_SHORTCUTS = (
     ("F", False, "PATCH", "Patch", "patch"),
     ("L", True, "LOFT", "Loft", "loft"),
     ("T", False, "TRIM", "Trim", "trim_curve"),
+    ("J", False, "SEW", "Sew Surfaces", "sew_surfaces"),
 )
 
 CURVE_BUTTONS = (
@@ -216,7 +217,7 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
             MenuCommand("Revolve", "cad_workbench.revolve", "MOD_SCREW", enabled=revolve.available(context)),
             MenuCommand("Patch (F)", "cad_workbench.patch", "OUTLINER_OB_SURFACE",
                         enabled=surfaces.available(context, "PATCH")),
-            MenuCommand("Sew Surfaces", "cad_workbench.sew_surfaces", "AUTOMERGE_ON",
+            MenuCommand("Sew Surfaces (J)", "cad_workbench.sew_surfaces", "AUTOMERGE_ON",
                         enabled=surfaces.available(context, "SEW")),
             MenuCommand("Offset Curve", "cad_workbench.offset_curve", "MOD_OFFSET"),
             MenuCommand("Thicken", "cad_workbench.thicken", "MOD_SOLIDIFY"),
@@ -618,7 +619,8 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         if active_tool_label(context) == "Trim":
             return {"CANCELLED"}
         if operation != "TRIM" and not surfaces.available(context, operation):
-            info = surfaces.LOFT_SELECTION if operation == "LOFT" else surfaces.PATCH_SELECTION
+            info = {"LOFT": surfaces.LOFT_SELECTION, "PATCH": surfaces.PATCH_SELECTION}.get(
+                operation, "Select at least two open CAD bodies whose boundary edges meet, then press J.")
             self.report({"INFO"}, info)
             return {"CANCELLED"}
         if menu_is_open(context):
@@ -1319,6 +1321,7 @@ def on_load(_):
     _context_pies.clear()
     subscribe()
     update_active_workspaces()
+    sketch_editor.snap_defaults(bpy.data.scenes)
 
 
 @persistent

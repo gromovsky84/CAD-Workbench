@@ -132,6 +132,16 @@ def bodies():
             cad.select_edges(bpy.context, selection, obj, model, index, Vector(model.edges[index - 1][0]),
                              Vector((0, 0, 1)), bool(picks), False)
             picks.append((obj.name, index))
+        # Several edges picked on one body (a Loft's side is an edge per segment) still make one section.
+        model = module("viewport").geometry(bpy.context, big)
+        extra = next(i for i in range(1, len(model.edges) + 1) if i != picks[0][1])
+        cad.select_edges(bpy.context, selection, big, model, extra, Vector(model.edges[extra - 1][0]),
+                         Vector((0, 0, 1)), True, False)
+        found = [(o.name, f) for o, f in module("surfaces").selection(bpy.context, "LOFT")]
+        log("PASS" if sum(name == big.name and f < 0 for name, f in found) == 1 else "FAIL",
+            "two edges picked on one body make one Loft section", found)
+        cad.select_edges(bpy.context, selection, big, model, extra, Vector(model.edges[extra - 1][0]),
+                         Vector((0, 0, 1)), True, False)
         curve.select_set(True)
         state["picks"] = picks
         view = area.spaces.active.region_3d
@@ -164,9 +174,32 @@ def done_shot():
     if not made and time.monotonic() - state["started"] < 30:
         return "wait"
     log("PASS" if made else "FAIL", "Loft between bodies is created", [o.name for o in made])
+    state["made"] = [o.name for o in made]
+    viewport = module("viewport")
+    original = viewport.Geometry.draw_base_edges
+    state["coloured"] = set()
+
+    def draw_base_edges(geometry, *args, surface_curve=False, **kwargs):
+        if surface_curve:
+            state["coloured"].update(obj.name for obj in bpy.data.objects
+                                     if obj.type == "EMPTY" and viewport._cache.get(obj.session_uid, (None, None))[1] is geometry)
+        return original(geometry, *args, surface_curve=surface_curve, **kwargs)
+
+    viewport.Geometry.draw_base_edges = draw_base_edges
+    state["restore_edges"] = lambda: setattr(viewport.Geometry, "draw_base_edges", original)
+    view3d()[1].tag_redraw()
+    return 0.5
+
+
+@step
+def curve_colour():
+    state["restore_edges"]()
     screenshot("2_bodies_done")
-    for obj in made:
-        bpy.data.objects.remove(obj, do_unlink=True)
+    curve = state["names"][2]
+    log("PASS" if curve in state["coloured"] else "FAIL",
+        "the Loft's source curve is drawn in the surface-curve colour", sorted(state["coloured"]))
+    for name in state["made"]:
+        bpy.data.objects.remove(bpy.data.objects[name], do_unlink=True)
     return 1.0
 
 

@@ -2,7 +2,7 @@
 """Editable Blender curve profiles backed by exact Open CASCADE geometry."""
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 import json
 from math import atan2, comb, copysign, cos, isfinite, pi, sin, tan, tau
@@ -13,7 +13,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 import gpu
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from . import apply_solid, creation_collection, hide_history_source, millimeters_per_unit, rebuild_history, run_engine, show_history_source
 from . import viewport_dialog
@@ -38,6 +38,7 @@ PROFILE_KINDS = (
 )
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 _sketch_display = None
+_series_display = []   # splines finished with Shift, waiting for the Spline Type panel
 _point_move_preview = []
 _point_scale_previews = {}
 _point_axes = {}
@@ -558,16 +559,9 @@ def arc_points(points):
 def curve_snap_modes(context, event, *, free=False, face=False):
     from . import snapping
 
-    active = snapping.modes(context, event)
-    if event.alt or (event.ctrl and context.scene.tool_settings.use_snap):
-        return active
-    if free and not active:
-        active.update(snapping.GEOMETRY_MODES)
-        if face:
-            active.add("FACE")
-    if not active & snapping.GEOMETRY_MODES:
-        active.add("VERTEX")
-    return active
+    # Exactly the elements switched on in the CAD panel (Ctrl inverts the Snapping switch, Alt turns it off):
+    # snapping off, or an element off, means no snapping to it anywhere.
+    return snapping.modes(context, event)
 
 
 def spline_knots(profile):
@@ -681,7 +675,24 @@ def sketch_display(context, points, kind, matrix, marker=None, closed=False, mar
     context.area.tag_redraw()
 
 
+def series_display(context, drafts):
+    """Show the splines of a Shift series next to the one being drawn (or edited in the Spline Type panel)."""
+    scale = millimeters_per_unit(context.scene)
+    _series_display[:] = []
+    for matrix, sketch in drafts:
+        drawn = sketch_path(sketch["points"], "BEZIER", sketch["closed"], sketch.get("start_tangent"),
+                            sketch.get("spline_type", "FIT"), sketch.get("spline_degree"), sketch.get("end_tangent"))
+        _series_display.append(([matrix @ (point / scale) for point in drawn],
+                                [matrix @ (Vector(point) / scale) for point in sketch["points"]],
+                                sketch.get("spline_type") == "CONTROL", sketch["closed"]))
+    context.area.tag_redraw()
+
+
 def draw_sketch():
+    for line, points, control, closed in _series_display:
+        if control:
+            draw_sketch_control_polygon(points, closed)
+        draw_sketch_path(line, points)
     if _sketch_display is not None:
         line, points, _, _, _, _, control, closed = _sketch_display
         if control:
@@ -747,6 +758,7 @@ def clear_sketch(context):
 
     global _sketch_display
     _sketch_display = None
+    _series_display.clear()
     _point_move_preview.clear()
     context.area.header_text_set(None)
     cad_ui.set_active_tool(context)
@@ -791,6 +803,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             editing = sketch_editor.session(context)
         if (self.kind == "CIRCLE" and editing is None) or context.area is None or context.area.type != "VIEW_3D":
             return self.execute(context)
+        self.series = []   # splines finished with Shift+Enter / Shift+right-click: one Spline Type panel for all
+        self.finish_more = False
         self.begin_drawing(context, editing)
         context.window_manager.modal_handler_add(self)
         if self.kind == "BEZIER" and not self.single and getattr(self, "viewport_panel", None) is None:
@@ -824,10 +838,13 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         self.axis_lock = None
         self.tangent_enabled = (self.kind == "BEZIER" and self.tangent_snap) or (self.kind == "ARC" and self.tangent)
         self.guide = None
+        if editing is not None and self.kind not in {"RECT", "CIRCLE"}:
+            sketch_editor.leave_face_plane(context)
         self.plane = editing.anchor.matrix_world.copy() if editing else context.scene.cursor.matrix.copy()
         self.initial_plane = self.plane.copy()
         self.start_anchor = None
         self.face_start = None
+        self.shape_host = None
         anchor = editing.anchor if editing else None
         self.free = anchor is not None and anchor.get(sketch_editor.PROJECTION_KEY) == "FREE"
         free_snap = self.free and not anchor.get(sketch_editor.FACE_LOCK_KEY)
@@ -841,6 +858,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             "ARC": "",
         }.get(self.kind, "Click points · Enter or RMB finishes open · C closes · Backspace removes"
               if not self.single else "Click the start and end of the line")
+        if self.kind == "BEZIER" and not self.single:
+            prompt += " · Shift+Enter / Shift+RMB starts another spline"
         if self.spatial:
             prompt += " · X/Y/Z lock the next point · Alt disables snapping"
         elif self.free_shape:
@@ -875,6 +894,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         return [points[0], points[2], points[1]] if self.kind == "ARC" and len(points) == 3 else points
 
     def reset_face_start(self, context):
+        self.shape_host = None
         if self.face_start is not None:
             anchor, plane = self.face_start
             anchor.parent = anchor.cad_workbench_sketch_host = None
@@ -883,6 +903,9 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             self.start_anchor, self.plane, self.face_start = anchor, plane, None
         else:
             self.plane = self.initial_plane.copy()
+
+    def plane_on_floor(self):
+        return abs(self.plane.translation.z) < 1e-7 and self.plane.col[2].xyz.normalized().z > 0.999999
 
     def on_floor(self):
         return (self.spatial and abs(self.plane.translation.z) < 1e-7
@@ -895,13 +918,19 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         anchor = self.start_anchor
         if ((anchor is None and not self.free_shape) or self.points or event.alt
                 or context.region is None or context.region.type != "WINDOW"
-                or (active & snapping.GRID_MODES and self.on_floor())
                 or not active.intersection(snapping.GEOMETRY_MODES | snapping.FACE_MODES)):
             return False
         workplane = "TANGENT" if self.free_shape else "SPATIAL" if self.spatial else "PLANAR"
         hit = snapping.sketch_start_hit(context, event, active, exact=exact, workplane=workplane)
         if hit is None:
-            return False
+            if not self.free_shape or self.plane_on_floor():
+                return False
+            # Off any body, a free circle or rectangle goes back on the floor, even after one drawn on a face
+            # moved the sketch there.
+            floor = plane_point(context, event, Matrix.Identity(4))
+            if floor is None:
+                return False
+            hit = None, Vector(floor) / millimeters_per_unit(context.scene), Vector((0, 0, 1)), "", None
         host, position, normal, label, source = hit
         align = host is not None or (self.free_shape and normal is not None)
         if not align and abs((self.plane.inverted_safe() @ position).z) * millimeters_per_unit(context.scene) <= 0.001:
@@ -913,6 +942,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         if self.kind == "ARC" and self.tangent_enabled and curve_endpoint_direction(link, plane, spatial=self.spatial) is None:
             return False
         if exact:
+            self.shape_host = host
             if anchor is not None:
                 self.face_start = anchor, self.plane.copy()
                 if host is not None:
@@ -937,13 +967,16 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         if (self.spatial or self.free_shape) and context.region is not None and context.region.type == "WINDOW":
             units = millimeters_per_unit(context.scene)
             floor_only = bool(active & snapping.GRID_MODES) and self.axis_lock != "Z" and self.on_floor()
+            # Grid alone keeps a floor drawing on the floor; with Vertex/Edge/Face on too, geometry above the
+            # floor (a box's top corners) wins over the grid.
+            floor_hits = floor_only and not active & (snapping.GEOMETRY_MODES | snapping.FACE_MODES)
 
             def on_floor(world):
                 return abs(world.z) * units <= 0.001
 
             hit = snapping.spatial_hit(context, event, exact=exact, active=active, visible_only=True, include_source=True,
-                                       accept=on_floor if floor_only else None)
-            if hit is not None and floor_only and not on_floor(hit[0]):
+                                       accept=on_floor if floor_hits else None)
+            if hit is not None and floor_hits and not on_floor(hit[0]):
                 hit = None
             if self.spatial and self.points:
                 base = Vector(self.points[-1])
@@ -989,7 +1022,9 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             button, closed = pending
             if event.type == button and event.value == "RELEASE":
                 self.finish_on_release = None
-                return self.finish_tool(context, closed)
+                if closed is None:
+                    return self.finish_series(context)
+                return self.finish_tool(context, closed, more=getattr(self, "finish_more", False))
             if event.type == "ESC":
                 self.finish_on_release = None
             else:
@@ -998,7 +1033,18 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             if (event.type == "RIGHTMOUSE" and event.value == "PRESS" and self.kind in {"POLY", "BEZIER"}
                     and not self.single and len(self.points) >= 2):
                 self.finish_on_release = "RIGHTMOUSE", False
+                self.finish_more = event.shift and self.kind == "BEZIER"
                 return {"RUNNING_MODAL"}
+            if getattr(self, "series", None):
+                if event.value != "PRESS":
+                    return {"RUNNING_MODAL"}
+                # Esc or right-click between splines of a Shift series: the series is done (a spline only begun
+                # is dropped) and the Spline Type panel opens for all of it.
+                self.reset_face_start(context)
+                if event.type == "RIGHTMOUSE":
+                    self.finish_on_release = "RIGHTMOUSE", None
+                    return {"RUNNING_MODAL"}
+                return self.finish_series(context)
             self.reset_face_start(context)
             clear_sketch(context)
             return {"CANCELLED"}
@@ -1022,7 +1068,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             closed = event.type == "C"
             if len(self.points) < (3 if closed else 2):
                 return {"RUNNING_MODAL"}
-            return self.finish_tool(context, closed)
+            return self.finish_tool(context, closed, more=event.shift and self.kind == "BEZIER" and not self.single)
         projection = sketch_editor.PROJECTION_SHORTCUTS.get(event.type)
         if projection and event.value == "PRESS" and not (event.ctrl or event.alt or event.shift or event.oskey):
             editing = sketch_editor.session(context)
@@ -1071,6 +1117,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 )
                 if closes and is_click:
                     self.finish_on_release = "LEFTMOUSE", True
+                    self.finish_more = event.shift and self.kind == "BEZIER" and not self.single
                     return {"RUNNING_MODAL"}
                 if closes:
                     point, link, snapped = self.points[0], None, "Close loop"
@@ -1119,10 +1166,24 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return curve_endpoint_direction(self.connections[0], self.plane, spatial=self.spatial)
         return None
 
-    def finish_tool(self, context, closed):
+    def finish_series(self, context):
+        """Open the Spline Type panel for the splines finished with Shift (the last one holds the others)."""
+        series, self.series = self.series, []
+        self.close_drawing_panel(context)
+        draft = series.pop()
+        draft.others = series
+        return self.open_spline_type(draft)
+
+    def open_spline_type(self, draft):
+        key = uuid4().hex
+        _spline_drafts[key] = draft
+        result = bpy.ops.cad_workbench.spline_type("INVOKE_DEFAULT", True, draft_token=key)
+        if result != {"RUNNING_MODAL"}:
+            _spline_drafts.pop(key, None)
+        return {"FINISHED"} if result == {"RUNNING_MODAL"} else result
+
+    def finish_tool(self, context, closed, *, more=False):
         if self.kind == "BEZIER":
-            self.close_drawing_panel(context)
-            key = uuid4().hex
             sketch = {"kind": "BEZIER", "points": self.points, "closed": closed, "spline_type": self.spline_type}
             if not closed and len(self.connections) >= 2:
                 # Both ends that land on the end of another curve can join it smoothly; the Spline Type panel
@@ -1134,12 +1195,22 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                     sketch["start_tangent" + suffix] = list(start)
                 if end is not None:
                     sketch["end_tangent" + suffix] = list(-end)   # arrive heading into the other curve
-            _spline_drafts[key] = SplineDraft(self.plane.copy(), sketch, connections=self.connections,
-                                              face_start=self.face_start)
-            result = bpy.ops.cad_workbench.spline_type("INVOKE_DEFAULT", True, draft_token=key)
-            if result != {"RUNNING_MODAL"}:
-                _spline_drafts.pop(key, None)
-            return {"FINISHED"} if result == {"RUNNING_MODAL"} else result
+            draft = SplineDraft(self.plane.copy(), sketch, connections=self.connections, face_start=self.face_start)
+            series = getattr(self, "series", [])
+            if more:
+                # Shift: keep drawing; one Spline Type panel at the end applies to the whole series.
+                series.append(draft)
+                self.series = series
+                series_display(context, [(item.matrix, item.sketch) for item in series])
+                self.points, self.connections = [], []
+                self.face_start, self.axis_lock, self.guide = None, None, None
+                sketch_display(context, [], self.kind, self.plane)
+                return {"RUNNING_MODAL"}
+            self.close_drawing_panel(context)
+            if series:
+                self.series = []
+                draft.others = series
+            return self.open_spline_type(draft)
         clear_sketch(context)
         name = next(label for kind, label, _ in PROFILE_KINDS if kind == self.kind)
         try:
@@ -1147,7 +1218,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 center, rim = map(Vector, self.points)
                 matrix = self.plane.copy()
                 matrix.translation = self.plane @ (center / millimeters_per_unit(context.scene))
-                create_profile(context, f"CAD {name}", matrix, radius=(rim - center).length)
+                obj = create_profile(context, f"CAD {name}", matrix, radius=(rim - center).length)
             else:
                 points = rectangle_points(*self.points) if self.kind == "RECT" else self.ordered_points(self.points)
                 sketch = {"kind": self.kind, "points": points, "closed": closed}
@@ -1156,6 +1227,11 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 obj = create_profile(context, f"CAD {name}", self.plane, sketch=sketch)
                 if self.kind != "RECT":
                     link_endpoints(obj, self.ordered_points(self.connections), all_points=self.kind == "ARC")
+            if self.free_shape:
+                from . import sketch_editor
+
+                # A circle or rectangle on a face away from the sketch plane gets its own sketch there.
+                sketch_editor.adopt_plane(context, obj, self.shape_host)
         except ERRORS as error:
             self.reset_face_start(context)
             self.report({"ERROR"}, str(error))
@@ -1234,6 +1310,7 @@ class SplineDraft:
     obj: object = None
     connections: tuple = ()
     face_start: tuple | None = None
+    others: list = field(default_factory=list)   # the rest of a Shift series: the panel applies to them too
 
 
 class CADWORKBENCH_OT_spline_type(viewport_dialog.ViewportDialog, bpy.types.Operator):
@@ -1289,6 +1366,8 @@ class CADWORKBENCH_OT_spline_type(viewport_dialog.ViewportDialog, bpy.types.Oper
             row = self.layout.row(align=True)
             for name in ends:
                 row.prop(self, name)
+        if draft is not None and draft.others:
+            viewport_dialog.note(self.layout, f"Applies to {len(draft.others) + 1} splines")
         if self.spline_type == "CONTROL":
             self.layout.prop(self, "degree")
             self.layout.prop(self, "subdivisions")
@@ -1308,16 +1387,19 @@ class CADWORKBENCH_OT_spline_type(viewport_dialog.ViewportDialog, bpy.types.Oper
         sketch_display(context, sketch["points"], "BEZIER", draft.matrix, closed=sketch["closed"],
                        tangent=sketch.get("start_tangent"), spline_type=self.spline_type,
                        spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"))
+        series_display(context, [(other.matrix, self.result_sketch(other)) for other in draft.others])
         cad_ui.set_active_tool(context, "Spline Type")
         return True
 
     def cancel(self, context):
         draft = _spline_drafts.pop(self.draft_token, None)
-        if draft is not None and draft.face_start is not None:
-            anchor, plane = draft.face_start
-            anchor.parent = anchor.cad_workbench_sketch_host = None
-            anchor.matrix_world = plane
-            context.view_layer.update()
+        # The first spline of a series may have moved the sketch onto a face: undo that.
+        for item in reversed([*draft.others, draft] if draft is not None else []):
+            if item.face_start is not None:
+                anchor, plane = item.face_start
+                anchor.parent = anchor.cad_workbench_sketch_host = None
+                anchor.matrix_world = plane
+                context.view_layer.update()
         clear_sketch(context)
 
     def result_sketch(self, draft):
@@ -1342,11 +1424,12 @@ class CADWORKBENCH_OT_spline_type(viewport_dialog.ViewportDialog, bpy.types.Oper
         sketch = self.result_sketch(draft)
         try:
             if draft.obj is None:
-                obj = create_profile(context, "CAD Bézier" if self.spline_type == "FIT" else "CAD B-Spline",
-                                     draft.matrix, sketch=sketch)
-                if not sketch["closed"]:
-                    if draft.connections:
-                        ends = [draft.connections[0], *([None] * (len(sketch["points"]) - 2)), draft.connections[-1]]
+                for item in [*draft.others, draft]:
+                    made = self.result_sketch(item)
+                    obj = create_profile(context, "CAD Bézier" if self.spline_type == "FIT" else "CAD B-Spline",
+                                         item.matrix, sketch=made)
+                    if not made["closed"] and item.connections:
+                        ends = [item.connections[0], *([None] * (len(made["points"]) - 2)), item.connections[-1]]
                         link_endpoints(obj, ends)
             else:
                 commit_points(context, {draft.obj: (SKETCH_KEY, json.dumps(sketch))})

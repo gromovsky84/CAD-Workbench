@@ -930,6 +930,7 @@ class CADWORKBENCH_OT_open(bpy.types.Operator):
         if not context.workspace.get(WORKSPACE_KEY):
             cad_mode.remember_workspace(context.window, context.workspace)
         upgrade_history_visibility(context)
+        sketch_editor.snap_defaults([context.scene])
         cad = next((item for item in bpy.data.workspaces if item.get(WORKSPACE_KEY)), None)
         if cad is None:
             before = {item.as_pointer() for item in bpy.data.workspaces}

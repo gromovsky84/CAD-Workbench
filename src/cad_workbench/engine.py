@@ -314,16 +314,20 @@ def near_contact_gap(first, second, limit):
 
 
 def boolean_operation(kind, first, second):
-    """BRepAlgoAPI Cut/Fuse/Common; faces left a float32 step off flush (`boolean_fuzz`) meet."""
+    """BRepAlgoAPI Cut/Fuse/Common; faces left a float32 step off flush (`boolean_fuzz`) meet. `second` may be a
+    list of tools: tools that overlap each other must go in separately, never in one compound (a compound of
+    overlapping solids is not a valid argument; Fuse then returns little more than the overlaps)."""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 
     operation = {"CUT": BRepAlgoAPI_Cut, "FUSE": BRepAlgoAPI_Fuse, "COMMON": BRepAlgoAPI_Common}[kind]()
     arguments, tools = (collection_type("shape_list")() for _ in range(2))
     arguments.Append(first)
-    tools.Append(second)
+    seconds = list(second) if isinstance(second, (list, tuple)) else [second]
+    for tool in seconds:
+        tools.Append(tool)
     operation.SetArguments(arguments)
     operation.SetTools(tools)
-    if fuzz := boolean_fuzz(first, second):
+    if fuzz := max((boolean_fuzz(first, tool) for tool in seconds), default=0.0):
         operation.SetFuzzyValue(fuzz)
     operation.Build()
     return operation
@@ -1984,8 +1988,9 @@ def extended_face(face, middle, reach):
     return built.Face() if built.IsDone() else None
 
 
-def overdrive_region(kind, body, edge, distance, reach):
-    """(material to remove or add, convex, blended faces of the region) for one edge, or None."""
+def overdrive_region(kind, body, edge, distance, reach, mitres=None):
+    """(material to remove or add, convex, blended faces of the region) for one edge, or None.
+    `mitres` maps "first"/"last" to the away-tangent of another blended edge meeting this one at that end."""
     from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex
@@ -2077,14 +2082,20 @@ def overdrive_region(kind, body, edge, distance, reach):
         return None
     region = operation.Shape()
     region_faces = [piece for face in blend_faces for piece in (list(operation.Modified(face)) or [face])]
-    # Open edge: keep the region between the planes square to the edge at its ends.
+    # Open edge: keep the region between the planes square to the edge at its ends; where another blended edge
+    # meets this one, the plane halfway between the two edges instead, so the two regions meet in a mitre the
+    # way the corner of a plain fillet does (square ends left a notch and a fin at each corner).
     if not BRep_Tool.IsClosed_s(edge):
-        for parameter, sign in ((first, 1.0), (last, -1.0)):
+        for parameter, sign, end in ((first, 1.0, "first"), (last, -1.0, "last")):
             point, tangent = gp_Pnt(), gp_Vec()
             curve.D1(parameter, point, tangent)
             if tangent.Magnitude() < 1e-12:
                 return None
-            direction = gp_Dir(tangent.Multiplied(sign))
+            away = tangent.Multiplied(sign).Normalized()
+            other = (mitres or {}).get(end)
+            if other is not None and away.Subtracted(other).Magnitude() > 1e-6:
+                away = away.Subtracted(other)
+            direction = gp_Dir(away)
             half = BRepBuilderAPI_MakeFace(gp_Pln(point, direction), -reach, reach, -reach, reach).Face()
             clip = BRepAlgoAPI_Splitter()
             parts, cutters = collection_type("shape_list")(), collection_type("shape_list")()
@@ -2203,6 +2214,35 @@ def surface_size(face):
     return math.sqrt(bounds.SquareExtent()) if not bounds.IsVoid() else 1.0
 
 
+def edge_mitres(edges):
+    """For each edge, {"first"/"last": unit tangent leaving the vertex along the one other edge that shares it}."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopExp import TopExp
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    ends = []
+    for edge in edges:
+        curve = BRepAdaptor_Curve(edge)
+        entry = {}
+        for end, vertex, parameter, sign in (("first", TopExp.FirstVertex_s(edge, True), curve.FirstParameter(), 1.0),
+                                             ("last", TopExp.LastVertex_s(edge, True), curve.LastParameter(), -1.0)):
+            point, tangent = gp_Pnt(), gp_Vec()
+            curve.D1(parameter, point, tangent)
+            if tangent.Magnitude() > 1e-12:
+                entry[end] = (vertex, tangent.Multiplied(sign).Normalized())
+        ends.append(entry)
+    result = []
+    for index, entry in enumerate(ends):
+        mitres = {}
+        for end, (vertex, _) in entry.items():
+            others = [direction for other_index, other in enumerate(ends) if other_index != index
+                      for other_vertex, direction in other.values() if other_vertex.IsSame(vertex)]
+            if len(others) == 1:
+                mitres[end] = others[0]
+        result.append(mitres)
+    return result
+
+
 def overdrive_blend(kind, body, selected, distance):
     """(shape, generated face numbers) of a Fillet/Chamfer that cuts through whatever lies under it, or None."""
     from OCP.Bnd import Bnd_Box
@@ -2212,8 +2252,9 @@ def overdrive_blend(kind, body, selected, distance):
     BRepBndLib.Add_s(body, bounds, False)
     reach = 4 * (math.sqrt(bounds.SquareExtent()) + distance)
     removed, added = [], []
-    for edge in selected:
-        found = overdrive_region(kind, body, edge, distance, reach)
+    mitres = edge_mitres(selected)
+    for index, edge in enumerate(selected):
+        found = overdrive_region(kind, body, edge, distance, reach, mitres[index])
         if found is None:
             return None
         region, convex, faces = found
@@ -2222,8 +2263,8 @@ def overdrive_blend(kind, body, selected, distance):
     for regions, operation_kind in ((removed, "CUT"), (added, "FUSE")):
         if not regions:
             continue
-        tool = regions[0][0] if len(regions) == 1 else compound_of([region for region, _ in regions])
-        operation = boolean_operation(operation_kind, shape, tool)
+        # The regions of edges that meet at a corner overlap: each goes in as its own tool.
+        operation = boolean_operation(operation_kind, shape, [region for region, _ in regions])
         if not operation.IsDone():
             return None
         shape = operation.Shape()
@@ -4293,6 +4334,9 @@ def prism_boolean(body, prisms, *, subtract=False, allow_disjoint=False, protect
         tools.Append(prism)
     operation.SetArguments(bases)
     operation.SetTools(tools)
+    # A sketch on a body's face lies a float32 step off it: let such a flush prism still meet the face.
+    if fuzz := max((boolean_fuzz(body, prism) for prism in prisms), default=0.0):
+        operation.SetFuzzyValue(fuzz)
     operation.Build()
     if not operation.IsDone():
         return None
@@ -4924,10 +4968,13 @@ def extrude_face(request):
         raise ValueError("Enter a nonzero extrusion distance.")
     source = read_shape(request["brep"])
     indices = dict.fromkeys(request.get("faces") or [request["face"]])
+    base = (placed_shape(request["base"]) if "base" in request else source) if request.get("join") else None
     prisms = []
     for index in indices:
         face = face_at(source, index)
         vector = extrusion_normal(face).Multiplied(distance) if request.get("along_normal") else gp_Vec(0, 0, distance)
+        if base is not None:
+            face, vector = flush_on_base(face, vector, base)
         prisms.append(face_prism(face, vector))
     if not request.get("join"):
         if len(prisms) == 1:
@@ -4937,7 +4984,6 @@ def extrude_face(request):
             raise ValueError("Could not extrude the selected faces together at this distance.")
         return result
 
-    base = placed_shape(request["base"]) if "base" in request else source
     if len(unique_shapes(base, TopAbs_SOLID)) != 1:
         raise ValueError("Join needs one closed base solid.")
     cut = distance < 0 and request.get("along_normal")
@@ -4952,6 +4998,64 @@ def extrude_face(request):
     if solid_volume(result) - volume <= max(1e-8, volume * 1e-9):
         raise ValueError("Join adds no material. Extrude outward or switch to New Body.")
     return result
+
+
+def flush_on_base(face, vector, base):
+    """(face, vector) moved onto the plane of the base face a sketch region was drawn on. Blender's float32
+    matrices leave such a region tilted by ~1e-7 and microns off that face; joined with a fuzzy Boolean, the
+    edges round the extrusion then carry ~0.003 mm tolerances, and fillets along them fail at sizes in between
+    ones that build (a rectangle on a 9.5 m box: 253 and 600 mm built, 300 mm failed)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_VERTEX
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Trsf, gp_Vec
+
+    surface = BRepAdaptor_Surface(face, False)
+    if surface.GetType() != GeomAbs_Plane:
+        return face, vector
+    normal = surface.Plane().Position().Direction()
+    points = [BRep_Tool.Pnt_s(shape_cast("Vertex")(vertex)) for vertex in unique_shapes(face, TopAbs_VERTEX)]
+    if not points:
+        return face, vector
+    bounds = Bnd_Box()
+    BRepBndLib.Add_s(base, bounds, False)
+    BRepBndLib.Add_s(face, bounds, False)
+    reach = max(abs(value) for corner in (bounds.CornerMin(), bounds.CornerMax()) for value in corner.Coord())
+    limit = max(BOOLEAN_FUZZ, reach * 2e-6)
+    best = None
+    for other in shape_faces(base):
+        plane_surface = BRepAdaptor_Surface(other, False)
+        if plane_surface.GetType() != GeomAbs_Plane:
+            continue
+        plane = plane_surface.Plane()
+        direction = plane.Position().Direction()
+        angle = normal.Angle(direction)
+        angle = min(angle, math.pi - angle)
+        if angle > 1e-5:
+            continue
+        gap = max(plane.Distance(point) for point in points)
+        if gap <= limit and (best is None or gap < best[0]):
+            best = gap, plane, direction
+    if best is None or best[0] <= 1e-9 and normal.IsParallel(best[2], 1e-12):
+        return face, vector
+    _, plane, direction = best
+    pivot = points[0]
+    turn = gp_Trsf()
+    target = direction if normal.Dot(direction) > 0 else direction.Reversed()
+    if not normal.IsParallel(target, 1e-15):
+        axis = normal.Crossed(target)
+        turn.SetRotation(gp_Ax1(pivot, gp_Dir(axis.XYZ())), normal.Angle(target))
+    moved = pivot.Transformed(turn)
+    offset = gp_Vec(plane.Location(), moved).Dot(gp_Vec(direction))
+    shift = gp_Trsf()
+    shift.SetTranslation(gp_Vec(direction).Multiplied(-offset))
+    transform = shift.Multiplied(turn)
+    flush = shape_cast("Face")(BRepBuilderAPI_Transform(face, transform, True).Shape())
+    return flush, vector.Transformed(turn)
 
 
 def section_axis(face, surface, origin, end, chord):
@@ -5283,13 +5387,16 @@ def loft_surface(request):
     continuity = request.get("continuity", ("G1", "G1") if request.get("tangent") else ("G0", "G0"))
     if request.get("guides") or any(mode != "G0" for mode in continuity):
         tension = tuple(tension_value(value) for value in request.get("tension", (1.0, 1.0)))
-        if not request.get("guides") and len(request["sections"]) == 2 and (
-                (shape := cornered_loft(request["sections"], continuity, tension)) is not None):
+        sections = join_supported_sides(request["sections"], continuity)
+        if not request.get("guides") and len(sections) == 2 and (
+                (shape := cornered_loft(sections, continuity, tension)) is not None):
             return shape
-        return constrained_loft(request["sections"], request.get("guides", ()), continuity, tension)
+        return constrained_loft(sections, request.get("guides", ()), continuity, tension,
+                                smoothing=float(request.get("seam_smoothing", JOINT_SMOOTHING)))
 
-    sections = []
+    sections, from_edges = [], []
     for item in request["sections"]:
+        from_edges.append("edge" in item)
         if "profile" in item:
             sections.append(shape_cast("Wire")(placed_shape(item)))
             continue
@@ -5302,6 +5409,7 @@ def loft_surface(request):
                 raise ValueError("Each loft section must have a single contour without holes.")
             wire = BRepTools.OuterWire_s(face)
         sections.append(shape_cast("Wire")(transform_shape(wire, item["matrix"])))
+    sections = join_touching_sides(sections, from_edges)
     if len(sections) < 2:
         raise ValueError("Select at least two loft sections.")
     closed = sections[0].Closed()
@@ -5320,6 +5428,148 @@ def loft_surface(request):
     if not loft.IsDone():
         raise ValueError("Could not loft these sections. Check their order and spacing.")
     return loft.Shape()
+
+
+def join_touching_sides(sections, from_edges, groups=None):
+    """Body sides that continue each other end to end (the side of a Loft and of the Loft built on from it)
+    form one section: lofted one after the other they make the surface fold back on itself. `groups`, when
+    given, receives for each returned section the indices of the input sections it joins."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeWire
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS_Vertex
+
+    def ends(wire):
+        first, last = TopoDS_Vertex(), TopoDS_Vertex()
+        TopExp.Vertices_s(wire, first, last)
+        return BRep_Tool.Pnt_s(first), BRep_Tool.Pnt_s(last)
+
+    def touching(a, b):
+        if a.Closed() or b.Closed():
+            return False
+        points_a, points_b = ends(a), ends(b)
+        size = max(points_a[0].Distance(points_a[1]), points_b[0].Distance(points_b[1]), 1.0)
+        tolerance = max(SURFACE_TOLERANCE, size * 1e-6)
+        return any(p.Distance(q) <= tolerance for p in points_a for q in points_b)
+
+    sections, from_edges = list(sections), list(from_edges)
+    members = [[index] for index in range(len(sections))]
+    joined = True
+    while joined and len(sections) > 2:
+        joined = False
+        for i in range(len(sections)):
+            for j in range(i + 1, len(sections)):
+                if not (from_edges[i] and from_edges[j] and touching(sections[i], sections[j])):
+                    continue
+                builder = BRepBuilderAPI_MakeWire()
+                builder.Add(sections[i])
+                builder.Add(sections[j])
+                if not builder.IsDone():
+                    continue
+                sections[i] = builder.Wire()
+                members[i] += members[j]
+                del sections[j], from_edges[j], members[j]
+                joined = True
+                break
+            if joined:
+                break
+    if groups is not None:
+        groups[:] = members
+    return sections
+
+
+def join_supported_sides(sections, continuity):
+    """G1/G2 Loft: body sides that continue each other end to end become one section, a wire with each of its
+    edges matched to the face beside it in its own body (the form cornered sides take in constrained_loft).
+    A G1/G2 end that is joined where the two sides, or the faces beside them, meet at an angle cannot be
+    tangent along its whole length: say so."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_REVERSED
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    if len(sections) <= 2 or sum("edge" in item for item in sections) < 2:
+        return sections
+    wires, chains = [], []
+    for item in sections:
+        if "edge" in item:
+            shape = placed_shape(item)
+            wire, chain = loft_edges(shape, item)
+            wires.append(wire)
+            chains.append((shape, chain))
+        else:
+            wires.append(None)
+            chains.append(None)
+    usable = [wire is not None for wire in wires]
+    groups = []
+    joined = join_touching_sides([wire if wire is not None else shape_cast("Wire")(placed_shape(item))
+                                  for wire, item in zip(wires, sections)], usable, groups)
+    if len(joined) == len(sections):
+        return sections
+
+    def midpoint(edge):
+        curve = BRepAdaptor_Curve(edge)
+        return curve.Value(0.5 * (curve.FirstParameter() + curve.LastParameter()))
+
+    def direction(edge, at_end):
+        curve = BRepAdaptor_Curve(edge)
+        point, vector = gp_Pnt(), gp_Vec()
+        reverse = edge.Orientation() == TopAbs_REVERSED
+        curve.D1(curve.LastParameter() if at_end != reverse else curve.FirstParameter(), point, vector)
+        return point, vector.Reversed() if reverse else vector
+
+    def normal(face, point):
+        surface = BRep_Tool.Surface_s(face)
+        projection = GeomAPI_ProjectPointOnSurf(point, surface)
+        if projection.NbPoints() == 0:
+            return None
+        u, v = projection.LowerDistanceParameters()
+        du, dv = gp_Vec(), gp_Vec()
+        surface.D1(u, v, gp_Pnt(), du, dv)
+        vector = du.Crossed(dv)
+        return vector if vector.Magnitude() > 1e-12 else None
+
+    result = []
+    for position, (wire, group) in enumerate(zip(joined, groups)):
+        if len(group) == 1:
+            result.append(sections[group[0]])
+            continue
+        mode = continuity[0] if position == 0 else continuity[1] if position == len(joined) - 1 else "G0"
+        known = []   # (edge of a side, face beside it, which side)
+        for member in group:
+            shape, chain = chains[member]
+            for edge in chain:
+                faces = [face for face in shape_faces(shape) if shape_index(face, TopAbs_EDGE).Contains(edge)]
+                if mode != "G0" and len(faces) != 1:
+                    raise ValueError(f"{mode} needs an edge bordering exactly one face.")
+                known.append((edge, faces[0] if faces else None, member))
+        reader, ordered = BRepTools_WireExplorer(wire), []
+        while reader.More():
+            edge = shape_cast("Edge")(reader.Current())
+            middle = midpoint(edge)
+            ordered.append((edge, min(known, key=lambda entry: midpoint(entry[0]).Distance(middle))))
+            reader.Next()
+        if mode != "G0":
+            for (edge, (_, face, member)), (following, (_, next_face, next_member)) in zip(ordered, ordered[1:]):
+                point, out_of = direction(edge, True)
+                _, into = direction(following, False)
+                bent = out_of.Magnitude() > 1e-9 and into.Magnitude() > 1e-9 and out_of.Angle(into) > 0.035
+                if member == next_member and not bent:
+                    continue
+                if bent:
+                    raise ValueError(f"{mode} needs one smooth side, and the joined sides meet at an angle. "
+                                     "Use G0 there, or build the second Loft on from the first with G1.")
+                a, b = normal(face, point), normal(next_face, point)
+                if a is not None and b is not None and min(a.Angle(b), math.pi - a.Angle(b)) > 0.035:
+                    raise ValueError(f"{mode} cannot hold along the joined sides: the faces beside them meet at "
+                                     f"{math.degrees(min(a.Angle(b), math.pi - a.Angle(b))):.0f}° where the sides "
+                                     "join. Use G0 there, or build the second Loft on from the first with G1.")
+        item = {"wire": wire, "support": [(edge, face) for edge, (_, face, _) in ordered] if mode != "G0" else None,
+                "joined": True}
+        result.append(item)
+    return result
 
 
 TENSION_RANGE = (0.25, 3.0)
@@ -5668,7 +5918,7 @@ def cornered_loft(sections, continuity, tension):
     return shell
 
 
-def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0)):
+def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0), *, smoothing=None):
     from OCP.BRep import BRep_Tool
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
@@ -5830,7 +6080,7 @@ def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0)):
         # Through inner sections the plate is slow and often misses them; the interpolated surface passes
         # through every section and leaves the matched edges tangentially.
         try:
-            return interpolated_loft(wires, continuity, tension)
+            return interpolated_loft(wires, continuity, tension, smoothing=smoothing)
         except (ValueError, RuntimeError, Standard_Failure):
             pass
     if guides and continuity[0] == continuity[1] == "G0":
@@ -5887,10 +6137,32 @@ def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0)):
         elif not joins(start, end):
             constrain([BRepBuilderAPI_MakeEdge(start, end).Edge()])
 
+    # Sides of two bodies joined into one section (join_supported_sides): each body meets the other within the
+    # curvature tolerance, so the plate is allowed that much again across the joint.
+    joined = any(item.get("joined") and mode == "G2"
+                 for item, mode in ((sections[0], continuity[0]), (sections[-1], continuity[1])))
+
+    def joint_points(wire, support):
+        """Where two edges of a G1/G2 side meet, the plate drifts off the faces' tangent plane (about 1 degree):
+        pin the tangent plane of both faces at each joint."""
+        from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+        edges = ordered_edges(wire)
+        found = []
+        for edge, following in zip(edges, edges[1:]):
+            point = BRep_Tool.Pnt_s(TopExp.LastVertex_s(shape_cast("Edge")(edge), True))
+            for known in (edge, following):
+                face = next((face for item, face in support if item.IsSame(known)), None)
+                if face is None:
+                    continue
+                projection = GeomAPI_ProjectPointOnSurf(point, BRep_Tool.Surface_s(face))
+                if projection.NbPoints():
+                    found.append((*projection.LowerDistanceParameters(), face))
+        return found
+
     def meets():
         return (filling.IsDone() and filling.G0Error() <= fit
                 and (all(mode == "G0" for mode in continuity) or filling.G1Error() <= 0.01)
-                and ("G2" not in continuity or filling.G2Error() <= curvature_tolerance))
+                and ("G2" not in continuity or filling.G2Error() <= curvature_tolerance * (2 if joined else 1)))
 
     def plate(options, side_map, points=()):
         nonlocal filling
@@ -5904,6 +6176,10 @@ def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0)):
         constrain(interior, boundary=False)
         for point in points:
             filling.Add(point)
+        for (wire, support), mode in ((wires[0], continuity[0]), (wires[-1], continuity[1])):
+            # Pinned joints keep G1 within 0.2 degrees; with G2 the curvature plate then fails, so only G1.
+            for u, v, face in joint_points(wire, support) if mode == "G1" and support else ():
+                filling.Add(u, v, face, orders[mode])
         filling.Build()
         return meets()
 
@@ -5921,9 +6197,12 @@ def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0)):
             # The plate solver failed (sections far from the edge's shape): loft through helper sections that
             # leave the edge along the face, which gives the tangency (and curvature) without the plate.
             try:
-                return interpolated_loft(wires, continuity, tension)
+                return interpolated_loft(wires, continuity, tension, smoothing=smoothing)
             except (ValueError, RuntimeError, Standard_Failure) as error:
                 failure = ValueError(str(error))
+        if joined:
+            raise ValueError("G2 (curvature) could not be met along the joined sides: their faces bend differently "
+                             "where they meet. Use G1 there, or build the second Loft on from the first with G2.") from failure
         if "G2" in continuity:
             raise ValueError("G2 (curvature) could not be met along this edge. Use G1 there.") from failure
         raise failure
@@ -5951,13 +6230,69 @@ def constrained_loft(sections, guides, continuity, tension=(1.0, 1.0)):
     return result
 
 
-def interpolated_loft(wires, continuity, tension=(1.0, 1.0), samples=80):
+JOINT_SMOOTHING = 1.0   # default Seam Smoothing: degrees a G1 Loft may lean off a multi-face side
+
+
+def smooth_directions(directions, fractions, degrees):
+    """Least-squares smoothing of a field of unit directions along an edge, within `degrees` of each."""
+    if directions is None:
+        return None
+    import math
+    from OCP.GeomAPI import GeomAPI_PointsToBSpline
+    from OCP.GeomAbs import GeomAbs_C2
+    from OCP.collections import Array1_double, Array1_gp_Pnt
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    points, params = Array1_gp_Pnt(1, len(directions)), Array1_double(1, len(directions))
+    for index, (direction, fraction) in enumerate(zip(directions, fractions), 1):
+        points.SetValue(index, gp_Pnt(direction.X(), direction.Y(), direction.Z()))
+        params.SetValue(index, fraction)
+    fit = GeomAPI_PointsToBSpline(points, params, 3, 3, GeomAbs_C2, 2 * math.sin(math.radians(degrees) / 2))
+    if not fit.IsDone():
+        return directions
+    curve = fit.Curve()
+    result = []
+    for fraction in fractions:
+        smooth = gp_Vec(curve.Value(fraction).XYZ())
+        smooth.Normalize()
+        result.append(smooth)
+    return result
+
+
+def arc_table(adaptor, reverse, count=2000):
+    """(cumulative lengths, parameters, adaptor) of a dense polyline along an edge, in the wire's direction.
+    OCCT's arc-length search on some B-spline edges is off by a fifth of a Loft sample step; chords are not."""
+    first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+    params = [last + (first - last) * k / count for k in range(count + 1)] if reverse else \
+        [first + (last - first) * k / count for k in range(count + 1)]
+    lengths, previous, walked = [], None, 0.0
+    for param in params:
+        point = adaptor.Value(param)
+        if previous is not None:
+            walked += point.Distance(previous)
+        lengths.append(walked)
+        previous = point
+    return lengths, params, adaptor
+
+
+def piece_end(piece, last):
+    lengths, params, adaptor = piece
+    return adaptor.Value(params[-1] if last else params[0])
+
+
+def flipped(piece):
+    lengths, params, adaptor = piece
+    total = lengths[-1]
+    return [total - value for value in reversed(lengths)], list(reversed(params)), adaptor
+
+
+def interpolated_loft(wires, continuity, tension=(1.0, 1.0), samples=80, *, smoothing=None):
     """G1 Loft from face edges when the plate solver fails: one B-spline surface whose every cross curve passes
     through all sections and leaves (or reaches) a matched edge along the face beside it. The edge is sampled,
     so the join is within a few microns of it and sewn with the edge's face by tolerance.
     `wires` are (wire, [(edge, face)] or None) per section, in order."""
     from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_CompCurve
+    from OCP.TopAbs import TopAbs_REVERSED
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -5975,41 +6310,59 @@ def interpolated_loft(wires, continuity, tension=(1.0, 1.0), samples=80):
         raise ValueError("G2 (curvature) could not be met along this edge. Use G1 there.")
     # Sample every section at the same fractions of its length; the matched edges' joints are among them, so
     # the surface passes exactly through each piece's ends.
-    fractions = {k / (samples - 1) for k in range(samples)}
+    step = 1 / (samples - 1)
+    regular = [k * step for k in range(samples)]
+    joints = set()
     curves = []
     for wire, pairs in wires:
-        curve = BRepAdaptor_CompCurve(wire)
-        length = GCPnts_AbscissaPoint.Length_s(curve)
+        # Each piece is sampled on its own edge, with a tight length tolerance: the default arc-length search on
+        # a composite curve put points 20 % of a step off (a crease across the Loft where the spacing jumps).
+        pieces, reader = [], BRepTools_WireExplorer(wire)
+        while reader.More():
+            edge = reader.Current()
+            pieces.append(arc_table(BRepAdaptor_Curve(edge), edge.Orientation() == TopAbs_REVERSED))
+            reader.Next()
+        length = sum(piece[0][-1] for piece in pieces)
         if length <= SURFACE_TOLERANCE:
             raise ValueError("A Loft section has no length.")
-        curves.append((curve, length))
+        if curves:
+            # Run every section the same way as the one before it, before the joints are placed: a joint taken
+            # along the wire's own direction lands at 1 - f on a section that is walked backwards.
+            previous = curves[-1][0]
+            ends = [piece_end(pieces[0], False), piece_end(pieces[-1], True)]
+            before = [piece_end(previous[0], False), piece_end(previous[-1], True)]
+            if ends[0].Distance(before[0]) + ends[1].Distance(before[1]) > ends[0].Distance(before[1]) + ends[1].Distance(before[0]):
+                pieces = [flipped(piece) for piece in reversed(pieces)]
+        curves.append((pieces, length))
         if pairs:
-            reader, walked = BRepTools_WireExplorer(wire), 0.0
-            while reader.More():
-                walked += GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(reader.Current()))
-                fractions.add(min(1.0, walked / length))
-                reader.Next()
-    fractions = sorted(fractions)
-    fractions = [value for index, value in enumerate(fractions) if index == 0 or value - fractions[index - 1] > 1e-4]
+            walked = 0.0
+            for piece in pieces:
+                walked += piece[0][-1]
+                if 0.5 * step <= walked / length <= 1 - 0.5 * step:   # the last piece's end is the section's end
+                    joints.add(walked / length)
+    # A joint replaces the regular samples closer to it than half a step: two samples almost on top of each
+    # other make the interpolated surface ripple there (bands across the Loft at the joints of a multi-face side).
+    fractions = sorted({*joints, *(value for index, value in enumerate(regular)
+                                   if index in (0, samples - 1) or all(abs(value - joint) >= 0.5 * step
+                                                                       for joint in joints))})
+    fractions[0], fractions[-1] = 0.0, 1.0
     samples = len(fractions)
+
+    def point_at(pieces, distance):
+        from bisect import bisect_left
+
+        for index, (lengths, params, adaptor) in enumerate(pieces):
+            if distance > lengths[-1] and index < len(pieces) - 1:
+                distance -= lengths[-1]
+                continue
+            at = min(max(bisect_left(lengths, distance), 1), len(lengths) - 1)
+            span = lengths[at] - lengths[at - 1]
+            t = 0.0 if span <= 0 else min(max((distance - lengths[at - 1]) / span, 0.0), 1.0)
+            return adaptor.Value(params[at - 1] + (params[at] - params[at - 1]) * t)
+
     rows = []
-    for curve, length in curves:
-        start = curve.FirstParameter()
-        points = []
-        for fraction in fractions:
-            if fraction <= 0:
-                points.append(curve.Value(start))
-            elif fraction >= 1:
-                points.append(curve.Value(curve.LastParameter()))
-            else:
-                locate = GCPnts_AbscissaPoint(curve, fraction * length, start)
-                if not locate.IsDone():
-                    raise ValueError("Could not sample a Loft section.")
-                points.append(curve.Value(locate.Parameter()))
-        if rows and (points[0].Distance(rows[-1][0]) + points[-1].Distance(rows[-1][-1])
-                     > points[0].Distance(rows[-1][-1]) + points[-1].Distance(rows[-1][0])):
-            points.reverse()
-        rows.append(points)
+    for pieces, length in curves:
+        rows.append([point_at(pieces, fraction * length) for fraction in fractions])
 
     def across(pairs, index, toward):
         """Unit direction leaving the edge row `index` along its face, pointing toward the row `toward`."""
@@ -6042,6 +6395,13 @@ def interpolated_loft(wires, continuity, tension=(1.0, 1.0), samples=80):
     finishes = across(wires[-1][1], count - 1, count - 2) if continuity[1] != "G0" and wires[-1][1] else None
     if starts is None and finishes is None:
         raise ValueError("Nothing to match.")
+    smoothing = JOINT_SMOOTHING if smoothing is None else smoothing
+    if joints and smoothing > 0:
+        # Side faces that meet tangent can still turn at different rates across their seam; followed exactly,
+        # that kink in the tangent field shows across the Loft. A smooth fit within `smoothing` degrees of the
+        # faces (the Loft's Seam Smoothing, 0 = exact G1) evens it out.
+        starts = smooth_directions(starts, fractions, smoothing)
+        finishes = smooth_directions(finishes, fractions, smoothing)
     # One shared parameter list (mean chord lengths) keeps every cross curve on the same knots.
     lengths = [sum(rows[r][k].Distance(rows[r + 1][k]) for k in range(samples)) / samples for r in range(count - 1)]
     if min(lengths) <= SURFACE_TOLERANCE:
@@ -6053,7 +6413,11 @@ def interpolated_loft(wires, continuity, tension=(1.0, 1.0), samples=80):
     for index, value in enumerate(parameters, 1):
         params.SetValue(index, value)
 
-    pulled = any(tensioned(value) for value in tension)
+    # With tension, or between just two sections, the end tangents are sized here: the cross curve's own speed
+    # over its first (or last) span, times the tension. Between two sections OCCT's own sizing (Load with scale)
+    # jumped between neighbouring cross curves at a seam of the side and left a crease across the Loft; through
+    # more sections it gives the calmer surface.
+    sized = count == 2 or any(tensioned(value) for value in tension)
 
     def speed(k, span):
         return rows[span][k].Distance(rows[span + 1][k]) / (parameters[span + 1] - parameters[span])
@@ -6070,15 +6434,13 @@ def interpolated_loft(wires, continuity, tension=(1.0, 1.0), samples=80):
             tangents.SetValue(r + 1, gp_Vec(0, 0, 0))
             flags.SetValue(r + 1, False)
         if starts is not None:
-            tangents.SetValue(1, starts[k].Multiplied(speed(k, 0) * tension[0]) if pulled else starts[k])
+            tangents.SetValue(1, starts[k].Multiplied(speed(k, 0) * tension[0]) if sized else starts[k])
             flags.SetValue(1, True)
         if finishes is not None:
             tangents.SetValue(count, finishes[k].Reversed().Multiplied(speed(k, count - 2) * tension[1])
-                              if pulled else finishes[k].Reversed())
+                              if sized else finishes[k].Reversed())
             flags.SetValue(count, True)
-        # Without tension OCCT sizes the end tangents itself; with tension they are sized here: the cross curve's
-        # own speed over its first (or last) span, times the tension.
-        interpolate.Load(tangents, flags, not pulled)
+        interpolate.Load(tangents, flags, not sized)
         interpolate.Perform()
         if not interpolate.IsDone():
             raise ValueError("Could not build the Loft through these sections.")

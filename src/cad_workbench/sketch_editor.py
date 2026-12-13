@@ -118,7 +118,8 @@ class SketchSession:
     def region_request(self, context, sources):
         return {
             "action": "REGIONS", "allow_empty": True,
-            "curves": [sketch_ops.relative_profile(context, obj, self.anchor) for obj in self.planar_members(context, sources)],
+            "curves": [sketch_ops.flat_profile(sketch_ops.relative_profile(context, obj, self.anchor))
+                       for obj in self.planar_members(context, sources)],
         }
 
     def apply_regions(self, context, result):
@@ -369,11 +370,15 @@ def coplanar(context, obj, plane):
     if curves.SKETCH_KEY in obj and curves.TRIMMED_KEY not in obj and obj.matrix_world == plane:
         return all(abs(point[2]) < 0.0001 for point in json.loads(obj[curves.SKETCH_KEY])["points"])
     relative = plane.inverted_safe() @ obj.matrix_world
+    # Blender keeps matrices in float32: a curve placed on a face metres from the origin lands a few
+    # millionths of its coordinates off the plane, so the allowance grows with them.
+    reach = max(map(abs, (*plane.translation, *obj.matrix_world.translation))) * scale
+    limit = max(0.0001, reach * 2e-6)
     if curves.SKETCH_KEY in obj and curves.TRIMMED_KEY not in obj:
         points = json.loads(obj[curves.SKETCH_KEY])["points"]
-        return all(abs((relative @ (Vector(point) / scale)).z) * scale < 0.0001 for point in points)
-    return (abs(relative.translation.z) * scale < 0.0001
-            and max(abs(relative[2][0]), abs(relative[2][1])) < 1e-6)
+        return all(abs((relative @ (Vector(point) / scale)).z) * scale < limit for point in points)
+    return (abs(relative.translation.z) * scale < limit
+            and max(abs(relative[2][0]), abs(relative[2][1])) < 1e-5)
 
 
 def project(context, point):
@@ -546,6 +551,81 @@ def save_regions(context, editing, result):
         for curve in sources:
             existing.cad_workbench_region_sources.add().curve = curve
     return existing
+
+
+def same_plane(context, plane, other):
+    """`other` lies in `plane` within the float32 allowance of `coplanar`."""
+    scale = millimeters_per_unit(context.scene)
+    relative = plane.inverted_safe() @ other
+    reach = max(map(abs, (*plane.translation, *other.translation))) * scale
+    return (abs(relative.translation.z) * scale < max(0.0001, reach * 2e-6)
+            and max(abs(relative[2][0]), abs(relative[2][1])) < 1e-5)
+
+
+def switch_plane(context, plane, host=None):
+    """Move the open free sketch to `plane`: an existing free sketch there (on the same body) or a new one.
+    The sketch left behind saves its regions first, or is removed when it holds nothing."""
+    editing = session(context)
+    if editing is None or editing.anchor is None:
+        return None
+    old = editing.anchor
+    plane = planar_matrix(plane)
+    anchor = next((
+        candidate for candidate in context.scene.objects
+        if candidate.get(SKETCH_GROUP) and candidate is not old and candidate.get(PROJECTION_KEY) == "FREE"
+        and not candidate.get(FACE_LOCK_KEY) and sketch_host(candidate) == host
+        and same_plane(context, candidate.matrix_world, plane)
+    ), None)
+    if editing.planar_members(context):
+        try:
+            result = editing.ensure_regions(context)
+            if result is not None:
+                save_regions(context, editing, result)
+        except curves.ERRORS:
+            pass
+    elif not editing.members(context) and old.users == len(old.users_collection):
+        bpy.data.objects.remove(old, do_unlink=True)
+    if anchor is None:
+        anchor = bpy.data.objects.new("CAD Sketch", None)
+        anchor[SKETCH_GROUP] = True
+        anchor[PROJECTION_KEY] = "FREE"
+        anchor.empty_display_size = 0.001
+        anchor.lock_location = anchor.lock_rotation = anchor.lock_scale = (True, True, True)
+        creation_collection(context, "SKETCH").objects.link(anchor)
+        if host is not None:
+            attach_to_face(anchor, host, plane)
+        else:
+            anchor.matrix_world = plane
+        context.view_layer.update()
+    editing.anchor_name = anchor.name
+    editing.close()
+    editing.stamp = None
+    editing.computed = -1
+    editing.invalidate()
+    return anchor
+
+
+def adopt_plane(context, obj, host=None):
+    """A free circle or rectangle placed on a body's face (or any plane off the sketch plane) joins a sketch on
+    that plane, so it fills and extrudes like one drawn on the floor."""
+    editing = session(context)
+    if editing is None or editing.anchor is None or coplanar(context, obj, editing.anchor.matrix_world):
+        return None
+    obj.cad_workbench_sketch_group = None
+    anchor = switch_plane(context, obj.matrix_world, host)
+    obj.cad_workbench_sketch_group = anchor
+    return anchor
+
+
+def leave_face_plane(context):
+    """Lines, arcs and splines of a free sketch start from the floor: a circle drawn on a face may have left the
+    sketch on that face's plane, where clicks in empty space would land far away on its extension."""
+    editing = session(context)
+    anchor = editing.anchor if editing is not None else None
+    if (anchor is None or anchor.get(PROJECTION_KEY) != "FREE" or anchor.get(FACE_LOCK_KEY)
+            or editing.matches_projection("FREE")):
+        return
+    switch_plane(context, Matrix.Identity(4))
 
 
 class CADWORKBENCH_OT_edit_sketch(bpy.types.Operator):
@@ -859,6 +939,15 @@ def draw_tools(layout, context):
     current = editing.view_projection if editing is not None else context.scene.cad_workbench_sketch_projection
     for key, name, _ in PROJECTIONS:
         row.operator("cad_workbench.sketch_projection", text=name, depress=current == key).projection = key
+    # Blender's own snapping (Shift+Tab) and its elements, which every CAD tool reads; Ctrl still inverts it.
+    tools = context.scene.tool_settings
+    layout.prop(tools, "use_snap", text="Snapping", toggle=True, icon="SNAP_ON" if tools.use_snap else "SNAP_OFF")
+    row = layout.row(align=True)
+    row.active = tools.use_snap   # the elements keep their state; Snapping off turns all of them off
+    elements = set(tools.snap_elements)
+    for element, name in SNAP_ELEMENTS:
+        on = element in elements or (element == "GRID" and "INCREMENT" in elements)
+        row.operator("cad_workbench.snap_element", text=name, depress=on).element = element
     if editing is None:
         layout.operator("cad_workbench.edit_sketch", icon="CURVE_BEZCURVE")
         if selected_workplane(context):
@@ -877,9 +966,51 @@ def draw_tools(layout, context):
     return True
 
 
+SNAP_ELEMENTS = (("GRID", "Grid"), ("VERTEX", "Vertex"), ("EDGE", "Edge"), ("EDGE_MIDPOINT", "Middle"),
+                 ("FACE", "Face"))
+
+
+SNAP_DEFAULTS_KEY = "cad_workbench_snap_defaults"
+
+
+def snap_defaults(scenes):
+    """Snapping on with every panel element, once per scene; later choices are the user's."""
+    for scene in scenes:
+        if scene.get(SNAP_DEFAULTS_KEY):
+            continue
+        scene[SNAP_DEFAULTS_KEY] = True
+        scene.tool_settings.use_snap = True
+        scene.tool_settings.snap_elements = {element for element, _ in SNAP_ELEMENTS}
+
+
+class CADWORKBENCH_OT_snap_element(bpy.types.Operator):
+    bl_idname = "cad_workbench.snap_element"
+    bl_label = "Snap To"
+    bl_description = "Turn snapping to this element on or off (Grid also covers Increment)"
+    bl_options = {"INTERNAL"}
+
+    element: bpy.props.EnumProperty(items=[(key, name, "") for key, name in SNAP_ELEMENTS])
+
+    def execute(self, context):
+        tools = context.scene.tool_settings
+        elements = set(tools.snap_elements)
+        group = {"GRID", "INCREMENT"} if self.element == "GRID" else {self.element}
+        if elements & group:
+            if elements - group:
+                tools.snap_elements = elements - group
+            else:
+                tools.use_snap = False   # Blender keeps at least one element: the last one turns Snapping off
+        else:
+            tools.snap_elements = elements | {self.element}
+            tools.use_snap = True
+        for area in context.screen.areas if context.screen else ():
+            area.tag_redraw()
+        return {"FINISHED"}
+
+
 CLASSES = (
     CADWORKBENCH_OT_edit_sketch, CADWORKBENCH_OT_sketch_projection,
-    CADWORKBENCH_OT_finish_sketch, CADWORKBENCH_OT_extrude_sketch_region,
+    CADWORKBENCH_OT_finish_sketch, CADWORKBENCH_OT_extrude_sketch_region, CADWORKBENCH_OT_snap_element,
 )
 
 

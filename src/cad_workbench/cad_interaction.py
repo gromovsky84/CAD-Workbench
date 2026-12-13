@@ -1102,7 +1102,8 @@ def set_round_preview(context, matrix, radius, height, *, kind):
 
 
 def draw_viewport():
-    from . import arrays, history_highlight, history_ui, operation_preview, primitive_draw, sketch_extrusion, spiral
+    from . import (arrays, history_highlight, history_ui, operation_preview, primitive_draw, sketch_extrusion,
+                   sketch_ops, spiral, surfaces)
 
     context = bpy.context
     if not in_workspace(context):
@@ -1129,6 +1130,11 @@ def draw_viewport():
             replaced = (*replaced, extrusion[2])
         array_face = arrays.target_face(context.area)
         objects = scene_cad_objects(context)
+        # Curves a Loft or Patch is built from lie on its edges: they get their own colour to stay visible.
+        surface_curves = {
+            source.session_uid for obj in objects if surfaces.SURFACE_FEATURE in obj
+            for source in sketch_ops.region_sources(obj) if source is not None and curves.is_profile(source)
+        }
         viewport.prefetch(context, [obj for obj in objects if obj.type == "EMPTY" and obj.session_uid not in replaced])
         for obj in objects:
             if (obj.type != "EMPTY" or obj.session_uid in replaced or curves.point_scale_preview(context, obj)
@@ -1158,6 +1164,7 @@ def draw_viewport():
                 shown.mode, shown.index, shown.edges = "EDGE", edges[0], edges
             shown.points = point_groups.get(str(obj.session_uid), ()) if selected and not previewed else ()
             shown.control_profile = obj if selected and point_mode(context) else None
+            shown.surface_curve = obj.session_uid in surface_curves
             if array_face and obj.session_uid == array_face[0]:
                 shown.mode, shown.index, shown.faces = "FACE", array_face[1], (array_face[1],)
             drawables.append((matrix, geometry, shown, selected, viewport.deformation(obj)))
@@ -1217,7 +1224,8 @@ def draw_viewport():
                 projection[2][3] += projection[2][2] * pull
             projection[2] = projection[2] - projection[3] * 0.0000005
             gpu.matrix.load_projection_matrix(projection)
-            for matrix, geometry, shown, selected, temporary in drawables:
+            # Curves last: one lying on a surface's edge (a Loft's section) is drawn over that edge, not under it.
+            for matrix, geometry, shown, selected, temporary in sorted(drawables, key=lambda item: not item[1].triangles):
                 with gpu.matrix.push_pop():
                     gpu.matrix.multiply_matrix(matrix)
                     if (profile := getattr(shown, "control_profile", None)) is not None:
