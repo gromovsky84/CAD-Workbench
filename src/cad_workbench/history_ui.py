@@ -9,7 +9,7 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d, region_2d_to_locat
 from mathutils import Vector
 
 from . import (
-    BOOLEAN_KEY, BOOLEANS, BOX_CENTER_KEY, CUT_PHASE_KEY, DIMENSIONS_KEY, PRIMITIVE_FIELDS, PRIMITIVE_KEY, arrays, boolean_request, build_boolean, chamfers, curve_cut, curves, direct,
+    BOOLEAN_KEY, BREP_KEY, BOOLEANS, BOX_CENTER_KEY, CUT_PHASE_KEY, DIMENSIONS_KEY, PRIMITIVE_FIELDS, PRIMITIVE_KEY, arrays, boolean_request, build_boolean, chamfers, curve_cut, curves, direct,
     FROZEN_KEY, STALE_KEY, direct_features, direct_steps, face_tools, history_inputs, history_object, history_upstream, millimeters_per_unit, mirror, operands,
     primitive_request, rebuild_history, sketch_ops, surfaces, update_primitive, viewport,
 )
@@ -74,7 +74,10 @@ def update_preview(options, context):
                 context, node.cad_workbench_operand_a, distance=values["distance"], **topology,
                 along_normal=bool(node.get(sketch_ops.FACE_NORMAL_KEY)),
                 join_target=sketch_ops.extrusion_join_target(node),
+                region=sketch_ops.region_request(sketch_ops.extrusion_mode(node)), **sketch_ops.extrusion_extras(node),
             )
+        elif action == "loop_split":
+            request = face_tools.loop_request(node.cad_workbench_operand_a[BREP_KEY], loop_step(node, values))
         elif action in {"direct_feature", "chamfer"}:
             source = node.cad_workbench_operand_a
             config = {**values, **{key: value for key, value in fixed.items() if key not in {"edge_set", "face_set"}}}
@@ -109,6 +112,14 @@ def update_preview(options, context):
     preview.queue(request)
 
 
+def loop_step(obj, values):
+    """A Loop Split step with the History panel's position (%) and number of cuts."""
+    step = json.loads(obj[face_tools.SPLIT_KEY])
+    step.update(position=values["loop_position"] / 100, cuts=values["loop_cuts"])
+    step["fractions"] = face_tools.loop_fractions(step["position"], step["cuts"])
+    return step
+
+
 def fast_number(field, name, *, minimum=None):
     bounds = {"min": minimum} if minimum is not None else {}
     return FloatProperty(
@@ -137,10 +148,13 @@ class CADWORKBENCH_PG_history_options(bpy.types.PropertyGroup):
     end_radius: FloatProperty(name="End Radius (mm)", min=0.001, precision=3, update=update_preview)
     overdrive: BoolProperty(name="Overdrive", update=update_preview, description=chamfers.OVERDRIVE_TOOLTIP)
     operation: EnumProperty(name="Operation", items=BOOLEANS, update=update_preview)
-    axis_plane: EnumProperty(name="Plane", items=[(plane, plane, "") for plane in ("XY", "XZ", "YZ")])
+    axis_plane: EnumProperty(name="Plane", items=[(plane, plane, "") for plane in ("XY", "XZ", "YZ")]
+                             + [("CUSTOM", "Face", "A picked face's plane")])
     origin: FloatVectorProperty(name="Plane Origin (mm)", size=3, subtype="XYZ", precision=3)
     normal: FloatVectorProperty(name="Plane Normal", size=3, subtype="XYZ", precision=4)
     face: IntProperty(name="Face", min=1, update=update_preview)
+    loop_position: FloatProperty(name="Position (%)", min=0.1, max=99.9, precision=1, update=update_preview)
+    loop_cuts: IntProperty(name="Cuts", min=1, max=64, update=update_preview)
     count: IntProperty(name="Copies", min=1, max=200, update=update_preview)
     columns: IntProperty(name="Columns", min=1, max=200, update=update_preview)
     rows: IntProperty(name="Rows", min=1, max=200, update=update_preview)
@@ -214,6 +228,10 @@ def parameters(context, obj, index):
         return "mirror", {"axis_plane": step["plane"], "origin": step["origin"]}, {}
     elif face_tools.SPLIT_KEY in obj:
         step = json.loads(obj[face_tools.SPLIT_KEY])
+        if step.get("loop"):
+            return "loop_split", {"loop_position": step["position"] * 100, "loop_cuts": step["cuts"]}, {}
+        if "plane" not in step:   # a cut drawn along the surface: no numeric settings
+            return "", {}, {}
         return "split", dict(face=step["face"], origin=step["plane"][0], normal=step["plane"][1]), {}
     elif curves.FACE_EXTRUSION_KEY in obj:
         values = {"distance": obj[curves.EXTRUSION_KEY]}
@@ -293,6 +311,12 @@ def draw_settings(context, layout):
         panel.label(text=curve_cut.LABELS[config["mode"]], icon="SCULPTMODE_HLT")
         if config["count"] > 1:
             panel.label(text=f"Piece {config['piece'] + 1} of {config['count']}")
+        tool = obj.cad_workbench_operand_b
+        kind = curve_cut.tool_kind(tool) if tool is not None else None
+        if kind not in {None, "CURVE"}:
+            panel.label(text=f"{curve_cut.TOOL_NAMES[kind]}: {tool.name}"
+                        + (" (extended)" if config.get("extend") else ""), icon="MESH_PLANE")
+            panel.operator("cad_workbench.update_cut_tool", icon="FILE_REFRESH").target = obj.name
         return
     if surfaces.SURFACE_FEATURE in obj:
         config = surfaces.settings(obj)
@@ -307,6 +331,8 @@ def draw_settings(context, layout):
         row.operator_context = "INVOKE_REGION_WIN"
         if offset_tools.is_feature(obj, "THICKEN"):
             row.operator("cad_workbench.thicken", text="Thickness Settings", icon="MOD_SOLIDIFY").target = obj.name
+        elif offset_tools.is_feature(obj, "SHELL"):
+            row.operator("cad_workbench.shell", text="Shell Settings", icon="MOD_SOLIDIFY").target = obj.name
         elif offset_tools.is_feature(obj, "PIPE"):
             row.operator("cad_workbench.pipe", text="Pipe Settings", icon="MOD_SKIN").target = obj.name
         else:
@@ -325,10 +351,34 @@ def draw_settings(context, layout):
         row.operator_context = "INVOKE_REGION_WIN"
         row.operator("cad_workbench.bridge_curve", text="Bridge Settings", icon="IPO_BEZIER").target = obj.name
         return
+    if mirror.MIRROR_KEY in obj:
+        step = mirror.settings_of(obj)
+        source = obj.cad_workbench_operand_a
+        labels = {"LIVE": ("Live: follows the original", "LINKED"), "COPY": ("Copy of the original", "DUPLICATE"),
+                  "MERGE": ("Merged into one solid", "AUTOMERGE_ON")}
+        text, icon = labels[step["mode"]]
+        panel.label(text=text, icon=icon)
+        panel.label(text=f"Original · {source.name if source else 'Missing'}", icon="OBJECT_DATA")
+        row = panel.row()
+        row.operator_context = "INVOKE_REGION_WIN"
+        row.operator("cad_workbench.mirror", text="Mirror Settings", icon="MOD_MIRROR").target = obj.name
+        if step["mode"] != "MERGE":
+            panel.operator("cad_workbench.mirror_apply", icon="CHECKMARK").target = obj.name
+        return
     if surface_edit.KEY in obj:
         row = panel.row()
         row.operator_context = "INVOKE_REGION_WIN"
         row.operator("cad_workbench.edit_surface", text="Edit Control Points", icon="SURFACE_DATA").target = obj.name
+        return
+    from . import move_topology
+
+    if move_topology.KEY in obj:
+        step = move_topology.settings_of(obj)
+        x, y, z = step["offset"]
+        panel.label(text=f"Offset {x:.3f}, {y:.3f}, {z:.3f} mm", icon="EMPTY_ARROWS")
+        row = panel.row()
+        row.operator_context = "INVOKE_REGION_WIN"
+        row.operator("cad_workbench.move_topology_settings", text="Move Settings", icon="PREFERENCES").target = obj.name
         return
     if curves.SKETCH_KEY in obj and curves.TRIMMED_KEY not in obj and options.index < 0:
         draw_sketch_points(panel, obj)
@@ -337,7 +387,10 @@ def draw_settings(context, layout):
         panel.operator("cad_workbench.array", text="Array Settings", icon="PREFERENCES").target = obj.name
         return
     if face_tools.REMOVE_FACE_KEY in obj:
-        panel.label(text=f"Face {json.loads(obj[face_tools.REMOVE_FACE_KEY])['face']} removed", icon="FACESEL")
+        removed = json.loads(obj[face_tools.REMOVE_FACE_KEY])
+        faces = [removed["face"], *removed.get("faces", ())]
+        text = f"Face {faces[0]} removed" if len(faces) == 1 else f"Faces {', '.join(map(str, sorted(faces)))} removed"
+        panel.label(text=text, icon="FACESEL")
         return
     if action == "boolean":
         for text, source in zip(("A", "B"), operands(obj)):
@@ -353,7 +406,12 @@ def draw_settings(context, layout):
         label = f"{len(json.loads(args['face_set']))} faces" if args.get("face_set") else f"Face {args['element']}"
         panel.label(text=label, icon="FACESEL")
     elif action == "extrude_region" and (faces := obj.get(sketch_ops.FACE_SET_KEY)):
-        panel.label(text=f"{len(faces)} faces", icon="FACESEL")
+        mode = dict((key, name) for key, name, _ in sketch_ops.EXTRUDE_MODES)[sketch_ops.extrusion_mode(obj)]
+        panel.label(text=f"{len(faces)} faces · {mode}",
+                    icon="FACESEL")
+    elif action == "loop_split":
+        faces = json.loads(obj[face_tools.SPLIT_KEY]).get("faces")
+        panel.label(text=f"Loop on {len(faces)} selected faces" if faces else "Loop round the ring", icon="FACESEL")
     if not values:
         panel.label(text="No numeric parameters")
         return
@@ -483,6 +541,11 @@ class CADWORKBENCH_OT_history_apply(bpy.types.Operator):
                     result = build_boolean(context, kind, *operands(obj), cut_phase=obj.get(CUT_PHASE_KEY, 0.0))
                     rebuild_history(context, {obj: {**result, "boolean_kind": kind}}, shift=(0, 0, 0))
                     obj[BOOLEAN_KEY] = kind
+            elif action == "loop_split":
+                step = loop_step(obj, values)
+                result = face_tools.build_split(context, obj.cad_workbench_operand_a, step)
+                rebuild_history(context, {obj: result}, shift=(0, 0, 0))
+                obj[face_tools.SPLIT_KEY] = json.dumps(step)
             elif action == "split":
                 step = {**json.loads(obj[face_tools.SPLIT_KEY]), "face": values["face"],
                         "plane": [list(values["origin"]), list(values["normal"])]}

@@ -16,7 +16,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 from . import apply_solid, creation_collection, hide_history_source, millimeters_per_unit, rebuild_history, run_engine, show_history_source
-from . import viewport_dialog
+from . import sketch_input, viewport_dialog
 
 
 CIRCLE_KEY = "cad_workbench_circle_radius"
@@ -38,6 +38,7 @@ PROFILE_KINDS = (
 )
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 _sketch_display = None
+_input_display = None   # typed length/angle fields next to the point being placed
 _series_display = []   # splines finished with Shift, waiting for the Spline Type panel
 _point_move_preview = []
 _point_scale_previews = {}
@@ -322,14 +323,54 @@ def wire_preview(context, obj, *, mesh_output=False, resolution=None):
     return data
 
 
+def points_center(points):
+    """Middle of the bounding box of `points` (mm), or None for no points."""
+    if not points:
+        return None
+    return Vector([(min(point[axis] for point in points) + max(point[axis] for point in points)) / 2
+                   for axis in range(3)])
+
+
+def shifted_matrix(context, matrix, offset):
+    """`matrix` with its origin moved to the local point `offset` (mm): the same frame, a new origin."""
+    moved = matrix.copy()
+    moved.translation = matrix @ (Vector(offset) / millimeters_per_unit(context.scene))
+    return moved
+
+
+def centered_sketch(context, matrix, sketch):
+    """(matrix, sketch, offset) with the sketch's origin in the middle of its points and its points
+    re-expressed from there. Their world positions do not change."""
+    center = points_center(sketch["points"])
+    if center is None or center.length < 1e-6:
+        return matrix, sketch, Vector()
+    points = [[value - shift for value, shift in zip(point, center)] for point in sketch["points"]]
+    return shifted_matrix(context, matrix, center), {**sketch, "points": points}, center
+
+
+def centered_wire(context, matrix, wire):
+    """(matrix, wire, moved) for a WIRE profile moved to the middle of its bounds (see `center_wire` in the engine)."""
+    result = run_engine(context, {"action": "CENTER_WIRE", "profile": wire})
+    offset = Vector(result["offset"])
+    if offset.length < 1e-6:
+        return matrix, wire, False
+    return shifted_matrix(context, matrix, offset), result["profile"], True
+
+
 def create_profile(context, name, matrix, *, sketch=None, radius=None, spiral=None, wire=None, geometry=None):
     from . import sketch_editor, viewport
 
+    # The origin goes to the middle of the curve's bounds, so its gizmo and pivot sit on it, not at the
+    # sketch plane's origin. The world position of every point stays the same.
     if sketch is not None:
+        matrix, sketch, _ = centered_sketch(context, matrix, sketch)
         profile = sketch_payload(**sketch)
     elif spiral is not None:
         profile = {"kind": "HELIX", "closed": False, **spiral}
     elif wire is not None:
+        matrix, wire, moved = centered_wire(context, matrix, wire)
+        if moved:
+            geometry = None
         profile = wire
     else:
         profile = {"kind": "CIRCLE", "closed": True, "radius": radius}
@@ -401,6 +442,37 @@ def snapped_endpoint(context, obj, world, label):
         if (position - world).length * scale <= 0.001:
             return obj, index
     return None
+
+
+def selected_point_world(context):
+    """World position of the picked curve point that Move Curve Point would move, or None."""
+    obj = context.active_object
+    index = context.window_manager.cad_workbench_selection.index - 1
+    if obj is None or index < 0 or not editable_points(obj):
+        return None
+    if CIRCLE_KEY in obj:
+        local = Vector((obj[CIRCLE_KEY], 0, 0))
+    else:
+        points = json.loads(obj[SKETCH_KEY])["points"]
+        if index >= len(points):
+            return None
+        local = Vector(points[index])
+    return obj.matrix_world @ (local / millimeters_per_unit(context.scene))
+
+
+def point_move_plane(context, obj):
+    """The sketch-plane normal when this curve's points stay in their plane (as Move Curve Point keeps them), else None."""
+    from . import sketch_editor, sketch_ops
+
+    editing = sketch_editor.session(context)
+    planar = (CIRCLE_KEY in obj
+              or (editing is not None and (editing.anchor.get(sketch_editor.PROJECTION_KEY) != "FREE"
+                                           or editing.anchor.get(sketch_editor.FACE_LOCK_KEY)))
+              or (SKETCH_KEY in obj and json.loads(obj[SKETCH_KEY])["kind"] == "RECT")
+              or any(obj in sketch_ops.region_sources(other) for other in context.scene.objects if REGION_KEY in other))
+    if not planar:
+        return None
+    return (obj.matrix_world.inverted_safe().to_3x3().transposed() @ Vector((0, 0, 1))).normalized()
 
 
 def linked_points(context, obj, index, sketch):
@@ -753,11 +825,17 @@ def pending_guide(context):
     return None
 
 
+def pending_input(context):
+    if _input_display is not None and _input_display[0] == context.area.as_pointer():
+        return _input_display[1:]
+    return None
+
+
 def clear_sketch(context):
     from . import cad_ui
 
-    global _sketch_display
-    _sketch_display = None
+    global _sketch_display, _input_display
+    _sketch_display = _input_display = None
     _series_display.clear()
     _point_move_preview.clear()
     context.area.header_text_set(None)
@@ -838,6 +916,9 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         self.axis_lock = None
         self.tangent_enabled = (self.kind == "BEZIER" and self.tangent_snap) or (self.kind == "ARC" and self.tangent)
         self.guide = None
+        self.typed = sketch_input.TypedInput()
+        self.hint_references = None
+        self.swallow_escape = False
         if editing is not None and self.kind not in {"RECT", "CIRCLE"}:
             sketch_editor.leave_face_plane(context)
         self.plane = editing.anchor.matrix_world.copy() if editing else context.scene.cursor.matrix.copy()
@@ -868,6 +949,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             prompt += " · Start on the floor or a planar CAD face · Alt uses the floor"
         if self.tangent_enabled:
             prompt += " · T toggles Tangent Snap"
+        prompt += " · " + self.typing_prompt()
         if self.kind == "ARC":
             self.arc_prompt(context)
         else:
@@ -887,7 +969,114 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             step = ("Pick the first endpoint", "Pick the second endpoint", "Pull the bend and click")[len(self.points)]
             label = "Arc"
         toggle = " · T switches arc mode" if len(self.points) <= 1 else ""
-        context.area.header_text_set(f"{label} · {step}{toggle} · Alt places freely · Esc cancels")
+        context.area.header_text_set(f"{label} · {step}{toggle} · {self.typing_prompt()} · Alt places freely · Esc cancels")
+
+    def typing_prompt(self):
+        if self.kind == "RECT":
+            return "Type width, Tab height, Enter"
+        if self.kind == "CIRCLE":
+            return "Type the radius, Enter"
+        if self.spatial:
+            return "Type a length, Enter"
+        hints = "" if self.kind == "ARC" else " · Shift snaps the angle"
+        return f"Type a length, Tab angle, Enter{hints}"
+
+    def input_fields(self):
+        count = len(self.points)
+        if not count:
+            return ()
+        if self.kind == "RECT":
+            return "Width", "Height"
+        if self.kind == "CIRCLE":
+            return ("Radius",)
+        if self.kind == "ARC" and count == 2 and self.start_tangent() is None:
+            return ("Radius",)
+        return ("Length",) if self.spatial else ("Length", "Angle")
+
+    def typed_point(self, point):
+        values = self.typed.values()
+        if self.kind == "RECT":
+            return sketch_input.rectangle_corner(self.points[0], point, values.get("Width"), values.get("Height"))
+        if self.kind == "CIRCLE":
+            return sketch_input.circle_rim(self.points[0], point, values.get("Radius"))
+        if "Radius" in values:
+            return sketch_input.arc_bend(self.points[0], self.points[1], point, values["Radius"])
+        point = sketch_input.line_point(self.points[-1], point, values.get("Length"), values.get("Angle"))
+        if not self.spatial:
+            point[2] = 0.0
+        return point
+
+    def show_input(self, context, point):
+        global _input_display
+        names = [item.name for item in self.typed.fields]
+        if not names or point is None or not self.points:
+            _input_display = None
+            return
+        base = self.points[0] if self.kind in {"RECT", "CIRCLE"} else self.points[-1]
+        live = sketch_input.live_values(names, base, point)
+        if names == ["Radius"] and self.kind == "ARC":
+            radius = sketch_input.arc_radius(self.points[0], self.points[1], point)
+            live = {} if radius is None else {"Radius": radius}
+        world = self.plane @ (Vector(point) / millimeters_per_unit(context.scene))
+        _input_display = context.area.as_pointer(), world, self.typed.rows(live)
+
+    def hinted(self, context, event, result):
+        """Horizontal / vertical / extension / perpendicular / parallel hints and point alignment for the next
+        point of a line, spline or arc chord on the sketch plane; Shift snaps the angle in steps."""
+        from . import curve_guides, sketch_editor
+
+        point, _, label = result
+        if (point is None or event.alt or not self.points or label not in {"", "Grid"} or self.free_shape
+                or self.kind not in {"POLY", "BEZIER", "ARC"}
+                or (self.kind == "ARC" and (len(self.points) != 1 or self.start_tangent() is not None))):
+            return result
+        units = millimeters_per_unit(context.scene)
+        base = Vector(self.points[-1])
+        pixels = [sketch_editor.project(context, self.plane @ ((base + offset) / units))
+                  for offset in (Vector(), Vector((1, 0, 0)), Vector((0, 1, 0)))]
+        if any(pixel is None for pixel in pixels):
+            return result
+        pixels_per_mm = ((pixels[1] - pixels[0]).length + (pixels[2] - pixels[0]).length) / 2
+        if pixels_per_mm < 1e-9:
+            return result
+        segments = [Vector(b) - Vector(a) for a, b in pairwise(self.points)]
+        start = None
+        if len(self.points) == 1 and self.connections and self.connections[0] is not None:
+            start = curve_endpoint_direction(self.connections[0], self.plane, spatial=False)
+        hint = sketch_input.infer(
+            base, point, pixels_per_mm, sketch_input.hint_directions(segments, start),
+            [*self.points[:-1], *self.reference_points(context)],
+            step=sketch_input.ANGLE_STEP if event.shift else None,
+            ui_scale=max(1.0, context.preferences.system.ui_scale),
+        )
+        if hint is None:
+            return result
+        hit = self.plane @ (Vector(hint.point) / units)
+        origin = hit if hint.direction is None else self.plane @ (base / units)
+        reference = None if hint.reference is None else self.plane @ (Vector(hint.reference) / units)
+        self.guide = curve_guides.Guide(hint.kind, origin, hit, reference)
+        return hint.point, None, hint.label
+
+    def reference_points(self, context):
+        """Ends of the other curves of this sketch, for alignment hints (read once per drawing)."""
+        from . import sketch_editor
+
+        if self.hint_references is None:
+            self.hint_references = []
+            editing = sketch_editor.session(context)
+            scale = millimeters_per_unit(context.scene)
+            for obj in (editing.members(context) if editing is not None else ())[:200]:
+                if SKETCH_KEY not in obj or TRIMMED_KEY in obj:
+                    continue
+                sketch = json.loads(obj[SKETCH_KEY])
+                points = sketch["points"]
+                if sketch["kind"] == "ARC" and len(points) == 3:
+                    points = [points[0], points[2]]
+                for coordinates in points:
+                    local = point_in_frame(coordinates, obj.matrix_world, self.plane, scale)
+                    if abs(local[2]) <= 0.001:
+                        self.hint_references.append([local[0], local[1], 0.0])
+        return self.hint_references
 
     def ordered_points(self, points):
         # Stored arcs and the geometry engine use start, point on arc, end.
@@ -1003,7 +1192,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         raw = plane_point(context, event, self.plane)
         if raw is None:
             return None, None, ""
-        return sketch_editor.snap_hit(context, event, self.plane, raw, exact=exact, active=active)
+        return self.hinted(context, event, sketch_editor.snap_hit(context, event, self.plane, raw, exact=exact,
+                                                                  active=active))
 
     def modal(self, context, event):
         if (panel_result := viewport_dialog.forward(self, context, event)) is not None:
@@ -1029,7 +1219,24 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 self.finish_on_release = None
             else:
                 return {"RUNNING_MODAL"}
-        if event.type in {"ESC", "RIGHTMOUSE"}:
+        typed_event = commit_typed = False
+        if (typed := getattr(self, "typed", None)) is not None:
+            typed.configure(self.input_fields())
+            if event.type == "ESC" and getattr(self, "swallow_escape", False):
+                # Esc first clears typed values; its release must not cancel the tool.
+                if event.value == "RELEASE":
+                    self.swallow_escape = False
+                return {"RUNNING_MODAL"}
+            if event.type == "ESC" and event.value == "PRESS" and typed.typing:
+                typed.reset()
+                self.swallow_escape = typed_event = True
+            elif event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS" and typed.has_values():
+                commit_typed = True
+            elif typed.handle(event):
+                typed_event = True
+        if typed_event or commit_typed:
+            pass
+        elif event.type in {"ESC", "RIGHTMOUSE"}:
             if (event.type == "RIGHTMOUSE" and event.value == "PRESS" and self.kind in {"POLY", "BEZIER"}
                     and not self.single and len(self.points) >= 2):
                 self.finish_on_release = "RIGHTMOUSE", False
@@ -1062,7 +1269,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         fixed_count = 2 if self.single or (self.kind == "ARC" and tangent is not None) else {
             "RECT": 2, "CIRCLE": 2, "ARC": 3,
         }.get(self.kind)
-        if event.value == "PRESS" and event.type in {"RET", "NUMPAD_ENTER", "C"}:
+        if not commit_typed and event.value == "PRESS" and event.type in {"RET", "NUMPAD_ENTER", "C"}:
             if fixed_count:
                 return {"RUNNING_MODAL"}
             closed = event.type == "C"
@@ -1070,7 +1277,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
             return self.finish_tool(context, closed, more=event.shift and self.kind == "BEZIER" and not self.single)
         projection = sketch_editor.PROJECTION_SHORTCUTS.get(event.type)
-        if projection and event.value == "PRESS" and not (event.ctrl or event.alt or event.shift or event.oskey):
+        if (projection and not typed_event and event.value == "PRESS"
+                and not (event.ctrl or event.alt or event.shift or event.oskey)):
             editing = sketch_editor.session(context)
             if editing is not None:
                 if editing.matches_projection(projection):
@@ -1083,13 +1291,15 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                     self.begin_drawing(context, sketch_editor.session(context))
                     sketch_display(context, self.points, self.kind, self.plane)
                 return {"RUNNING_MODAL"}
-        if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE"} or event.type.startswith("NUMPAD_"):
+        if not (typed_event or commit_typed) and (
+                event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE"} or event.type.startswith("NUMPAD_")):
             return {"PASS_THROUGH"}
-        if event.type == "BACK_SPACE" and event.value == "PRESS":
+        if event.type == "BACK_SPACE" and event.value == "PRESS" and not typed_event:
             if self.points:
                 self.points.pop()
                 self.connections.pop()
                 self.axis_lock = None
+                self.typed.reset()
                 if not self.points:
                     self.reset_face_start(context)
             if self.kind == "ARC":
@@ -1100,19 +1310,31 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                     and not (event.alt or event.ctrl or event.shift or event.oskey))
         if axis_key and not event.is_repeat:
             self.axis_lock = None if self.axis_lock == event.type else event.type
-        motion = event.type in {"MOUSEMOVE", "LEFT_ALT", "RIGHT_ALT", "LEFT_CTRL", "RIGHT_CTRL"} or axis_key or toggle
-        if motion or (event.type == "LEFTMOUSE" and event.value == "PRESS"):
-            is_click = event.type == "LEFTMOUSE"
+        motion = (event.type in {"MOUSEMOVE", "LEFT_ALT", "RIGHT_ALT", "LEFT_CTRL", "RIGHT_CTRL",
+                                 "LEFT_SHIFT", "RIGHT_SHIFT"}
+                  or axis_key or toggle or typed_event)
+        if motion or commit_typed or (event.type == "LEFTMOUSE" and event.value == "PRESS"):
+            is_click = event.type == "LEFTMOUSE" or commit_typed
             active = curve_snap_modes(context, event, free=self.free, face=self.spatial or self.free_shape)
             if self.start_on_geometry(context, event, active, exact=is_click):
                 return {"RUNNING_MODAL"}
             point, link, snapped = self.placement_point(context, event, active, exact=is_click)
             if point is None:
+                self.show_input(context, None)
                 sketch_display(context, self.ordered_points(self.points), self.kind, self.plane, tangent=tangent,
                                spline_type=self.spline_type)
             else:
+                typed_values = bool(self.points) and self.typed.has_values()
+                if typed_values:
+                    point, link = self.typed_point(point), None
+                    if self.typed.values().get("Angle") is not None or self.guide is None:
+                        self.guide, snapped = None, ""
+                    else:
+                        self.guide.point = self.plane @ (Vector(point) / millimeters_per_unit(context.scene))
+                        self.guide.reference = None
+                        snapped = snapped.split(" · ")[0]
                 closes = (
-                    not self.axis_lock and not fixed_count and len(self.points) >= 3
+                    not typed_values and not self.axis_lock and not fixed_count and len(self.points) >= 3
                     and sketch_editor.near_point(context, event, self.plane, self.points[0])
                 )
                 if closes and is_click:
@@ -1141,6 +1363,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                     tangent = self.start_tangent()
                     self.axis_lock = None
                     self.guide = None
+                    self.typed.configure(self.input_fields())
+                    self.typed.reset()
                     if len(self.points) == fixed_count:
                         return self.finish_tool(context, self.kind == "RECT")
                     if self.kind == "ARC":
@@ -1159,6 +1383,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 sketch_display(context, self.ordered_points(shown), self.kind, self.plane,
                                marker=point if snapped else None, closed=closes, marker_message=snapped,
                                guide=None if closes else guide, tangent=tangent, spline_type=self.spline_type)
+                self.show_input(context, None if closes else point)
         return {"RUNNING_MODAL"}
 
     def start_tangent(self):
@@ -1204,6 +1429,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 series_display(context, [(item.matrix, item.sketch) for item in series])
                 self.points, self.connections = [], []
                 self.face_start, self.axis_lock, self.guide = None, None, None
+                self.typed.configure(())
+                self.show_input(context, None)
                 sketch_display(context, [], self.kind, self.plane)
                 return {"RUNNING_MODAL"}
             self.close_drawing_panel(context)
@@ -1823,6 +2050,71 @@ def select_curve(context, obj):
     context.view_layer.objects.active = obj
 
 
+def recenter_curve(context, obj):
+    """Move a sketch or wire curve's origin to the middle of its bounds without moving the curve in the world:
+    its points are re-expressed from the new origin, and its children keep their world place. Returns True when
+    the origin moved. Curves a history step (or another curve) is built from must not be passed."""
+    from . import viewport
+
+    if obj.type != "EMPTY" or obj.get(TRIM_REMOVED_KEY) or not ((SKETCH_KEY in obj) ^ (TRIMMED_KEY in obj) or TRIMMED_KEY in obj):
+        return False
+    children = [(child, child.matrix_world.copy()) for child in obj.children]
+    world = obj.matrix_world.copy()
+    try:
+        if TRIMMED_KEY in obj:
+            new_world, wire, moved = centered_wire(context, world, json.loads(obj[TRIMMED_KEY]))
+            if not moved:
+                return False
+            obj[TRIMMED_KEY] = json.dumps(wire)
+        else:
+            sketch = json.loads(obj[SKETCH_KEY])
+            new_world, sketch, offset = centered_sketch(context, world, sketch)
+            if offset.length < 1e-6:
+                return False
+            obj[SKETCH_KEY] = json.dumps(sketch)
+    except ERRORS:
+        return False
+    obj.matrix_world = new_world
+    context.view_layer.update()
+    for child, matrix in children:
+        child.matrix_world = matrix
+    viewport.remember(context, obj, wire_preview(context, obj), viewport_stamp(obj))
+    return True
+
+
+class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
+    bl_idname = "cad_workbench.center_curve_origin"
+    bl_label = "Center Curve Origin"
+    bl_description = ("Move the origin (pivot) of the selected curves to the middle of their bounds. The curves "
+                      "stay where they are. Curves that a CAD operation is built from are skipped")
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and any(
+            obj.type == "EMPTY" and (SKETCH_KEY in obj or TRIMMED_KEY in obj) for obj in context.selected_objects)
+
+    def execute(self, context):
+        from . import history_consumers, history_inputs, sketch_editor
+
+        consumers = history_consumers(context.scene)
+        moved = skipped = 0
+        for obj in list(context.selected_objects):
+            if obj.type != "EMPTY" or not (SKETCH_KEY in obj or TRIMMED_KEY in obj):
+                continue
+            if consumers.get(obj) or history_inputs(obj) or obj.get(JOIN_SOURCE_KEY):
+                skipped += 1
+                continue
+            if recenter_curve(context, obj):
+                moved += 1
+        sketch_editor.invalidate(context)
+        if context.area is not None:
+            context.area.tag_redraw()
+        note = f" {skipped} used by CAD operations were left alone." if skipped else ""
+        self.report({"INFO"}, f"Centered the origin of {moved} curve{'s' if moved != 1 else ''}.{note}")
+        return {"FINISHED"}
+
+
 class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
     bl_idname = "cad_workbench.join_curves"
     bl_label = "Join Curves"
@@ -1847,6 +2139,7 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
             wire = run_engine(context, {"action": "JOIN_CURVES", "curves": [
                 sketch_ops.relative_profile(context, obj, reference) for obj in sources
             ]})
+            world, wire, moved = centered_wire(context, reference.matrix_world, wire)
             model = run_engine(context, {"action": "WIRE_PREVIEW", "profile": wire})
         except ERRORS as error:
             self.report({"ERROR"}, str(error))
@@ -1854,7 +2147,14 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
         obj = bpy.data.objects.new("CAD Joined Curve", None)
         obj.empty_display_size = 0.001
         creation_collection(context, "SKETCH").objects.link(obj)
-        if reference.parent is not None:
+        if moved:
+            if reference.parent is not None:
+                obj.parent = reference.parent
+                obj.parent_type = reference.parent_type
+                obj.parent_bone = reference.parent_bone
+                obj.matrix_parent_inverse = reference.matrix_parent_inverse
+            obj.matrix_world = world
+        elif reference.parent is not None:
             obj.parent = reference.parent
             obj.parent_type = reference.parent_type
             obj.parent_bone = reference.parent_bone
@@ -1877,6 +2177,89 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
         sketch_editor.invalidate(context)
         if context.area is not None:
             context.area.tag_redraw()
+        return {"FINISHED"}
+
+
+def edge_copy_sources(context):
+    """[(body, edge numbers, face numbers)] for every selected CAD body with picked edges or faces."""
+    from . import BREP_KEY
+
+    if context.mode != "OBJECT":
+        return []
+    picked = context.window_manager.cad_workbench_selection
+    edge_groups = picked.edges_by_body
+    sources = []
+    for obj in context.selected_objects:
+        if not obj.get(BREP_KEY) or is_profile(obj):
+            continue
+        edges = tuple(edge_groups.get(str(obj.session_uid), ()))
+        faces = tuple(picked.face_indices) if picked.body == obj else ()
+        if edges or faces:
+            sources.append((obj, edges, faces))
+    return sources
+
+
+class CADWORKBENCH_OT_edges_to_curves(bpy.types.Operator):
+    bl_idname = "cad_workbench.edges_to_curves"
+    bl_label = "Edges to Curves"
+    bl_description = ("Copy the selected body edges (or the outline of the selected faces) as new CAD curves. "
+                      "Connected edges join into one curve; the body stays unchanged")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        from . import cad_interaction
+
+        return cad_interaction.in_workspace(context) and bool(edge_copy_sources(context))
+
+    def execute(self, context):
+        from . import cad_interaction, sketch_editor, viewport
+
+        sources = edge_copy_sources(context)
+        if not sources:
+            self.report({"INFO"}, "Select edges or faces of a CAD body.")
+            return {"CANCELLED"}
+        from . import BREP_KEY
+
+        scale = millimeters_per_unit(context.scene)
+        made = []
+        try:
+            for body, edges, faces in sources:
+                result = run_engine(context, {"action": "DUPLICATE_CURVES", "brep": body[BREP_KEY],
+                                              "edges": list(edges), "faces": list(faces)})
+                for wire in result["wires"]:
+                    frame = Matrix.Identity(4)
+                    if wire["frame"] is not None:
+                        rows = wire["frame"]
+                        frame = Matrix([[*row[:3], row[3] / scale] for row in rows] + [[0.0, 0.0, 0.0, 1.0]])
+                    # The curve's origin goes to the middle of its bounds, not to the body's or the plane's.
+                    frame, profile, _ = centered_wire(context, frame, wire["profile"])
+                    model = run_engine(context, {"action": "WIRE_PREVIEW", "profile": profile})
+                    made.append((body, frame, profile, model))
+        except ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        collection = creation_collection(context, "SKETCH")   # keeps a hidden Sketch collection hidden
+        created = []
+        for body, frame, profile, model in made:
+            obj = bpy.data.objects.new("CAD Edge Curve", None)
+            obj.empty_display_size = 0.001
+            collection.objects.link(obj)
+            obj.matrix_world = body.matrix_world @ frame
+            obj[TRIMMED_KEY] = json.dumps(profile)
+            created.append((obj, model))
+        cad_interaction.clear_selection(context)
+        for selected in context.selected_objects:
+            selected.select_set(False)
+        context.view_layer.update()
+        for obj, model in created:
+            obj.select_set(True)
+            viewport.remember(context, obj, model, viewport_stamp(obj))
+        context.view_layer.objects.active = created[0][0]
+        sketch_editor.invalidate(context)
+        if context.area is not None:
+            context.area.tag_redraw()
+        self.report({"INFO"}, f"Created {len(created)} curve{'s' if len(created) != 1 else ''}.")
         return {"FINISHED"}
 
 
@@ -1984,6 +2367,140 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
         return {"FINISHED"}
 
 
+REBUILD_KEYS = (TRIMMED_KEY, SPIRAL_KEY, CIRCLE_KEY, SKETCH_KEY)
+
+
+class CADWORKBENCH_OT_rebuild_points(viewport_dialog.ViewportDialog, bpy.types.Operator):
+    bl_idname = "cad_workbench.rebuild_points"
+    bl_label = "Rebuild Curve"
+    bl_description = ("Rebuild the curve as an editable spline with a chosen number of points: points it passes "
+                      "through or control points. Makes curves copied from edges, joined or trimmed editable")
+    bl_options = {"UNDO"}
+
+    point_type: EnumProperty(name="Points", items=SPLINE_TYPES, default="CONTROL")
+    count: IntProperty(name="Point Count", default=10, min=2, soft_max=60, max=500)
+    target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (context.mode == "OBJECT" and obj is not None and obj.type == "EMPTY"
+                and is_profile(obj) and any(key in obj for key in REBUILD_KEYS))
+
+    def source(self, context):
+        return bpy.data.objects.get(self.target) if self.target else context.active_object
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        self.target = obj.name
+        if SKETCH_KEY in obj:
+            sketch = json.loads(obj[SKETCH_KEY])
+            if sketch["kind"] == "BEZIER":
+                self.point_type = sketch.get("spline_type", "FIT")
+            self.count = max(2, len(sketch["points"]))
+        # The curve itself is read once: the panel previews each Points / Point Count change on top of it and
+        # only OK (Enter, right-click) replaces it.
+        self.results = {}
+        try:
+            self.profile = profile_payload(context, obj)
+        except ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if viewport_dialog.available(context):
+            self.check(context)
+        return (viewport_dialog.start(self, context, None)
+                or context.window_manager.invoke_props_dialog(self, width=300))
+
+    def rebuilt(self, context):
+        """Engine result for the current Points / Point Count, computed once per combination."""
+        results = getattr(self, "results", None)
+        if results is None:
+            self.results = results = {}
+        key = (self.point_type, self.count)
+        if key not in results:
+            profile = getattr(self, "profile", None) or profile_payload(context, self.source(context))
+            results[key] = run_engine(context, {"action": "REBUILD_CURVE", "profile": profile,
+                                                "count": self.count, "mode": self.point_type})
+        return results[key]
+
+    def result_sketch(self, result):
+        sketch = {"kind": "BEZIER", "points": result["points"], "closed": result["closed"],
+                  "spline_type": self.point_type}
+        if self.point_type == "CONTROL":
+            sketch["spline_degree"] = result["degree"]
+        return sketch
+
+    def check(self, context):
+        global _sketch_display
+        from . import cad_ui
+
+        obj = self.source(context)
+        if obj is None:
+            return False
+        try:
+            result = self.rebuilt(context)
+        except ERRORS as error:
+            self.dialog_error = str(error)
+            _sketch_display = None
+            context.area.tag_redraw()
+            return True
+        self.dialog_error = ""
+        sketch = self.result_sketch(result)
+        sketch_display(context, sketch["points"], "BEZIER", obj.matrix_world, closed=sketch["closed"],
+                       spline_type=self.point_type, spline_degree=sketch.get("spline_degree"))
+        cad_ui.set_active_tool(context, self.bl_label)
+        return True
+
+    def draw(self, context):
+        self.layout.row(align=True).prop(self, "point_type", expand=True)
+        self.layout.prop(self, "count")
+        result = getattr(self, "results", {}).get((self.point_type, self.count))
+        if result is not None and "deviation" in result:
+            viewport_dialog.note(self.layout, f"Deviation {result['deviation']:.3g} mm")
+
+    def cancel(self, context):
+        if context.area is not None:
+            clear_sketch(context)
+
+    def execute(self, context):
+        from . import viewport
+
+        obj = self.source(context)
+        if obj is None or not any(key in obj for key in REBUILD_KEYS):
+            self.cancel(context)
+            return {"CANCELLED"}
+        try:
+            result = self.rebuilt(context)
+        except ERRORS as error:
+            self.cancel(context)
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.cancel(context)
+        sketch = self.result_sketch(result)
+        before = {key: obj[key] for key in REBUILD_KEYS if key in obj}
+        try:
+            for key in before:
+                del obj[key]
+            obj[SKETCH_KEY] = json.dumps(sketch)
+            staged = wire_preview(context, obj)
+            rebuild_history(context, {}, changed_profiles={obj: None})
+        except ERRORS as error:
+            for key in REBUILD_KEYS:
+                if key in obj:
+                    del obj[key]
+            for key, value in before.items():
+                obj[key] = value
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        viewport.remember(context, obj, staged, viewport_stamp(obj))
+        if context.area is not None:
+            context.area.tag_redraw()
+        if "deviation" in result:
+            self.report({"INFO"}, f"Rebuilt with {self.count} control points, deviation "
+                                  f"{result['deviation']:.3g} mm")
+        return {"FINISHED"}
+
+
 class CADWORKBENCH_OT_rebuild_curve(bpy.types.Operator):
     bl_idname = "cad_workbench.rebuild_curve"
     bl_label = "Rebuild from Curve"
@@ -2033,6 +2550,7 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
     bl_options = {"UNDO"}
     drag: BoolProperty(options={"HIDDEN"})
     keep_group: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+    axis_handle: StringProperty(options={"HIDDEN", "SKIP_SAVE"})   # X, Y or Z: a gizmo arrow drag
 
     @classmethod
     def poll(cls, context):
@@ -2094,13 +2612,17 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
         self.start_pixel = Vector((event.mouse_x, event.mouse_y))
         self.pointer = sketch_editor.cursor_position(context, event)
         self.dragged = False
-        self.axis = None if self.drag else _point_axes.pop(self.area.as_pointer(), None)
+        self.axis = self.axis_handle or (None if self.drag else _point_axes.pop(self.area.as_pointer(), None))
         self.show_prompt()
         cad_ui.set_active_tool(context, "Move Curve Point")
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
     def show_prompt(self):
+        from . import cad_move
+
+        # The point gizmo shows only the locked axis' arrow while X / Y / Z holds the move.
+        cad_move._move_axes[self.area.as_pointer()] = "XYZ".index(self.axis) if self.axis else None
         if self.axis and self.planar and abs(self.normal.dot(WORLD_AXES[self.axis])) > 1e-6:
             message = f"World {self.axis} leaves the sketch plane · Choose an in-plane axis"
         elif self.axis:
@@ -2114,8 +2636,9 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
         self.area.header_text_set(f"{message} · Esc cancels")
 
     def cancel(self, context):
-        from . import snapping
+        from . import cad_move, snapping
 
+        cad_move._move_axes.pop(self.area.as_pointer(), None)
         if context.area == self.area:
             snapping.show_axis_cue(context)
             clear_sketch(context)
@@ -2479,9 +3002,12 @@ CLASSES = (
     CADWORKBENCH_OT_spline_type,
     CADWORKBENCH_OT_sketch_point, CADWORKBENCH_OT_bevel_corner,
     CADWORKBENCH_OT_join_curves,
+    CADWORKBENCH_OT_center_curve_origin,
+    CADWORKBENCH_OT_edges_to_curves,
     CADWORKBENCH_OT_select_curve,
     CADWORKBENCH_OT_extrude_curve,
     CADWORKBENCH_OT_rebuild_curve,
+    CADWORKBENCH_OT_rebuild_points,
     CADWORKBENCH_OT_point_axis,
     CADWORKBENCH_OT_move_curve_point,
     CADWORKBENCH_OT_scale_curve_points,

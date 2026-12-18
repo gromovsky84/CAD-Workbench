@@ -150,10 +150,11 @@ def dependents(graph, source):
 
 
 def compatible_source(obj):
-    from . import offset_tools
+    from . import move_topology, offset_tools
 
     if not any(key in obj for key in (direct_features.FEATURE_KEY, chamfers.CHAMFER_KEY,
-                                      face_tools.SPLIT_KEY, face_tools.REMOVE_FACE_KEY, offset_tools.KEY)):
+                                      face_tools.SPLIT_KEY, face_tools.REMOVE_FACE_KEY, offset_tools.KEY,
+                                      move_topology.KEY)):
         return None
     source = obj.cad_workbench_operand_a
     if source is None or not source.get(BREP_KEY):

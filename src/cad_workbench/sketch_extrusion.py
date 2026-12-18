@@ -6,33 +6,102 @@ from math import isfinite, radians
 from time import monotonic
 
 import bpy
-from bpy.props import BoolProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty
 from bpy_extras.view3d_utils import location_3d_to_region_2d
-from mathutils import Quaternion, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 from . import BREP_KEY, millimeters_per_unit, run_engine, start_engine_request
-from . import cad_interaction, curves, face_tools, sketch_editor, sketch_ops, snapping, viewport
+from . import cad_interaction, curves, face_tools, sketch_editor, sketch_ops, snapping, viewport, viewport_dialog
 
 
 PREVIEW_IDLE = 0.10
 _outlines = {}
+_after = {}          # area pointer -> Extrude Region operator still showing its panel after the drag
+_arrow_groups = {}   # area pointer -> its face-length arrow gizmo group
+_region = {"mode": "REGION"}   # last Extrude Region mode, kept for the next multi-face extrude
+MODE_ORDER = ("SEPARATE", "REGION", "DIRECTION")
+# Events that leave the panel kept open after an extrude: looking around, modifiers.
+KEEPS_PANEL = {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN", "TRACKPADZOOM", "NDOF_MOTION",
+               "LEFT_SHIFT", "RIGHT_SHIFT", "LEFT_CTRL", "RIGHT_CTRL", "LEFT_ALT", "RIGHT_ALT", "OSKEY"}
 
 
 def outline_lines(area):
     return _outlines.get(area.as_pointer(), ())
 
 
-def outline_paths(model, faces, matrix, scale, along_normal):
-    paths = []
+def vector_area(model, faces):
+    """Sum of the faces' normal x area (local): the direction a set of faces faces as a whole."""
+    total = Vector((0, 0, 0))
+    chosen = set(faces)
+    for (i, j, k), index in zip(model.triangles, model.faces):
+        if index in chosen:
+            a, b, c = model.vertices[i], model.vertices[j], model.vertices[k]
+            total += (b - a).cross(c - a)
+    return total
+
+
+def miter(normals):
+    """Unit offset of a point shared by faces that each move one unit along their own normal (the engine's
+    region_displacement): mitred where the faces meet at an angle."""
+    unique = []
+    for normal in normals:
+        if all(normal.dot(other) < 1 - 1e-6 for other in unique):
+            unique.append(normal)
+    if len(unique) >= 3:
+        gram = Matrix(((0, 0, 0), (0, 0, 0), (0, 0, 0)))
+        for normal in unique:
+            gram += Matrix([[normal[r] * normal[c] for c in range(3)] for r in range(3)])
+        if abs(gram.determinant()) > 1e-9:
+            return gram.inverted() @ sum(unique, Vector((0, 0, 0)))
+        unique = list(min(((a, b) for n, a in enumerate(unique) for b in unique[n + 1:]),
+                          key=lambda pair: pair[0].dot(pair[1])))
+    if len(unique) == 2:
+        a, b = unique
+        return (a + b) / (1 + a.dot(b)) if a.dot(b) > -1 + 1e-6 else a
+    return unique[0]
+
+
+def point_normals(model, faces):
+    """Per mesh point: the normal of each selected face that touches it (curved faces: the local normal)."""
+    chosen, found = set(faces), {}
+    for (i, j, k), index in zip(model.triangles, model.faces):
+        if index in chosen:
+            a, b, c = model.vertices[i], model.vertices[j], model.vertices[k]
+            normal = (b - a).cross(c - a)
+            for point in (a, b, c):
+                entry = found.setdefault(tuple(round(value, 6) for value in point), {})
+                entry[index] = entry.get(index, Vector((0, 0, 0))) + normal
+    return {key: [normal.normalized() for normal in entry.values() if normal.length_squared > 1e-24]
+            for key, entry in found.items()}
+
+
+def outline_paths(model, faces, matrix, scale, along_normal, mode="SEPARATE"):
+    """Preview lines before the engine's result arrives: each edge of the faces with an offset per point, so a
+    region shows as one piece (mitred / moved in one direction) and Separate as single blocks."""
+    paths, seen = [], set()
+    to_world = matrix.to_3x3()
+    shared = vector_area(model, faces).normalized() if along_normal and mode == "DIRECTION" else None
+    corners = point_normals(model, faces) if along_normal and mode == "REGION" else {}
     for face in faces:
         normal = model.face_normal(face) if along_normal else Vector((0, 0, 1))
-        direction = (matrix.to_3x3() @ normal) / scale
         for edge in model.face_edges[face - 1]:
             if not 1 <= edge <= len(model.edges) or edge in model.seam_edges:
                 continue
-            path = [matrix @ point for point in model.edges[edge - 1]]
-            if len(path) > 1:
-                paths.append((path, direction))
+            if mode != "SEPARATE":
+                if edge in seen:
+                    continue
+                seen.add(edge)
+            points = model.edges[edge - 1]
+            if len(points) < 2:
+                continue
+            if shared is not None:
+                offsets = [shared] * len(points)
+            elif corners:
+                offsets = [miter(corners.get(tuple(round(value, 6) for value in point)) or [normal])
+                           for point in points]
+            else:
+                offsets = [normal] * len(points)
+            paths.append(([matrix @ point for point in points], [(to_world @ offset) / scale for offset in offsets]))
     return paths
 
 
@@ -97,11 +166,18 @@ def axes(context, obj, local_normal):
 class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
     bl_idname = "cad_workbench.drag_extrusion"
     bl_label = "Extrude Face"
-    bl_description = "Extrude selected faces along their normals. Hold Ctrl to snap"
+    bl_description = ("Extrude selected faces along their normals. With several faces (Extrude Region) R switches "
+                      "Separate / Normals / Direction. Hold Ctrl to snap")
     bl_options = {"UNDO", "INTERNAL"}
     solid_face: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     click_confirm: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     join: BoolProperty(name="Join", default=True, options={"SKIP_SAVE"})
+    mode: EnumProperty(name="Mode", items=sketch_ops.EXTRUDE_MODES, default="REGION", options={"SKIP_SAVE"})
+    length: FloatProperty(name="Distance (mm)", options={"SKIP_SAVE"})
+    taper: FloatProperty(name="Taper (° wall tilt)", description="Walls lean in by this angle (out when negative)",
+                         soft_min=-60, soft_max=60, min=-89, max=89, options={"SKIP_SAVE"})
+    inset: FloatProperty(name="Inset (mm, foot in)", description="Pull the extrusion's foot in from the outline",
+                         options={"SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -119,6 +195,11 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         selection = context.window_manager.cad_workbench_selection
         if self.solid_face:
             self.faces += tuple(face for face in selection.face_indices if face != self.face)
+        self.multi = self.solid_face and len(self.faces) > 1
+        self.mode = _region["mode"] if self.multi else "SEPARATE"
+        self.title = "Extrude Region" if self.multi else self.label
+        self.after = False
+        self.deltas = [0.0] * len(self.faces)   # per-face extra length, set by the face arrows after the drag
         self.editing = sketch_editor.session(context)
         self.region_data = context.region_data
         self.area = context.area
@@ -128,10 +209,14 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         self.base = sketch_ops.extrusion_base(self.obj, along_normal=self.solid_face,
                                              anchor=self.obj if self.editing else None)
         self.base_brep = self.base[BREP_KEY] if self.base is not None else None
-        direction, head_on = axes(context, self.obj, local_normal)
         scale = millimeters_per_unit(context.scene)
         model = self.editing.geometry if self.editing else viewport.geometry(context, self.obj)
-        self.paths = outline_paths(model, self.faces, self.obj.matrix_world, scale, self.solid_face)
+        self.model = model
+        if self.multi and (mean := vector_area(model, self.faces)).length_squared > 1e-18:
+            # Several faces drag along their common direction (the one Direction mode moves them along).
+            local_normal = mean.normalized()
+        direction, head_on = axes(context, self.obj, local_normal)
+        self.paths = outline_paths(model, self.faces, self.obj.matrix_world, scale, self.solid_face, self.mode)
         self.snap_origin = point
         self.snap_axis, self.snap_unit = snapping.face_snap_axis(self.obj.matrix_world, local_normal, scale)
         start = location_3d_to_region_2d(context.region, self.region_data, point)
@@ -154,16 +239,128 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         cad_ui.set_active_tool(context, self.label)
         self.update_header(context)
         context.window_manager.modal_handler_add(self)
+        self.viewport_panel = None
+        if self.solid_face and viewport_dialog.available(context):
+            # Mode, Distance, Taper, Inset, Join, OK and Cancel beside the running drag (R and J switch them too).
+            self.viewport_panel = viewport_dialog.DialogPanel(context, self, self.title, passive=True,
+                                                              draw_method="draw_tool")
         return {"RUNNING_MODAL"}
 
+    def shape_limit(self):
+        """Why Taper and Inset cannot apply to this selection ('' when they can): they tilt and pull in the
+        straight walls of flat faces, so a rounded face, a curved outline or Direction mode has nothing to tilt."""
+        if self.mode == "DIRECTION":
+            return "Taper and Inset: use Separate or Normals mode"
+        for face in self.faces:
+            if self.model.types[face - 1] != "Plane":
+                return "Taper and Inset need flat faces (not fillets or curved faces)"
+            for edge in self.model.face_edges[face - 1]:
+                points = self.model.edges[edge - 1] if 1 <= edge <= len(self.model.edges) else ()
+                if len(points) > 2:
+                    start, end = points[0], points[-1]
+                    line = end - start
+                    if line.length_squared > 1e-12 and any(
+                            (point - start).cross(line).length_squared > 1e-6 * line.length_squared ** 2
+                            for point in points[1:-1]):
+                        return "Taper and Inset need straight outline edges"
+        return ""
+
+    def draw_tool(self, context):
+        if self.multi:
+            self.layout.row(align=True).prop(self, "mode", expand=True)
+        if self.solid_face:
+            self.layout.prop(self, "length")
+            if not (limit := self.shape_limit()):
+                self.layout.prop(self, "taper")
+                self.layout.prop(self, "inset")
+                self.layout.note("Taper tilts the walls, Inset pulls the foot in")
+            else:
+                self.layout.note(limit)
+        if not self.after and self.base is not None:
+            self.layout.prop(self, "join")
+        if self.after and self.multi and any(abs(value) > 1e-6 for value in self.deltas):
+            self.layout.action("Reset Face Lengths", "reset_lengths")
+        buttons = self.layout.row(align=True)
+        buttons.action("OK", "panel_ok")
+        buttons.action("Cancel", "panel_cancel")
+
+    def panel_ok(self, context):
+        if self.after:
+            self.end_after(context)
+            return {"FINISHED"}
+        return self.commit(context)
+
+    def panel_cancel(self, context):
+        if not self.after:
+            self.cleanup(context, restore_view=True)
+            return {"CANCELLED"}
+        from . import history_remove, show_history_source
+
+        step = self.step
+        try:
+            sources = {step.cad_workbench_operand_a, step.cad_workbench_operand_b,
+                       sketch_ops.extrusion_join_target(step)}
+        except ReferenceError:
+            sources = set()
+        self.dirty = False
+        self.end_after(context)
+        try:
+            history_remove.delete_objects(context, [step])
+        except ReferenceError:
+            pass
+        for source in sources:
+            if source is not None:
+                show_history_source(context, source)
+        return {"CANCELLED"}
+
+    def reset_lengths(self, context):
+        """Back to one common Distance for every face: forget what the face arrows set."""
+        self.deltas = [0.0] * len(self.faces)
+        self.dirty, self.changed_at = True, monotonic()
+        self.area.tag_redraw()
+
+    def check(self, context):
+        """A click on the panel changed Mode or Join: forget the old preview and compute the new one."""
+        if self.multi:
+            _region["mode"] = self.mode
+        self.changed_at = monotonic()
+        if not self.after and abs(self.length - self.distance) > 0.005 and abs(self.length) >= 0.001:
+            self.distance, self.typed = self.length, ""   # Distance typed into the panel
+        if self.after:
+            self.dirty = True   # applied to the step on the next idle timer tick
+            return True
+        self.paths = outline_paths(self.model, self.faces, self.obj.matrix_world,
+                                   millimeters_per_unit(context.scene), self.solid_face, self.mode)
+        self.preview = self.requested = None
+        self.show_preview()
+        self.show_outline()
+        if context.area == self.area:
+            self.update_header(context)
+        return True
+
+    def over_panel(self, context, event):
+        panel = getattr(self, "viewport_panel", None)
+        if panel is None or context.region != panel.region:
+            return False
+        from . import cad_move, cad_ui
+
+        return cad_ui.inside_box(cad_move.pointer_position(context, event), panel.layout(context)[0])
+
     def parameters(self):
-        return self.distance, self.base if self.join else None
+        return (self.distance, self.base if self.join else None,
+                sketch_ops.region_request(self.mode) if self.multi else False, self.taper, self.inset)
+
+    def extras(self):
+        if not self.solid_face:
+            return {}
+        return {"taper": self.taper, "inset": self.inset, "deltas": list(self.deltas) if self.multi else []}
 
     def request(self, context):
-        distance, base = self.parameters()
+        distance, base, region, *_ = self.parameters()
         return sketch_ops.face_extrusion_request(context, self.obj, self.face, distance, brep=self.brep,
                                                  along_normal=self.solid_face, join_target=base,
-                                                 faces=self.faces if len(self.faces) > 1 else ())
+                                                 faces=self.faces if len(self.faces) > 1 else (), region=region,
+                                                 **self.extras())
 
     def show_preview(self, geometry=None):
         base = self.parameters()[1]
@@ -178,9 +375,8 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             _outlines.pop(key, None)
             return
         lines = []
-        for path, direction in self.paths:
-            shift = direction * self.distance
-            lifted = [point + shift for point in path]
+        for path, directions in self.paths:
+            lifted = [point + direction * self.distance for point, direction in zip(path, directions)]
             lines.extend(point for pair in pairwise(lifted) for point in pair)
             lines.extend((path[0], lifted[0], path[-1], lifted[-1]))
         _outlines[key] = lines
@@ -190,7 +386,12 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         if self.base is not None:
             mode = "   ·   Join (J)" if self.join else "   ·   New Body (J)"
         count = f" · {len(self.faces)} faces" if len(self.faces) > 1 else ""
-        context.area.header_text_set(f"{self.label}{count}   {self.distance:.2f} mm{mode}")
+        if self.multi:
+            names = {key: name for key, name, _ in sketch_ops.EXTRUDE_MODES}
+            mode += f"   ·   {names[self.mode]} (R)"
+        if not self.after:
+            self.length = self.distance
+        context.area.header_text_set(f"{self.title}{count}   {self.distance:.2f} mm{mode}")
 
     def measure(self, context, event, *, exact=False):
         event = snapping.fine_event(self, event, self.start_mouse)
@@ -228,7 +429,7 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
                 self.requested = parameters
                 context.area.header_text_set(str(error))
 
-    def cleanup(self, context, restore_view):
+    def cleanup(self, context, restore_view, keep_panel=False):
         from . import cad_ui
 
         snapping.show_axis_cue(context)
@@ -239,6 +440,9 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             self.job.abandoned = True
             self.job = None
         _outlines.pop(self.area.as_pointer(), None)
+        if (panel := getattr(self, "viewport_panel", None)) is not None and not keep_panel:
+            panel.close(context)
+            self.viewport_panel = None
         self.show_preview()
         if restore_view and self.restore_rotation is not None:
             self.region_data.view_rotation = self.restore_rotation
@@ -247,10 +451,95 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             cad_ui.set_active_tool(context)
 
     def cancel(self, context):
-        if hasattr(self, "timer"):
+        if getattr(self, "after", False):
+            self.end_after(context)
+        elif hasattr(self, "timer"):
             self.cleanup(context, restore_view=True)
 
+    # ----- the panel kept open after the extrude (like Blender's Adjust Last Operation) -----
+    def start_after(self, context, step):
+        self.after, self.step, self.dirty = True, step, False
+        self.length = self.distance
+        scale = millimeters_per_unit(context.scene)
+        # One arrow per face (several faces): drag it to give that face its own length.
+        self.face_handles = []
+        if self.multi:
+            for face in self.faces:
+                anchor = self.model.region_anchor(face)
+                normal = self.model.face_normal(face)
+                if anchor is not None and normal.length_squared > 0:
+                    world = self.obj.matrix_world
+                    self.face_handles.append((face, world @ anchor, (world.to_3x3() @ normal).normalized()))
+        self.unit = scale
+        _after[self.area.as_pointer()] = self
+        self.timer = context.window_manager.event_timer_add(0.05, window=context.window)
+        self.area.tag_redraw()
+        return {"RUNNING_MODAL"}
+
+    def apply_after(self, context):
+        self.dirty = False
+        try:
+            if abs(self.length) < 0.001:
+                raise ValueError("Enter a nonzero extrusion distance.")
+            sketch_ops.update_face_extrusion(context, self.step, self.length, self.mode, **self.extras())
+        except (*curves.ERRORS, ReferenceError) as error:
+            self.report({"WARNING"}, str(error))
+        self.area.tag_redraw()
+
+    def face_length(self, face):
+        return self.length + self.deltas[self.faces.index(face)]
+
+    def set_face_length(self, face, value):
+        self.deltas[self.faces.index(face)] = value - self.length
+        self.dirty, self.changed_at = True, monotonic()
+        self.area.tag_redraw()
+
+    def end_after(self, context):
+        _after.pop(self.area.as_pointer(), None)
+        if self.dirty:
+            self.apply_after(context)
+        if self.timer is not None:
+            context.window_manager.event_timer_remove(self.timer)
+            self.timer = None
+        if (panel := getattr(self, "viewport_panel", None)) is not None:
+            panel.close(context)
+            self.viewport_panel = None
+        self.after = False
+
+    def after_modal(self, context, event):
+        if (panel_result := viewport_dialog.forward(self, context, event)) is not None:
+            return panel_result
+        try:
+            gone = self.step.name not in bpy.data.objects
+        except ReferenceError:
+            gone = True
+        if gone or context.area != self.area:
+            self.end_after(context)
+            return {"FINISHED", "PASS_THROUGH"}
+        if event.type == "TIMER":
+            if self.dirty and monotonic() - self.changed_at >= PREVIEW_IDLE * 2:
+                self.apply_after(context)
+            return {"PASS_THROUGH"}
+        if event.type == "LEFTMOUSE" and any(arrow.is_highlight for arrow in self.face_arrows()):
+            return {"PASS_THROUGH"}   # a face arrow takes the drag
+        if event.value == "PRESS" and event.type not in KEEPS_PANEL:
+            # Anything else (a click on the model, a key, a menu): done adjusting, the event goes on to Blender.
+            self.end_after(context)
+            return {"FINISHED", "PASS_THROUGH"}
+        return {"PASS_THROUGH"}
+
+    def face_arrows(self):
+        group = _arrow_groups.get(self.area.as_pointer())
+        try:
+            return list(group.arrows) if group is not None else []
+        except ReferenceError:
+            return []
+
     def modal(self, context, event):
+        if self.after:
+            return self.after_modal(context, event)
+        if (panel_result := viewport_dialog.forward(self, context, event)) is not None:
+            return panel_result
         if not cad_interaction.in_workspace(context) or context.area != self.area or (
             event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS"
         ):
@@ -270,6 +559,13 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         previous = self.parameters()
         if event.type == "J" and event.value == "PRESS" and self.base is not None:
             self.join = not self.join
+        elif event.type == "R" and event.value == "PRESS" and self.multi:
+            self.mode = MODE_ORDER[(MODE_ORDER.index(self.mode) + 1) % len(MODE_ORDER)]
+            _region["mode"] = self.mode
+            self.paths = outline_paths(self.model, self.faces, self.obj.matrix_world,
+                                       millimeters_per_unit(context.scene), self.solid_face, self.mode)
+        elif event.type == "MOUSEMOVE" and self.over_panel(context, event):
+            pass   # on the way to the Mode buttons: keep the distance where it was
         elif event.type in {"MOUSEMOVE", "LEFT_ALT", "RIGHT_ALT", "LEFT_CTRL", "RIGHT_CTRL"} and not self.typed:
             self.pointer = snapping.pointer_event(event)
             self.measure(context, self.pointer)
@@ -317,14 +613,20 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             self.cleanup(context, restore_view=True)
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
-        self.cleanup(context, restore_view=False)
-        sketch_ops.add_face_extrusion(context, region, self.face, self.distance, result,
-                                     sketch=not self.solid_face, along_normal=self.solid_face, join_target=base,
-                                     faces=self.faces)
+        keep = self.solid_face and getattr(self, "viewport_panel", None) is not None
+        self.cleanup(context, restore_view=False, keep_panel=keep)
+        step = sketch_ops.add_face_extrusion(context, region, self.face, self.distance, result,
+                                            sketch=not self.solid_face, along_normal=self.solid_face,
+                                            join_target=base, faces=self.faces,
+                                            region=self.mode if self.multi and self.mode != "SEPARATE" else False,
+                                            **self.extras())
         if self.solid_face:
             cad_interaction.clear_selection(context)
         if self.editing:
             sketch_editor.end(context)
+        if keep:
+            # The panel stays: Mode and Distance still rebuild the step until the next click elsewhere.
+            return self.start_after(context, step)
         return {"FINISHED"}
 
 
@@ -368,7 +670,55 @@ class CADWORKBENCH_GGT_sketch_extrusion(bpy.types.GizmoGroup):
             self.arrow.matrix_basis = matrix
 
 
-CLASSES = (CADWORKBENCH_OT_drag_extrusion, CADWORKBENCH_GGT_sketch_extrusion)
+class CADWORKBENCH_GGT_extrude_face_lengths(bpy.types.GizmoGroup):
+    """After an Extrude Region: an arrow on each face, dragged to give that face its own length."""
+    bl_idname = "CADWORKBENCH_GGT_extrude_face_lengths"
+    bl_label = "CAD Extrude Region Face Lengths"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "WINDOW"
+    bl_options = {"3D", "PERSISTENT"}
+
+    @classmethod
+    def poll(cls, context):
+        operator = _after.get(context.area.as_pointer()) if context.area is not None else None
+        return operator is not None and bool(getattr(operator, "face_handles", ()))
+
+    def setup(self, context):
+        self.arrows, self.faces = [], ()
+        _arrow_groups[context.area.as_pointer()] = self
+
+    def refresh(self, context):
+        operator = _after.get(context.area.as_pointer())
+        if operator is None:
+            return
+        _arrow_groups[context.area.as_pointer()] = self
+        handles = operator.face_handles
+        if tuple(face for face, _, _ in handles) != self.faces:
+            for arrow in self.arrows:
+                self.gizmos.remove(arrow)
+            self.arrows = []
+            for face, point, normal in handles:
+                arrow = self.gizmos.new("GIZMO_GT_arrow_3d")
+                arrow.color = (0.95, 0.62, 0.22)
+                arrow.color_highlight = (1.0, 0.82, 0.45)
+                arrow.alpha = arrow.alpha_highlight = 1.0
+                arrow.scale_basis = 0.7
+                matrix = normal.to_track_quat("Z", "Y").to_matrix().to_4x4()
+                matrix.translation = point
+                arrow.matrix_basis = matrix
+
+                def get(face=face, operator=operator):
+                    return operator.face_length(face) / operator.unit
+
+                def set(value, face=face, operator=operator):
+                    operator.set_face_length(face, round(value * operator.unit, 2))
+
+                arrow.target_set_handler("offset", get=get, set=set)
+                self.arrows.append(arrow)
+            self.faces = tuple(face for face, _, _ in handles)
+
+
+CLASSES = (CADWORKBENCH_OT_drag_extrusion, CADWORKBENCH_GGT_sketch_extrusion, CADWORKBENCH_GGT_extrude_face_lengths)
 
 
 def register():

@@ -35,6 +35,8 @@ SURFACE_CURVE_COLOR = (0.10, 0.30, 0.85, 1.0)   # curves a Loft or Patch is buil
 BODY_OUTLINE = (1.0, 0.56, 0.20, 1.0)
 SELECTED_EDGE = (1.0, 0.58, 0.15, 1.0)   # selected edges and selected curves alike
 WIRE_COLOR = (0.70, 0.79, 0.89, 0.86)
+CURVE_COLOR = (0.16, 0.44, 1.0, 1.0)   # sketch curves: blue, apart from the dark body edges (as in Plasticity)
+HIDDEN_CURVE_ALPHA = 0.45   # the part of a curve a body hides (or a face it lies on) is still drawn, fainter
 
 
 def draw_polyline(shader, batch, color, width):
@@ -496,6 +498,8 @@ class Geometry:
         self.triangles = result.get("triangles", ())
         self.faces = result.get("face_indices", ())
         self.surface_normals = result.get("surface_normals", ())
+        self.seam_normals = result.get("seam_normals", ())
+        self.surface_curvatures = result.get("surface_curvatures", ())
         self.types = result.get("surface_types", ())
         self.face_edges = result.get("face_edges", ())
         self.boundary_loops = {}
@@ -585,6 +589,24 @@ class Geometry:
             self.blend_normals[key] = tuple(normals.values())
         return self.blend_normals[key]
 
+    def edge_concave(self, edge, near):
+        """Whether the solid's faces meet inward at the edge near `near` (a shaft into a wall), from the
+        triangles on both sides of the edge's nearest segment: one face's far corner lies in front of the other."""
+        a, b = self.nearest_edge_segment(edge, near)
+        vertex_ids = {index for index, vertex in enumerate(self.vertices) if vertex == a or vertex == b}
+        sides = {}
+        for indices, face in zip(self.triangles, self.faces):
+            if len(vertex_ids.intersection(indices)) == 2 and face not in sides:
+                p, q, r = (self.vertices[index] for index in indices)
+                normal = (q - p).cross(r - p)
+                far = next(self.vertices[index] for index in indices if index not in vertex_ids)
+                if normal.length_squared:
+                    sides[face] = normal.normalized(), far
+        if len(sides) != 2:
+            return False
+        (n1, f1), (n2, f2) = sides.values()
+        return n1.dot(f2 - a) + n2.dot(f1 - a) > 0
+
     def region_anchor(self, face):
         if face not in self.region_anchors:
             triangles = []
@@ -637,16 +659,16 @@ class Geometry:
             if transparent:
                 color = (*color[:3], 0.28)
             faces = selection.faces if selection.mode == "FACE" else ()
-            self.draw_surfaces(vertices, color, faces, temporary is not None)
+            self.draw_surfaces(vertices, color, faces, temporary is not None, analysis=True)
 
     def normal_batch(self, shader, vertices=None):
         if vertices is not None:
-            positions, _, normals, triangles = self.surface_buffers(vertices, moving=True)
+            positions, _, normals, triangles, _ = self.surface_buffers(vertices, moving=True)
             return batch_for_shader(shader, "TRIS", {"pos": positions, "nor": normals}, indices=triangles)
         if "normals" not in self.batches:
             if self.surface_shading is None:
                 self.surface_shading = self.surface_buffers(self.vertices)
-            positions, _, normals, triangles = self.surface_shading
+            positions, _, normals, triangles, _ = self.surface_shading
             self.batches["normals"] = shader, batch_for_shader(shader, "TRIS", {"pos": positions, "nor": normals},
                                                                indices=triangles)
         return self.batches["normals"][1]
@@ -709,7 +731,7 @@ class Geometry:
         if points:
             self.draw_points(("point", indices), points, (1, 0.48, 0.12, 1), 12)
 
-    def draw_base_edges(self, whole, scale, wireframe, *, surface_curve=False):
+    def prepare_edge_batches(self):
         if "edges" not in self.batches:
             lines, transitions, junctions = [], [], []
             for index in range(1, len(self.edges) + 1):
@@ -721,6 +743,20 @@ class Geometry:
                 if batch:
                     self.prepare_lines(key, batch)
             self.batches.setdefault("edges", None)
+
+    def draw_hidden_curve(self, whole, scale, *, surface_curve=False):
+        """A curve drawn through the bodies (no depth test): a sketch on a face or behind a body stays visible."""
+        if self.triangles:
+            return
+        self.prepare_edge_batches()
+        color = SELECTED_EDGE if whole else SURFACE_CURVE_COLOR if surface_curve else CURVE_COLOR
+        color = (*color[:3], color[3] * HIDDEN_CURVE_ALPHA)
+        for key in ("edges", "transitions", "junctions"):
+            if self.batches.get(key) is not None:
+                self.draw_lines(key, None, color, (2.0 if whole else 1.3) * scale)
+
+    def draw_base_edges(self, whole, scale, wireframe, *, surface_curve=False):
+        self.prepare_edge_batches()
         for key, color, width in (
             ("edges", SELECTED_EDGE if whole and not self.triangles else (0.11, 0.15, 0.20, 0.95), 3 if whole and not self.triangles else 1.35),
             ("transitions", (0.075, 0.11, 0.15, 1), 1.55),
@@ -729,6 +765,8 @@ class Geometry:
             if self.batches.get(key) is not None:
                 if surface_curve and not whole and not self.triangles:
                     color, width = SURFACE_CURVE_COLOR, 1.6
+                elif not whole and not self.triangles and not wireframe:
+                    color, width = CURVE_COLOR, 1.6
                 elif wireframe:
                     color = BODY_OUTLINE if whole else WIRE_COLOR
                 self.draw_lines(key, None, color, width * scale)
@@ -737,7 +775,10 @@ class Geometry:
         """Per (vertex, face) slots with the exact surface normal OCCT gave (or the mean of the triangle
         normals around it while the body is being moved): faces meet with hard edges."""
         cad_normals = [dict(face) for face in self.surface_normals] if not moving else []
-        slots, positions, faces, triangles, normals = {}, [], [], [], []
+        if cad_normals and self.seam_normals and smooth_seams_enabled():
+            for face, blended in zip(cad_normals, self.seam_normals):
+                face.update(blended)
+        slots, positions, faces, triangles, normals, sources = {}, [], [], [], [], []
         fallback_normals = {}
         for (a, b, c), face in zip(self.triangles, self.faces):
             exact = cad_normals[face - 1] if 0 < face <= len(cad_normals) else {}
@@ -750,6 +791,7 @@ class Geometry:
                     slot = slots[key] = len(positions)
                     positions.append(vertices[index])
                     faces.append(face)
+                    sources.append(index)
                     direction = exact.get(index)
                     normals.append(Vector(direction) if direction is not None else None)
                 if normals[slot] is None:
@@ -763,18 +805,44 @@ class Geometry:
             triangles.append(triangle)
         for slot, normal in fallback_normals.items():
             normals[slot] = normal.normalized()
-        return positions, faces, normals, triangles
+        return positions, faces, normals, triangles, sources
 
-    def draw_surfaces(self, vertices, color, selected_faces, moving):
+    def draw_analysis(self, vertices, color, moving):
+        """Diagnostics > Surface Analysis (zebra, curvature, draft) in place of the normal shading."""
+        from . import diagnostics
+
+        if moving:
+            positions, _, normals, triangles, _ = self.surface_buffers(vertices, moving=True)
+            batch = diagnostics.build_batch(positions, normals, triangles, [(0.0, 0.0)] * len(positions))
+            auto = [0.0] * 4
+        else:
+            if "analysis" not in self.batches:
+                if self.surface_shading is None:
+                    self.surface_shading = self.surface_buffers(vertices)
+                positions, faces, normals, triangles, sources = self.surface_shading
+                values = (diagnostics.slot_curvatures(self.surface_curvatures, faces, sources)
+                          if self.surface_curvatures else [(0.0, 0.0)] * len(positions))
+                self.batches["analysis"] = (diagnostics.build_batch(positions, normals, triangles, values),
+                                            diagnostics.auto_scales(values if self.surface_curvatures else ()))
+            batch, auto = self.batches["analysis"]
+        diagnostics.draw(batch, auto, color[3])
+
+    def draw_surfaces(self, vertices, color, selected_faces, moving, *, analysis=False):
+        if analysis:
+            from . import diagnostics
+
+            if diagnostics.mode() != "NONE":
+                self.draw_analysis(vertices, color, moving)
+                return
         lighting = surface_lighting()
         key = "solid", color, selected_faces, lighting[0], lighting[-1]
         if moving or key not in self.batches:
             if moving:
-                positions, faces, normals, triangles = self.surface_buffers(vertices, moving=True)
+                positions, faces, normals, triangles, _ = self.surface_buffers(vertices, moving=True)
             else:
                 if self.surface_shading is None:
                     self.surface_shading = self.surface_buffers(vertices)
-                positions, faces, normals, triangles = self.surface_shading
+                positions, faces, normals, triangles, _ = self.surface_shading
             selected_color = (0.15, 0.59, 0.97, min(1, color[3] * 1.7))
             selected = set(selected_faces)
             if lighting[0] == "MATCAP":
@@ -890,9 +958,29 @@ class Geometry:
         batch.draw(shader)
 
 
+SMOOTH_SEAMS = [False]   # Display > Smooth G1 Seams (scene.cad_workbench_smooth_seams), set by its update
+
+
+def smooth_seams_enabled():
+    import bpy
+
+    scene = getattr(bpy.context, "scene", None)
+    return SMOOTH_SEAMS[0] if scene is None else bool(getattr(scene, "cad_workbench_smooth_seams", False))
+
+
+def set_smooth_seams(enabled):
+    SMOOTH_SEAMS[0] = bool(enabled)
+    for _, geometry in _cache.values():
+        geometry.surface_shading = None
+        geometry.batches = {key: value for key, value in geometry.batches.items()
+                            if key not in {"normals", "analysis"} and not (isinstance(key, tuple) and key[0] == "solid")}
+
+
 def remember(context, obj, data, stamp=None):
     scale = millimeters_per_unit(context.scene)
-    key = (obj.get(BREP_KEY) if stamp is None else stamp), scale, preview_resolution(context)
+    # A mesh without the curvatures is remeshed with them while the curvature map is on (geometry()).
+    key = ((obj.get(BREP_KEY) if stamp is None else stamp), scale, preview_resolution(context),
+           ("surface_curvatures" in data, bool(data.get("analysis_mesh"))))
     identifier = obj.session_uid
     if JUNCTIONS_KEY in obj and "junction_edges" not in data:
         data = {**data, "junction_edges": json.loads(obj[JUNCTIONS_KEY])}
@@ -918,15 +1006,27 @@ def preview_request(obj):
     adaptive = (surface_kind == "PATCH" or chamfers.CHAMFER_KEY in obj
                 or face_tools.REMOVE_FACE_KEY in obj or FILLET_FACES_KEY in obj
                 or (direct_features.FEATURE_KEY in obj and direct_features.settings_for(obj)["kind"] == "FILLET"))
+    from . import diagnostics
+
     request = {"action": "PREVIEW", "brep": obj[BREP_KEY],
-               "loft": face_tools.SPLIT_KEY in obj or surface_kind == "LOFT" or (pipe and not pipe_extent),
+               "loft": face_tools.SPLIT_KEY in obj or surface_kind in {"LOFT", "SEW"} or (pipe and not pipe_extent),
                "pipe": pipe, "pipe_extent": pipe_extent,
                "adaptive": adaptive}
     if PREVIEW_HINTS_KEY in obj:   # a body whose history was accepted meshes as the step that made it
         request.update(json.loads(obj[PREVIEW_HINTS_KEY]))
     if obj.get(PRIMITIVE_KEY) in {"SPHERE", "CAPSULE"} and (dimensions := obj.get(DIMENSIONS_KEY)):
         request["round_radius"] = dimensions[0]
+    if diagnostics.curvature_wanted():
+        request["curvature"] = True
+    if diagnostics.dense_wanted():
+        request["analysis_mesh"] = True
     return request
+
+
+def fresh(cached, wanted):
+    """Whether a cached mesh key serves the wanted one: same B-rep, scale and density, and the curvatures
+    when the curvature map needs them (a mesh that has them still serves once the map is off)."""
+    return cached[:3] == wanted[:3] and cached[3][1] == wanted[3][1] and (cached[3][0] or not wanted[3][0])
 
 
 def geometry(context, obj):
@@ -937,11 +1037,14 @@ def geometry(context, obj):
     brep = obj.get(BREP_KEY)
     if not brep and not curves.is_profile(obj):
         return None
+    from . import diagnostics
+
     scale = millimeters_per_unit(context.scene)
     stamp = brep or curves.viewport_stamp(obj)
-    key = stamp, scale, preview_resolution(context)
+    needs = diagnostics.mesh_needs(context) if brep else (False, False)
+    key = stamp, scale, preview_resolution(context), needs
     previous = _cache.get(obj.session_uid)
-    if previous is not None and previous[0] == key:
+    if previous is not None and fresh(previous[0], key):
         _cache.move_to_end(obj.session_uid)
         return previous[1]
     try:
@@ -961,17 +1064,18 @@ def prefetch(context, objects):
     Opening a file or changing Preview Quality leaves every body without a mesh at the new density;
     their preview requests are independent, so the engine pool computes them at once.
     """
-    from . import run_engine_many
+    from . import diagnostics, run_engine_many
 
     scale = millimeters_per_unit(context.scene)
     resolution = preview_resolution(context)
+    needs = diagnostics.mesh_needs(context)
     missing = []
     for obj in objects:
         brep = obj.get(BREP_KEY)
         if not brep or obj.session_uid in _feature_previews:
             continue
         previous = _cache.get(obj.session_uid)
-        if previous is None or previous[0] != (brep, scale, resolution):
+        if previous is None or not fresh(previous[0], (brep, scale, resolution, needs)):
             missing.append(obj)
     if len(missing) < 2:
         return

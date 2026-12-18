@@ -160,6 +160,10 @@ def edge_feature_panel():
         bpy.ops.cad_workbench.test_panel_rows(kind="FILLET", edge_set="[1, 2, 3]", distance=1.0)
     finally:
         bpy.utils.unregister_class(Probe)
+        # Unregistering a subclass loses the original's Python class (its execute is skipped and
+        # it reports FINISHED having made nothing) until the original is registered again.
+        bpy.utils.unregister_class(features.CADWORKBENCH_OT_direct_feature)
+        bpy.utils.register_class(features.CADWORKBENCH_OT_direct_feature)
     fillet, chamfer = seen["fillet"], seen["chamfer"]
     assert fillet[0] == ["NOTE:3 edges selected"], fillet
     assert fillet[1] == ["ENUM_VALUE:Fillet", "ENUM_VALUE:Chamfer"], fillet
@@ -173,6 +177,7 @@ step("edge feature panel", edge_feature_panel)
 def preview_density():
     """Custom Preview Quality reaches the engine, and a drag's coarse fillet mesh is refined on release."""
     from types import SimpleNamespace
+    from mathutils import Vector
     features = sys.modules[mod_name + ".direct_features"]
     ctx, scene = bpy.context, bpy.context.scene
     source = state["fillet"].cad_workbench_operand_a
@@ -200,6 +205,61 @@ def preview_density():
             f"custom {len(custom['triangles'])}")
 step("preview density (drag / custom)", preview_density)
 
+def curve_origin():
+    """New curves get their origin in the middle of their bounds, the world points stay, and an old curve with
+    its origin far away can be centred. Mirror works on the world plane, not on any curve pivot."""
+    import json
+    from mathutils import Matrix, Vector
+    curves = sys.modules[mod_name + ".curves"]
+    ctx = bpy.context
+    ctx.workspace[addon.WORKSPACE_KEY] = True
+    unit = addon.millimeters_per_unit(ctx.scene)
+
+    def world_points(obj):
+        return [obj.matrix_world @ (Vector(p) / unit) for p in json.loads(obj[curves.SKETCH_KEY])["points"]]
+
+    points = [[300, 200, 0], [340, 230, 0], [380, 200, 0], [420, 260, 0]]
+    plane = Matrix.Translation((0, 0, 0))
+    spline = curves.create_profile(ctx, "Origin Spline", plane, sketch={"kind": "BEZIER", "points": points, "closed": False})
+    center = Vector((360, 230, 0)) / unit
+    assert (spline.matrix_world.translation - center).length < 1e-5, spline.matrix_world.translation
+    for got, want in zip(world_points(spline), points):
+        assert (got * unit - Vector(want)).length < 1e-3, (got, want)
+    # A wire (Offset / Edges to Curves / Join go through the same helper): the origin moves, the curve does not.
+    wire = addon.run_engine(ctx, {"action": "CENTER_WIRE", "profile": curves.profile_payload(ctx, spline)})
+    assert max(abs(v) for v in wire["offset"]) < 5, wire["offset"]   # the curve is within its points' box
+    # An old curve: origin at (0,0,0), geometry far away; Center Origin moves it without changing the world.
+    old = curves.create_profile(ctx, "Origin Old", plane, sketch={"kind": "POLY", "points": [[0, 0, 0], [10, 0, 0]], "closed": False})
+    sketch = {"kind": "POLY", "points": [[5000, 100, 0], [5040, 130, 0], [5080, 100, 0]], "closed": False}
+    old[curves.SKETCH_KEY] = json.dumps(sketch)
+    old.matrix_world = Matrix.Identity(4)
+    child = bpy.data.objects.new("Origin Child", None)
+    ctx.collection.objects.link(child); child.parent = old; child.location = (5, 0, 0)
+    ctx.view_layer.update()
+    child_before, before = child.matrix_world.copy(), world_points(old)
+    bpy.ops.object.select_all(action="DESELECT"); old.select_set(True); ctx.view_layer.objects.active = old
+    assert bpy.ops.cad_workbench.center_curve_origin() == {"FINISHED"}
+    ctx.view_layer.update()
+    assert abs(old.matrix_world.translation.x * unit - 5040) < 1e-3, old.matrix_world.translation
+    for got, want in zip(world_points(old), before):
+        assert (got - want).length * unit < 1e-3, (got, want)
+    assert (child.matrix_world.translation - child_before.translation).length * unit < 1e-3
+    # Mirror is built on bodies in world millimetres around a plane (cursor or face): a body extruded from a
+    # centred curve mirrors to the same place as before.
+    closed = curves.create_profile(ctx, "Origin Rect", plane, sketch={
+        "kind": "RECT", "points": [[100, 0, 0], [140, 0, 0], [140, 20, 0], [100, 20, 0]], "closed": True})
+    bpy.ops.object.select_all(action="DESELECT"); closed.select_set(True); ctx.view_layer.objects.active = closed
+    assert bpy.ops.cad_workbench.extrude_curve(distance=5) == {"FINISHED"}
+    body = ctx.active_object
+    bpy.ops.object.select_all(action="DESELECT"); body.select_set(True); ctx.view_layer.objects.active = body
+    assert bpy.ops.cad_workbench.mirror(plane="CUSTOM", origin=(0, 0, 0), normal=(1, 0, 0), mode="LIVE") == {"FINISHED"}
+    mirrored = ctx.active_object
+    mesh = sys.modules[mod_name + ".viewport"].geometry(ctx, mirrored)
+    xs = [(mirrored.matrix_world @ p).x * unit for edge in mesh.edges if edge for p in edge]
+    assert xs and max(xs) < -99.9 and min(xs) > -140.1, (min(xs), max(xs))   # the rectangle spans x 100..140
+    return f"spline origin {tuple(round(v * unit, 3) for v in spline.matrix_world.translation)}, old curve centred, mirror ok"
+step("curve origin", curve_origin)
+
 def mirror():
     src = state["fillet"]
     bpy.ops.object.select_all(action="DESELECT")
@@ -208,6 +268,52 @@ def mirror():
     assert bpy.context.active_object is not src
     return describe(bpy.context.active_object)
 step("mirror", mirror)
+
+def live_mirror():
+    """A Live mirror follows a new step on its original; Apply fuses both halves into one seamless solid."""
+    import json
+    mirror_mod = sys.modules[mod_name + ".mirror"]
+    ctx = bpy.context
+    assert bpy.ops.cad_workbench.primitive(kind="BOX", length=10, width=6, height=4) == {"FINISHED"}
+    base = ctx.active_object
+    bpy.ops.object.select_all(action="DESELECT")
+    base.select_set(True); ctx.view_layer.objects.active = base
+    # Plane on the box's +X side (x = 10 mm), as a picked face gives it.
+    assert bpy.ops.cad_workbench.mirror(plane="CUSTOM", origin=(10, 3, 2), normal=(1, 0, 0), mode="LIVE") == {"FINISHED"}
+    live = ctx.active_object
+    assert live is not base and live.cad_workbench_operand_a is base
+    bpy.ops.object.select_all(action="DESELECT")
+    base.select_set(True); ctx.view_layer.objects.active = base
+    assert bpy.ops.cad_workbench.chamfer(edge=1, distance=0.5) == {"FINISHED"}
+    chamfer = ctx.active_object
+    mirror_mod._follow_timer()   # the timer that runs after the operator in the UI
+    assert live.cad_workbench_operand_a is chamfer, live.cad_workbench_operand_a
+    assert bpy.ops.cad_workbench.mirror_apply(target=live.name) == {"FINISHED"}
+    assert mirror_mod.settings_of(live)["mode"] == "MERGE"
+    assert chamfer.get(addon.HISTORY_HIDDEN_KEY), "the original half stays visible after Apply"
+    assert not ctx.scene.objects[live.name].hide_get()
+    return f"{describe(live)} · {json.loads(live[mirror_mod.MIRROR_KEY])}"
+step("live mirror", live_mirror)
+
+def move_edges():
+    """Move Edges / Vertices: a step on a box's top edge, rebuilt when the box changes; a vertex step on top."""
+    move = sys.modules[mod_name + ".move_topology"]
+    ctx = bpy.context
+    assert bpy.ops.cad_workbench.primitive(kind="BOX", length=12, width=10, height=5) == {"FINISHED"}
+    base = ctx.active_object
+    settings = {"edge": 10, "edges": [10], "offset": [0.0, 0.0, 3.0]}
+    step_obj = move.commit(ctx, base, settings, addon.run_engine(ctx, move.move_request(base[addon.BREP_KEY], settings)))
+    assert step_obj.cad_workbench_operand_a is base and not step_obj.get(addon.SURFACE_KEY)
+    assert base.get(addon.HISTORY_HIDDEN_KEY), "the moved body stays visible"
+    before = step_obj[addon.BREP_KEY]
+    addon.update_primitive(ctx, base, (12.0, 10.0, 7.0))
+    assert step_obj[addon.BREP_KEY] != before, "the move step did not follow the taller box"
+    corner = {"vertices": [1], "vertex_points": [], "offset": [0.0, 0.0, 1.0]}
+    second = move.commit(ctx, step_obj, corner,
+                         addon.run_engine(ctx, move.move_request(step_obj[addon.BREP_KEY], corner)))
+    assert second.cad_workbench_operand_a is step_obj and step_obj in addon.history_inputs(second)
+    return f"{describe(step_obj)} · then {second.name}"
+step("move edges", move_edges)
 
 def mesh_copy():
     bpy.ops.object.select_all(action="DESELECT")
@@ -245,10 +351,14 @@ def bridge_curve():
     body = ctx.active_object
     assert addon.BREP_KEY in body and body.cad_workbench_operand_a == made
     before_curve, before_body = made[curves.TRIMMED_KEY], body[addon.BREP_KEY]
-    sketch = json.loads(a[curves.SKETCH_KEY]); sketch["points"][1] = [12, -3, 0]
+    from mathutils import Vector
+    unit = addon.millimeters_per_unit(ctx.scene)
+    sketch = json.loads(a[curves.SKETCH_KEY])
+    sketch["points"][1] = list((a.matrix_world.inverted() @ Vector(Vector((12, -3, 0)) / unit)) * unit)   # curve origins sit mid-curve
     curves.commit_points(ctx, {a: (curves.SKETCH_KEY, json.dumps(sketch))})
     assert made[curves.TRIMMED_KEY] != before_curve, "the bridge did not follow its source"
-    assert json.loads(made[curves.TRIMMED_KEY])["poles"][0][:2] == [12, -3]
+    pole = made.matrix_world @ (Vector(json.loads(made[curves.TRIMMED_KEY])["poles"][0]) / unit)
+    assert abs(pole.x * unit - 12) < 1e-3 and abs(pole.y * unit + 3) < 1e-3, pole
     assert body[addon.BREP_KEY] != before_body, "the extrusion of the bridge was not rebuilt"
     # Edit the step through history: G0 at both ends makes a straight line.
     assert bpy.ops.cad_workbench.bridge_curve(target=made.name, start_continuity="G0", end_continuity="G0") == {"FINISHED"}
@@ -440,7 +550,28 @@ def overdrive():
     assert chamfers.settings_for(chamfer).get("overdrive"), chamfers.settings_for(chamfer)
     options = sys.modules[mod_name + ".history_ui"].parameters(ctx, fillet, -1)
     assert options[1].get("overdrive") is True, options
-    return f"{fillet.name} and {chamfer.name} keep Overdrive through History edits"
+    # The arrow's chamfer direction from a Chamfer panel follows the edge's convexity (Geometry.edge_concave).
+    from mathutils import Vector
+    assert bpy.ops.cad_workbench.primitive(kind="BOX", length=40, width=40, height=20) == {"FINISHED"}
+    box = ctx.active_object; box.location = (2, 0, 0)
+    ctx.view_layer.update()
+    model = addon.viewport.geometry(ctx, box)
+    middle = lambda edge: model.edges[edge - 1][len(model.edges[edge - 1]) // 2]
+    assert not any(model.edge_concave(e, middle(e)) for e in range(1, len(model.edges) + 1)), "a box edge reads concave"
+    center = box.matrix_world @ (sum(model.vertices, Vector()) / len(model.vertices))
+    assert bpy.ops.cad_workbench.primitive(kind="CYLINDER", radius=5, height=60) == {"FINISHED"}
+    shaft = ctx.active_object; shaft.location = (center.x, center.y, shaft.location.z)
+    ctx.view_layer.update()
+    bpy.ops.object.select_all(action="DESELECT")
+    shaft.select_set(True); box.select_set(True); ctx.view_layer.objects.active = box
+    assert bpy.ops.cad_workbench.boolean(kind="FUSE") == {"FINISHED"}
+    union = ctx.active_object
+    model = addon.viewport.geometry(ctx, union)
+    concave = [e for e in range(1, len(model.edges) + 1)
+               if len(model.edges[e - 1]) > 2 and model.edge_concave(e, middle(e))]
+    assert concave and len(concave) < len(model.edges), (concave, len(model.edges))
+    return (f"{fillet.name} and {chamfer.name} keep Overdrive through History edits; "
+            f"{len(concave)} concave edges where the shaft meets the box")
 step("overdrive", overdrive)
 
 def parallel_history():
@@ -490,6 +621,54 @@ def parallel_history():
         prefs.parallel_processes = saved
     return f"waves {[2, 1]}, same B-rep as sequential"
 step("parallel history", parallel_history)
+
+def shell():
+    import json
+    ctx = bpy.context
+    ctx.workspace[addon.WORKSPACE_KEY] = True
+    offset_tools = sys.modules[mod_name + ".offset_tools"]
+    assert bpy.ops.cad_workbench.primitive(kind="BOX", length=20, width=20, height=10) == {"FINISHED"}
+    body = ctx.active_object
+    sel = ctx.window_manager.cad_workbench_selection
+    sel.body, sel.kind, sel.index, sel.face_set = body, "FACE", 6, ""   # MakeBox face 6: the top
+    assert bpy.ops.cad_workbench.shell(distance=-1) == {"FINISHED"}
+    made = ctx.active_object
+    config = offset_tools.settings(made)
+    assert made != body and made.cad_workbench_operand_a == body, made
+    assert config["kind"] == "SHELL" and config["faces"] == [6], config
+    first = made[addon.BREP_KEY]
+    assert bpy.ops.cad_workbench.shell(target=made.name, distance=-2) == {"FINISHED"}
+    assert made[addon.BREP_KEY] != first and offset_tools.settings(made)["distance"] == -2
+    bpy.ops.object.select_all(action="DESELECT")
+    sys.modules[mod_name + ".cad_interaction"].clear_selection(ctx)
+    body.hide_set(False); body.select_set(True); ctx.view_layer.objects.active = body
+    assert bpy.ops.cad_workbench.shell(distance=-1) == {"FINISHED"}
+    assert "faces" not in offset_tools.settings(ctx.active_object), "closed hollow keeps no open faces"
+    return f"{made.name}: open top, edited -1 -> -2 mm; closed hollow {ctx.active_object.name}"
+step("shell", shell)
+
+def sketch_typed_input():
+    """Typed values and direction hints used while drawing sketch curves (the modal itself needs a window)."""
+    from types import SimpleNamespace
+    from mathutils import Vector
+    si = sys.modules[mod_name + ".sketch_input"]
+
+    def key(kind, text=""):
+        return SimpleNamespace(type=kind, unicode=text, shift=False, ctrl=False, alt=False, oskey=False, value="PRESS")
+
+    typed = si.TypedInput()
+    typed.configure(("Length", "Angle"))
+    assert not typed.handle(key("NUMPAD_7", "7")), "numpad keeps turning the view until a value is typed"
+    for kind, text in (("TWO", "2"), ("FIVE", "5"), ("TAB", ""), ("NINE", "9"), ("ZERO", "0")):
+        assert typed.handle(key(kind, text))
+    assert typed.values() == {"Length": 25, "Angle": 90}, typed.values()
+    end = si.line_point([10, 0, 0], [40, 7, 0], **{k.lower(): v for k, v in typed.values().items()})
+    assert abs(end[0] - 10) < 1e-4 and abs(end[1] - 25) < 1e-4, end
+    assert si.evaluate("100/4+5") == 30
+    hint = si.infer([0, 0, 0], [50, 0.5, 0], 2.0, si.hint_directions([Vector((1, 1, 0))]))
+    assert hint.label == "Horizontal" and hint.point[1] == 0, hint
+    return f"typed 25 mm at 90 deg -> {end[:2]}, hint {hint.label}"
+step("sketch typed input", sketch_typed_input)
 
 def save_reload():
     f = out / "history.blend"; name = state["cut"].name

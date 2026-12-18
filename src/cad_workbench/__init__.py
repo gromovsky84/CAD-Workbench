@@ -336,6 +336,10 @@ def creation_collection(context, role=None, *, reveal=True):
         context.view_layer.update()
     if reveal:
         layer = context.view_layer.layer_collection.children[collection.name]
+        if role == "SKETCH" and (layer.exclude or layer.hide_viewport or collection.hide_viewport):
+            # Revealing a hidden Sketch collection would bring back every curve the user hid there:
+            # new curves go to the scene's own collection instead and show on their own.
+            return root
         if layer.exclude or layer.hide_viewport or collection.hide_viewport:
             collection.hide_viewport = False
             layer.exclude = False
@@ -449,6 +453,9 @@ def remap_step(context, source, settings, pending, shift):
         updated = {**settings, "edge": mapped[settings["edge"]]}
         if "edges" in settings:
             updated["edges"] = [mapped[edge] for edge in settings["edges"]]
+        if settings.get("loop") and settings.get("faces"):
+            # Loop Split limited to selected faces keeps its faces too.
+            updated["faces"] = [run_engine(context, {**request, "face": face})["face"] for face in settings["faces"]]
         return updated
     if "face" in settings:
         if faces := settings.get("faces"):
@@ -466,6 +473,10 @@ def remap_step(context, source, settings, pending, shift):
                 raise ValueError("The split plane could not be located after rebuilding.")
             point, normal = settings["plane"]
             updated["plane"] = [[a + b for a, b in zip(point, result["face_shift"])], normal]
+        if "endpoints" in settings and result.get("face_shift") is not None:
+            # A cut drawn along the surface follows its face when the face moves.
+            updated["endpoints"] = [[edge, [a + b for a, b in zip(point, result["face_shift"])]]
+                                    for edge, point in settings["endpoints"]]
         return updated
     return settings
 
@@ -486,7 +497,8 @@ def history_inputs(obj):
     if bridge.KEY in obj:
         return operands(obj)
     if any(key in obj for key in (chamfers.CHAMFER_KEY, direct_features.FEATURE_KEY, face_tools.SPLIT_KEY,
-                                  face_tools.REMOVE_FACE_KEY, mirror.MIRROR_KEY, surface_edit.KEY)):
+                                  face_tools.REMOVE_FACE_KEY, mirror.MIRROR_KEY, surface_edit.KEY,
+                                  move_topology.KEY)):
         return (obj.cad_workbench_operand_a,)
     if arrays.ARRAY_KEY in obj:
         return operands(obj) if obj.cad_workbench_operand_b else (obj.cad_workbench_operand_a,)
@@ -501,6 +513,8 @@ def hide_history_source(context, obj):
     if obj.library is None and len(obj.users_scene) <= 1:
         obj[HISTORY_HIDDEN_KEY] = True
         obj.hide_viewport = True
+    # A new step consumed `obj`: a Live Mirror of it moves on to the new step.
+    mirror.on_consumed(context, obj)
 
 
 def show_history_source(context, obj):
@@ -639,6 +653,7 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                         context, inputs[0], settings["face"], obj[curves.EXTRUSION_KEY], pending,
                         along_normal=obj.get(sketch_ops.FACE_NORMAL_KEY, False),
                         join_target=sketch_ops.extrusion_join_target(obj), faces=settings.get("faces", ()),
+                        region=sketch_ops.region_request(sketch_ops.extrusion_mode(obj)), **sketch_ops.extrusion_extras(obj),
                     )
                     if settings != topology:
                         key = sketch_ops.FACE_SET_KEY if "faces" in settings else curves.FACE_EXTRUSION_KEY
@@ -658,7 +673,7 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                     )
                 elif curve_cut.CURVE_CUT_KEY in obj:
                     config = curve_cut.settings(obj)
-                    key = (*inputs, config["mode"])
+                    key = (*inputs, config["mode"], config.get("extend", False))
                     if key not in cut_results:
                         cut_results[key] = curve_cut.build(context, *inputs, config, pending, changed_profiles)
                     pieces = cut_results[key]
@@ -739,6 +754,14 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                     changed_profiles[obj] = None
                 elif mirror.MIRROR_KEY in obj:
                     pending[obj] = mirror.build_mirror(context, inputs[0], json.loads(obj[mirror.MIRROR_KEY]), pending)
+                elif move_topology.KEY in obj:
+                    settings = move_topology.settings_of(obj)
+                    mapped = remap_step(context, inputs[0], settings, pending, shift)
+                    pending[obj] = move_topology.build_move(context, inputs[0], mapped, pending)
+                    if mapped.get("vertices") and pending[obj].get("vertex_points"):
+                        mapped = {**mapped, "vertex_points": pending[obj]["vertex_points"]}
+                    if mapped != settings:
+                        updated_settings[obj] = move_topology.KEY, mapped
                 else:
                     if any(source is None or not source.get(BREP_KEY) for source in inputs):
                         raise ValueError("Missing source solid.")
@@ -925,12 +948,13 @@ class CADWORKBENCH_OT_open(bpy.types.Operator):
                 self.report({"INFO"}, "Create or select a standard Blender workspace to return to.")
                 return {"CANCELLED"}
             sketch_editor.end(context)
+            snap_state.sync(leaving=context.window)   # the switch itself lands after this operator
             context.window.workspace = destination
             return {"FINISHED"}
         if not context.workspace.get(WORKSPACE_KEY):
             cad_mode.remember_workspace(context.window, context.workspace)
         upgrade_history_visibility(context)
-        sketch_editor.snap_defaults([context.scene])
+        snap_state.enter(context.scene)
         cad = next((item for item in bpy.data.workspaces if item.get(WORKSPACE_KEY)), None)
         if cad is None:
             before = {item.as_pointer() for item in bpy.data.workspaces}
@@ -1310,6 +1334,9 @@ class CADWORKBENCH_OT_export(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
 
+SPONSOR_URL = "https://github.com/sponsors/gromovsky84"
+
+
 class CADWORKBENCH_PT_tools(bpy.types.Panel):
     bl_label = "CAD Workbench"
     bl_space_type = "VIEW_3D"
@@ -1323,11 +1350,18 @@ class CADWORKBENCH_PT_tools(bpy.types.Panel):
     def draw_header(self, context):
         self.layout.label(icon="MESH_CUBE")
 
+    def draw_header_preset(self, context):
+        # Right side of the panel header: opens the author's GitHub Sponsors page.
+        self.layout.operator("wm.url_open", text="Support", icon="FUND").url = SPONSOR_URL
+
     def draw(self, context):
         layout = self.layout
         tabs = layout.row(align=True)
         tabs.scale_y = 1.15
         tabs.prop(context.window_manager, "cad_workbench_sidebar_section", expand=True)
+        if context.window_manager.cad_workbench_sidebar_section == "DIAGNOSTICS":
+            diagnostics.draw_panel(layout, context)
+            return
         if context.window_manager.cad_workbench_sidebar_section == "SETTINGS":
             settings = layout.box()
             settings.operator("cad_workbench.check_engine", icon="PREFERENCES")
@@ -1337,6 +1371,7 @@ class CADWORKBENCH_PT_tools(bpy.types.Panel):
                 custom.prop(context.scene, "cad_workbench_custom_angle", text="Small Rounds (Angle)")
                 custom.prop(context.scene, "cad_workbench_custom_chord", text="Large Rounds (Chord, mm)")
             settings.prop(context.scene, "cad_workbench_show_mesh", icon="MESH_DATA")
+            settings.prop(context.scene, "cad_workbench_smooth_seams", icon="SHADING_RENDERED")
             panels = settings.row(align=True)
             panels.prop(context.scene, "cad_workbench_panel_opacity", text="Panel Opacity", slider=True)
             panels.prop(context.scene, "cad_workbench_panel_scale", text="Scale")
@@ -1485,9 +1520,14 @@ def draw_history(layout, context, obj, seen, depth=0):
     elif surface_edit.KEY in obj:
         choose(context, row, obj, obj.name, "SURFACE_DATA")
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
+    elif move_topology.KEY in obj:
+        choose(context, row, obj, obj.name, "VERTEXSEL" if not move_topology.settings_of(obj).get("edges") else "EDGESEL")
+        draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
     elif mirror.MIRROR_KEY in obj:
-        plane = json.loads(obj[mirror.MIRROR_KEY])["plane"]
-        choose(context, row, obj, f"{obj.name} · {plane}", "MOD_MIRROR")
+        step = mirror.settings_of(obj)
+        plane = "Face" if step["plane"] == "CUSTOM" else step["plane"]
+        mode = {"LIVE": " · Live", "MERGE": " · Merged"}.get(step["mode"], "")
+        choose(context, row, obj, f"{obj.name} · {plane}{mode}", "MOD_MIRROR")
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
     elif curves.FACE_EXTRUSION_KEY in obj:
         choose(context, row, obj, obj.name, "FACESEL")
@@ -1555,9 +1595,11 @@ CLASSES = (
 from . import arrays, chamfers, curves, direct, sketch_ops, viewport, sketch_editor
 from . import cad_interaction as cad_mode
 from . import cad_feedback, cad_ui, curve_cut, direct_features, face_tools, mirror, sketch_extrusion, snapping, surfaces
-from . import primitive_draw, cad_move, surface_edit, history_ui, operation_preview
+from . import primitive_draw, cad_move, surface_edit, history_ui, operation_preview, snap_state
 from . import offset_tools, revolve, spiral
+from . import move_topology
 from . import bridge
+from . import diagnostics
 
 
 def register():
@@ -1614,7 +1656,8 @@ def register():
                ("FIXED", "Fixed Step", "Use Snap Step in millimeters for the sketch and primitive placement grid")),
     )
     bpy.types.WindowManager.cad_workbench_sidebar_section = EnumProperty(
-        items=(("TOOLS", "Tools", "CAD operations"), ("SETTINGS", "Settings", "Engine and viewport settings")),
+        items=(("TOOLS", "Tools", "CAD operations"), ("SETTINGS", "Settings", "Engine and viewport settings"),
+               ("DIAGNOSTICS", "Diagnostics", "Surface analysis: zebra, curvature, draft")),
         default="TOOLS", options={"SKIP_SAVE"},
     )
     direct.register()
@@ -1627,11 +1670,13 @@ def register():
     cad_mode.register()
     direct_features.register()
     face_tools.register()
+    diagnostics.register()
     curve_cut.register()
     surfaces.register()
     bpy.utils.register_class(surface_edit.CADWORKBENCH_OT_edit_surface)
     bpy.utils.register_class(surface_edit.CADWORKBENCH_OT_move_vertex)
     mirror.register()
+    move_topology.register()
     revolve.register()
     spiral.register()
     offset_tools.register()
@@ -1644,6 +1689,7 @@ def register():
 
 
 def unregister():
+    snap_state.restore_all()
     viewport_dialog.clear()
     primitive_draw.clear_sessions()
     bpy.types.VIEW3D_HT_header.remove(draw_cad_button)
@@ -1655,12 +1701,14 @@ def unregister():
     offset_tools.unregister()
     spiral.unregister()
     revolve.unregister()
+    move_topology.unregister()
     mirror.unregister()
     bpy.utils.unregister_class(surface_edit.CADWORKBENCH_OT_move_vertex)
     bpy.utils.unregister_class(surface_edit.CADWORKBENCH_OT_edit_surface)
     surfaces.unregister()
     curve_cut.unregister()
     face_tools.unregister()
+    diagnostics.unregister()
     direct_features.unregister()
     cad_mode.unregister()
     cad_move.unregister()

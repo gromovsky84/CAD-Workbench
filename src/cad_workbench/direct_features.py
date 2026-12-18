@@ -262,6 +262,17 @@ def push_offset(context, obj):
     return 0.0
 
 
+def concave_selection(context):
+    """Whether the selected edge is concave where the arrow sits (see Geometry.edge_concave)."""
+    obj = context.active_object
+    selection = context.window_manager.cad_workbench_selection
+    model = viewport.geometry(context, obj) if obj is not None else None
+    try:
+        return bool(model and selection.index and model.edge_concave(selection.index, Vector(selection.point)))
+    except (IndexError, ValueError):
+        return False
+
+
 def handle_pose(context, kind, *, follow=True):
     obj = context.active_object
     selection = context.window_manager.cad_workbench_selection
@@ -534,6 +545,11 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             if self.kind != "FILLET" and old.kind != self.kind:
                 continue
             start = -old.distance if old.kind == "CHAMFER" and self.kind == "FILLET" else old.distance
+            # Going on from a Chamfer panel, the pointer pulls the chamfer face: on a convex edge it cuts deeper
+            # inward (against the arrow), on a concave edge (a shaft into a wall) the fill grows outward, along
+            # the arrow. It stays a chamfer down to zero.
+            self.grow_chamfer = (old.kind == "CHAMFER" and self.kind == "FILLET"
+                                 and concave_selection(context))
             if self.kind == "FILLET" and old.kind == "FILLET":
                 self.profile, self.tension, self.end_radius = old.profile, old.tension, old.end_radius
             self.clamp_size, self.overdrive = old.clamp_size, old.overdrive
@@ -758,7 +774,10 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         event = snapping.fine_event(self, event, self.mouse_start)
         mouse = Vector((event.mouse_x, event.mouse_y))
         delta = (mouse - self.mouse_start).dot(self.screen_to_mm)
-        self.distance = self.start_distance + round(delta, 2)
+        if getattr(self, "grow_chamfer", False):
+            self.distance = min(-0.001, self.start_distance - round(delta, 2))
+        else:
+            self.distance = self.start_distance + round(delta, 2)
         if self.kind == "FILLET" and snapping.modes(context, event) & snapping.GRID_MODES:
             self.distance = snapping.step_value(context, self.distance)
         if self.snap_origin is not None:
@@ -934,7 +953,8 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             try:
                 typed = float(self.typed)
                 if math.isfinite(typed) and abs(typed) < 1e9:
-                    self.distance = typed
+                    # A typed size on a chamfer drag is the chamfer's distance.
+                    self.distance = -abs(typed) if getattr(self, "grow_chamfer", False) and typed else typed
             except ValueError:
                 pass
         if self.kind == "FILLET" and self.edit_selected and self.distance < 0.001:
@@ -1031,6 +1051,7 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
         return (cad_interaction.in_workspace(context) and not cad_ui.menu_is_open(context)
                 and cad_ui.active_tool_label(context) not in {
                     "Extrude Face", "Split Face", "Edit Surface", "Move Vertex", "Offset Curve",
+                    "Move Edges / Vertices",
                 }
                 and selected_feature(context) is not None)
 

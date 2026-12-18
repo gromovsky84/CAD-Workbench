@@ -22,6 +22,7 @@ FIELD_DRAG_THRESHOLD = 3     # pixels before a press on the Distance field turns
 FIELD_DRAG_STEP = 0.05       # millimetres per pixel when dragging the Distance field (Shift: 10x finer)
 # Number fields an operator can show: name -> (unit, step per pixel, minimum, maximum, integer).
 # Operators override this with a `panel_numbers` attribute.
+SIZE_DRAG_PIXELS = 800       # with `size_scaled_drag`: pixels of field drag for the model's whole size
 DEFAULT_NUMBERS = {"distance": ("mm", FIELD_DRAG_STEP, None, None, False)}
 
 
@@ -49,7 +50,16 @@ class OffsetControls:
         self.area.tag_redraw()
 
     def numbers(self):
-        return getattr(self.operator, "panel_numbers", DEFAULT_NUMBERS)
+        numbers = getattr(self.operator, "panel_numbers", DEFAULT_NUMBERS)
+        if getattr(self.operator, "size_scaled_drag", False) and "distance" in numbers:
+            result = self.operator.preview.result
+            if result and result.get("model_size"):
+                self.model_size = result["model_size"]
+            if size := getattr(self, "model_size", None):
+                # About 800 pixels of drag across the whole body, never slower than the fixed step.
+                unit, step, *limits = numbers["distance"]
+                numbers = {**numbers, "distance": (unit, max(step, size / SIZE_DRAG_PIXELS), *limits)}
+        return numbers
 
     def set_number(self, context, field, value):
         _, _, low, high, integer = self.numbers()[field]
@@ -199,9 +209,15 @@ class OffsetControls:
     def change(self, context, field, value):
         setattr(self.operator, field, value)
         self.operator.check(context)
+        if field == "distance" and not getattr(self.operator, "clamp", False):
+            # Slide the last lines to the new distance now; the engine's exact lines replace them shortly.
+            self.operator.preview.slide(value)
         self.area.tag_redraw()
 
     def confirm(self, context):
+        if getattr(self.operator, "kind", "") == "OFFSET_CURVE" and abs(self.operator.distance) < .001:
+            self.operator.cancel(context)   # nothing to offset: OK at zero closes the tool
+            return {"CANCELLED"}
         if self.operator.preview.error:
             return {"RUNNING_MODAL"}
         self.close(context)

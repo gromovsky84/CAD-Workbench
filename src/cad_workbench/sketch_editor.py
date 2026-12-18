@@ -970,19 +970,6 @@ SNAP_ELEMENTS = (("GRID", "Grid"), ("VERTEX", "Vertex"), ("EDGE", "Edge"), ("EDG
                  ("FACE", "Face"))
 
 
-SNAP_DEFAULTS_KEY = "cad_workbench_snap_defaults"
-
-
-def snap_defaults(scenes):
-    """Snapping on with every panel element, once per scene; later choices are the user's."""
-    for scene in scenes:
-        if scene.get(SNAP_DEFAULTS_KEY):
-            continue
-        scene[SNAP_DEFAULTS_KEY] = True
-        scene.tool_settings.use_snap = True
-        scene.tool_settings.snap_elements = {element for element, _ in SNAP_ELEMENTS}
-
-
 class CADWORKBENCH_OT_snap_element(bpy.types.Operator):
     bl_idname = "cad_workbench.snap_element"
     bl_label = "Snap To"

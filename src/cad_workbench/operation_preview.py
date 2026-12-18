@@ -40,6 +40,7 @@ class OperationPreview:
         self.matrix = Matrix.Identity(4) if matrix is None else matrix.copy()
         self.request = self.completed = self.result = self.job = self.in_flight = None
         self.model = None
+        self.target = None   # the distance the panel shows now, for previews that can slide (edge_rates)
         self.error = ""
         self.changed = 0.0
         self.timer = self.tick
@@ -55,10 +56,36 @@ class OperationPreview:
         if not bpy.app.timers.is_registered(self.timer):
             bpy.app.timers.register(self.timer, first_interval=0.0)
 
+    def slide(self, value):
+        """Move the lines of the last result to `value` at once, using its per-point rates, while the engine
+        computes the exact lines (Offset Curve Along Body): the preview follows the pointer smoothly."""
+        self.target = value
+        if self.closed or self.result is None or self.error:
+            return
+        self.show(self.result)
+
     def show(self, result):
         if result is None:
             self.clear_model()
         else:
+            if "edge_rates" in result and self.target is not None:
+                delta = self.target - result.get("offset_value", self.target)
+                if delta:
+                    # The whole line stops together where its first point would leave its face ("edge_limits",
+                    # below/above), so a fast drag never throws it off the body, and pieces that stop at different
+                    # places (a fillet stops sooner) never tear apart, until the engine's exact answer arrives.
+                    limits = [limit for edge_limits in result.get("edge_limits") or () for limit in edge_limits]
+                    step = delta
+                    if limits:
+                        step = min(max(delta, max(limit[0] for limit in limits)), min(limit[1] for limit in limits))
+
+                    def moved(point, rates):
+                        return [a + rate * step for a, rate in zip(point, rates)]
+
+                    result = {**result, "edges": [
+                        [moved(point, rates) for point, rates in zip(edge, edge_rates)]
+                        for edge, edge_rates in zip(result["edges"], result["edge_rates"])],
+                        "points": []}
             self.model = viewport.Geometry(result, millimeters_per_unit(self.scene))
             if not self.overlay_only:
                 _display[self.key] = self.matrix, self.model, self.replace

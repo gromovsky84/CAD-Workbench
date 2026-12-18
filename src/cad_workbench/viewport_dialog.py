@@ -80,6 +80,10 @@ class _Recorder:
         if text:
             self._items.append((("LABEL", text), self._group))
 
+    def action(self, text, method):
+        # A button that calls `operator.<method>(context)`; its result (a set such as {"FINISHED"}) goes back to Blender.
+        self._items.append((("ACTION", text, method), self._group))
+
     def note(self, text, role=""):
         # A framed line of information inside the panel (what the tool applies to, a size limit).
         if text:
@@ -164,6 +168,8 @@ def all_properties(operator):
 
 def prop_cells(item):
     """Panel cells for one recorded prop or enum value, or [] when it cannot be shown."""
+    if item[0] == "ACTION":
+        return [("ACTION", None, item[2], item[1])]
     if item[0] == "ENUM_VALUE":
         _, data, name, value, text = item
         label = text or next((e.name for e in rna(data, name).enum_items if e.identifier == value), value)
@@ -746,6 +752,9 @@ class DialogPanel:
             step = 1 if prop.type == "INT" else (1 if not shift else .1)
             self.set_value(context, *target, self.display_value(*target)[0] + side * step)
             return {"RUNNING_MODAL"}
+        if kind == "ACTION":
+            self.commit_typed(context)
+            return getattr(self.operator, value)(context) or {"RUNNING_MODAL"}
         if kind == "CONFIRM":
             self.commit_typed(context)
             return self.confirm(context)

@@ -224,6 +224,309 @@ def loft_joined_sides_tangent():
     return "; ".join(out)
 
 
+def hump_sheet(k=10):
+    """A Loft through three single-span humps laid along an arc in plan (a user's scene), metre-sized."""
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+    def section(angle, height, tail):
+        c, s = math.cos(angle), math.sin(angle)
+        points = [(100, 0), (100, height), (100 + tail * 0.4, height * 0.9), (100 + tail, 0)]
+        return {"profile": {"kind": "BEZIER", "closed": False,
+                            "segments": [[[r * c * k, r * s * k, z * k] for r, z in points]]}, "matrix": identity}
+    return call({"action": "LOFT", "sections": [section(0, 30, 90), section(0.5, 25, 70), section(1.0, 35, 50)]})
+
+
+@case("G2 Loft from the side of a Loft through three curves to an arc, from a user's scene: curvature matches, fast")
+def loft_side_g2():
+    k = 10
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    from OCP.BRep import BRep_Tool
+    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from OCP.GeomLProp import GeomLProp_SLProps
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    def one(points):
+        return {"profile": {"kind": "BEZIER", "closed": False, "segments": [[[v * k for v in p] for p in points]]},
+                "matrix": identity}
+    sheet = call({"action": "LOFT", "sections": [one([(0, 0, 0), (0, 10, 40), (0, 50, 30), (0, 80, 0)]),
+                                                 one([(60, 0, 0), (60, 20, 30), (60, 60, 30), (60, 80, 0)]),
+                                                 one([(120, 0, 0), (120, 30, 50), (120, 70, 20), (120, 80, 0)])]})
+    shape = engine.read_shape(sheet["brep"])
+    edges = engine.shape_index(shape, TopAbs_EDGE)
+    side = next(i for i in range(1, edges.Extent() + 1)
+                if all(abs(BRep_Tool.Pnt_s(v).Y()) < 1 and abs(BRep_Tool.Pnt_s(v).Z()) < 1 for v in
+                       (TopExp.FirstVertex_s(engine.shape_cast("Edge")(edges.FindKey(i))),
+                        TopExp.LastVertex_s(engine.shape_cast("Edge")(edges.FindKey(i)))))
+                and BRep_Tool.Pnt_s(TopExp.FirstVertex_s(engine.shape_cast("Edge")(edges.FindKey(i)))).Distance(
+                    BRep_Tool.Pnt_s(TopExp.LastVertex_s(engine.shape_cast("Edge")(edges.FindKey(i))))) > 100)
+    arc = one([(0, -80, 0), (40, -80, 20), (90, -80, 15), (120, -80, 0)])
+    (old,) = engine.shape_faces(shape)
+
+    def at(face, point):
+        surface = BRep_Tool.Surface_s(face)
+        u, v = GeomAPI_ProjectPointOnSurf(point, surface).LowerDistanceParameters()
+        return GeomLProp_SLProps(surface, u, v, 2, 1e-9)
+    out = []
+    for tension in (1.0, 0.35):
+        started = time.perf_counter()
+        result = call({"action": "LOFT", "continuity": ["G2", "G0"], "tension": [tension, 1.0],
+                       "sections": [{"brep": sheet["brep"], "matrix": identity, "edge": side}, arc]})
+        seconds = time.perf_counter() - started
+        assert seconds < 1.5, f"G2 Loft took {seconds:.1f} s"
+        (new,) = engine.shape_faces(engine.read_shape(result["brep"]))
+        worst_angle = worst_bend = 0.0
+        for step in range(1, 20):
+            point = gp_Pnt(1200 * step / 20, 0, 0)
+            a, b = at(old, point), at(new, point)
+            normal = gp_Vec(a.Normal())
+            angle = math.degrees(normal.Angle(gp_Vec(b.Normal())))
+            worst_angle = max(worst_angle, min(angle, 180 - angle))
+            across = normal.Crossed(gp_Vec(1, 0, 0))
+            across.Normalize()
+            bend_a, bend_b = engine.normal_curvature(a, normal, across), engine.normal_curvature(b, normal, across)
+            worst_bend = max(worst_bend, abs(bend_a - bend_b) / max(abs(bend_a), 1e-9))
+        assert worst_angle < 0.05, f"tension {tension}: seam turns {worst_angle:.3f} deg"
+        assert worst_bend < 0.02, f"tension {tension}: curvature differs by {worst_bend:.1%} across the seam"
+        out.append(f"tension {tension}: {seconds:.2f} s, curvature within {worst_bend:.1%}")
+    return "; ".join(out)
+
+
+@case("Loft sheet preview: free edges meet the grid node for node (no fans), at every Preview Quality")
+def loft_sheet_edge_grid():
+    from collections import Counter
+    out = []
+    for angle in (0.55, 0.25, 0.10):
+        saved = dict(RES)
+        RES["angular_deflection"] = angle
+        try:
+            result = hump_sheet()
+        finally:
+            RES.clear()
+            RES.update(saved)
+        triangles = result["triangles"]
+        uses = Counter()
+        for t in triangles:
+            for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                uses[min(a, b), max(a, b)] += 1
+        boundary = {edge for edge, count in uses.items() if count == 1}
+        on_boundary = {vertex for edge in boundary for vertex in edge}
+        fans = Counter()
+        for t in triangles:
+            for i in range(3):
+                a, b, c = t[i], t[(i + 1) % 3], t[(i + 2) % 3]
+                if c not in on_boundary and (min(a, b), max(a, b)) in boundary:
+                    fans[c] += 1
+        assert max(fans.values()) <= 2, f"angle {angle}: an inner node fans onto {max(fans.values())} edge segments"
+        out.append(f"{angle}: {len(triangles)} tris")
+    return ", ".join(out)
+
+
+def arc_side_lofts(mode="G1"):
+    """A Loft through three humps and a Loft from its straight side to an arc whose ends leave almost along
+    the sides (a user's scene: the four corners turn gently), metre-sized."""
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+
+    def one(points):
+        return {"profile": {"kind": "BEZIER", "closed": False, "segments": [[[v * 10 for v in p] for p in points]]},
+                "matrix": identity}
+    first = call({"action": "LOFT", "sections": [one([(0, 0, 0), (0, 10, 40), (0, 50, 30), (0, 80, 0)]),
+                                                 one([(60, 0, 0), (60, 20, 30), (60, 60, 30), (60, 80, 0)]),
+                                                 one([(120, 0, 0), (120, 30, 50), (120, 70, 20), (120, 80, 0)])]})
+    edges = engine.shape_index(engine.read_shape(first["brep"]), TopAbs_EDGE)
+    side = next(i for i in range(1, edges.Extent() + 1) if all(
+        abs(BRep_Tool.Pnt_s(v).Y()) < 1 for v in (TopExp.FirstVertex_s(engine.shape_cast("Edge")(edges.FindKey(i))),
+                                                  TopExp.LastVertex_s(engine.shape_cast("Edge")(edges.FindKey(i))))))
+    arc = one([(0, -80, 0), (0, -120, 15), (120, -120, 15), (120, -80, 0)])
+    second = call({"action": "LOFT", "continuity": ["G0", mode], "tension": [1.0, 1.25],
+                   "sections": [arc, {"brep": first["brep"], "matrix": identity, "edge": side}]})
+    return first, second
+
+
+@case("G1 Loft to an arc with gently turning corners is meshed as a grid, alone and joined node for node")
+def loft_gentle_corners_grid():
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    first, second = arc_side_lofts()
+    made = []
+    original = engine.grid_quad_faces
+
+    def counted(shape, *args, **kwargs):
+        result = original(shape, *args, **kwargs)
+        made.append((len(result), len(list(engine.shape_faces(shape)))))
+        return result
+    engine.grid_quad_faces = counted
+    try:
+        call({"action": "PREVIEW", "brep": second["brep"], "loft": True})
+        alone = made[-1]
+        sewn = call({"action": "SEW", "surfaces": [{"brep": first["brep"], "matrix": identity},
+                                                   {"brep": second["brep"], "matrix": identity}]})
+        joined = made[-1]
+    finally:
+        engine.grid_quad_faces = original
+    assert alone == (1, 1), f"the G1 Loft is not a grid: {alone}"
+    assert joined == (2, 2), f"joined faces not both grids: {joined}"
+    # Along the joint (y = 0, z = 0) every node is used by both faces' triangles: no fans onto the edge ends.
+    vertices, faces = sewn["vertices"], {}
+    on_joint = {i for i, v in enumerate(vertices) if abs(v[1]) < 1e-3 and abs(v[2]) < 1e-3}
+    for triangle, face in zip(sewn["triangles"], sewn["face_indices"]):
+        for vertex in triangle:
+            if vertex in on_joint:
+                faces.setdefault(vertex, set()).add(face)
+    lonely = [v for v, owners in faces.items() if len(owners) < 2]
+    assert len(on_joint) > 8 and not lonely, f"{len(on_joint)} joint nodes, {len(lonely)} used by one face only"
+    return f"joint {len(on_joint)} nodes, sewn {len(sewn['triangles'])} tris"
+
+
+@case("Smooth G1 Seams: blended normals from the exact surfaces, the same all along a fillet, near the exact ones")
+def seam_blend_normals_fillet():
+    # A long sheet: plane, quarter-round fillet, plane (like a body's edge after Remove Face), and a G0 Loft
+    # from its end to a copy of the profile, joined. Shading normals were wavy along the fillet (0.4.20).
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+    def profile(x):
+        p = lambda y, z: [x, y * 10, z * 10]
+        return {"kind": "POLY", "closed": False, "segments": [[p(400, 0), p(100, 0)],
+                [p(100, 0), p(29.289, 29.289), p(0, 100)], [p(0, 100), p(0, 400)]]}
+    sheet = call({"action": "EXTRUDE", "profile": profile(0), "distance": 3000, "direction": [1, 0, 0]})
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    edges = engine.shape_index(engine.read_shape(sheet["brep"]), TopAbs_EDGE)
+    end = [i for i in range(1, edges.Extent() + 1)
+           if all(abs(BRep_Tool.Pnt_s(v).X()) < 1e-6 for v in (TopExp.FirstVertex_s(engine.shape_cast("Edge")(
+               edges.FindKey(i))), TopExp.LastVertex_s(engine.shape_cast("Edge")(edges.FindKey(i)))))]
+    loft = call({"action": "LOFT", "continuity": ["G0", "G0"],
+                 "sections": [{"profile": profile(-3000), "matrix": identity},
+                              {"brep": sheet["brep"], "matrix": identity, "edge": end[1], "chain": True}]})
+    report = []
+    for name, result in (("body", call({"action": "PREVIEW", "brep": sheet["brep"]})),
+                         ("joined", call({"action": "SEW", "surfaces": [{"brep": sheet["brep"], "matrix": identity},
+                                                                         {"brep": loft["brep"], "matrix": identity}]}))):
+        blended = result.get("seam_normals")
+        assert blended, f"{name}: no seam normals"
+        worst, rows = 0.0, {}
+        for face, items in enumerate(result["surface_normals"]):
+            changed = dict(blended[face])
+            for vertex, exact in items:
+                normal = changed.get(vertex, exact)
+                angle = math.degrees(math.acos(max(-1.0, min(1.0, sum(a * b for a, b in zip(exact, normal))))))
+                worst = max(worst, angle)
+                _, y, z = result["vertices"][vertex]
+                rows.setdefault((face, round(y, 3), round(z, 3)), []).append(angle)
+        spread = max(max(v) - min(v) for v in rows.values())
+        assert 1.0 < worst < 6.0, f"{name}: largest change {worst:.2f} deg"
+        assert spread < 0.2, f"{name}: blend differs along the fillet by {spread:.3f} deg"
+        report.append(f"{name} max {worst:.1f} deg, along {spread:.3f} deg")
+    return ", ".join(report)
+
+
+@case("G1 Loft from a plane-fillet-plane edge chain: grid rows grow gradually from the round onto the flat parts")
+def g1_loft_fillet_grading():
+    # One B-spline over plane, round and plane: its curvature changes where the round meets the flat parts.
+    # A big flat cell right next to the round's fine rows smeared that change into a zigzag (curvature map,
+    # shading) along the Loft.
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+    def profile(x):
+        p = lambda y, z: [x, y * 10, z * 10]
+        return {"kind": "POLY", "closed": False, "segments": [[p(400, 0), p(100, 0)],
+                [p(100, 0), p(29.289, 29.289), p(0, 100)], [p(0, 100), p(0, 400)]]}
+    sheet = call({"action": "EXTRUDE", "profile": profile(0), "distance": 3000, "direction": [1, 0, 0]})
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    edges = engine.shape_index(engine.read_shape(sheet["brep"]), TopAbs_EDGE)
+    end = [i for i in range(1, edges.Extent() + 1)
+           if all(abs(BRep_Tool.Pnt_s(v).X()) < 1e-6 for v in (TopExp.FirstVertex_s(engine.shape_cast("Edge")(
+               edges.FindKey(i))), TopExp.LastVertex_s(engine.shape_cast("Edge")(edges.FindKey(i)))))]
+    loft = call({"action": "LOFT", "continuity": ["G0", "G1"],
+                 "sections": [{"profile": profile(-3000), "matrix": identity},
+                              {"brep": sheet["brep"], "matrix": identity, "edge": end[1], "chain": True}]})
+    row = [v for v in loft["vertices"] if abs(v[0] + 3000) < 1e-3]
+    path = sorted(row, key=lambda v: v[2] - v[1])   # along the profile: flat part, round, flat part
+    gaps = [math.dist(a, b) for a, b in zip(path, path[1:]) if math.dist(a, b) > 1e-6]
+    worst = max(b / a for a, b in zip(gaps, gaps[1:]))
+    assert worst <= 2.05, f"rows grow {worst:.1f}x from the round onto the flat part: {[round(g) for g in gaps]}"
+    return f"{len(loft['triangles'])} tris, rows {[round(g) for g in gaps]}"
+
+
+@case("G1 Loft over plane-fillet-plane sewn to its source: no fans along the joint, sane curvature map")
+def g1_loft_sewn_joint():
+    # One B-spline face along a three-edge side: the joint edges (two straight, one round) must be split at the
+    # grid lines edge by edge; before, only a one-edge side was, and the long straight edges fanned onto the
+    # ring (aspect 260). The pinched G1 edge also gave curvature 1e28 /mm at its nodes (a blue spot on a flat part).
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+    def profile(x):
+        p = lambda y, z: [x, y * 10, z * 10]
+        return {"kind": "POLY", "closed": False, "segments": [[p(400, 0), p(100, 0)],
+                [p(100, 0), p(29.289, 29.289), p(0, 100)], [p(0, 100), p(0, 400)]]}
+    sheet = call({"action": "EXTRUDE", "profile": profile(0), "distance": 3000, "direction": [1, 0, 0]})
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    edges = engine.shape_index(engine.read_shape(sheet["brep"]), TopAbs_EDGE)
+    end = [i for i in range(1, edges.Extent() + 1)
+           if all(abs(BRep_Tool.Pnt_s(v).X()) < 1e-6 for v in (TopExp.FirstVertex_s(engine.shape_cast(
+               "Edge")(edges.FindKey(i))), TopExp.LastVertex_s(engine.shape_cast("Edge")(edges.FindKey(i)))))]
+    loft = call({"action": "LOFT", "continuity": ["G0", "G1"],
+                 "sections": [{"profile": profile(-3000), "matrix": identity},
+                              {"brep": sheet["brep"], "matrix": identity, "edge": end[1], "chain": True}]})
+    sewn = call({"action": "SEW", "surfaces": [{"brep": sheet["brep"], "matrix": identity},
+                                               {"brep": loft["brep"], "matrix": identity}]})
+    vertices, triangles = sewn["vertices"], sewn["triangles"]
+    worst = 0.0
+    for a, b, c in triangles:
+        sides = sorted(math.dist(vertices[i], vertices[j]) for i, j in ((a, b), (b, c), (c, a)))
+        s = sum(sides) / 2
+        area = max(s * (s - sides[0]) * (s - sides[1]) * (s - sides[2]), 1e-18) ** 0.5
+        if max(vertices[i][0] for i in (a, b, c)) > 1e-6:
+            continue   # only the Loft side: the body's own fillet ring beside the now closed joint is flat and has exact normals
+        worst = max(worst, sides[2] ** 2 / (2 * area))
+    assert worst < 40, f"long thin triangles after Sew: aspect {worst:.0f}"
+    shown = call({"action": "PREVIEW", "brep": loft["brep"], "curvature": True})
+    biggest = max(abs(k) for face in shown["surface_curvatures"] for _, low, high in face for k in (low, high))
+    assert biggest < 0.01, f"curvature map noise {biggest:.1e} /mm"
+    return f"aspect {worst:.0f}, curvature max {biggest:.1e}"
+
+
+@case("Sew Surfaces of two Lofts keeps the Loft preview density and grids")
+def sew_lofts_density():
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    sheet = hump_sheet()
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    edges = engine.shape_index(engine.read_shape(sheet["brep"]), TopAbs_EDGE)
+    side = None
+    for i in range(1, edges.Extent() + 1):
+        edge = engine.shape_cast("Edge")(edges.FindKey(i))
+        ends = [BRep_Tool.Pnt_s(v) for v in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))]
+        if all(abs(p.Z()) < 1e-3 for p in ends) and all(math.hypot(p.X(), p.Y()) < 1001 for p in ends):
+            side = i
+    assert side, "no inner ground edge"
+    arc = {"profile": {"kind": "BEZIER", "closed": False, "segments": [[[600, -300, 0], [700, -300, 300],
+                                                                     [400, 500, 300], [300, 600, 0]]]},
+           "matrix": identity}
+    second = call({"action": "LOFT", "continuity": ["G1", "G0"],
+                   "sections": [{"brep": sheet["brep"], "matrix": identity, "edge": side}, arc]})
+    engine._GRID_LOG = []
+    try:
+        sewn = call({"action": "SEW", "surfaces": [{"brep": sheet["brep"], "matrix": identity},
+                                                   {"brep": second["brep"], "matrix": identity}]})
+        given_up = list(engine._GRID_LOG)
+    finally:
+        engine._GRID_LOG = None
+    parts = len(sheet["triangles"]) + len(second["triangles"])
+    assert len(sewn["triangles"]) < 3 * parts, f"sewn {len(sewn['triangles'])} tris, the two Lofts {parts}"
+    assert not given_up, f"faces lost their grid: {given_up}"
+    return f"sewn {len(sewn['triangles'])} tris (Lofts {parts})"
+
+
 @case("G1 Loft from joined sides that meet at a crease is refused with a clear message")
 def loft_joined_sides_crease():
     side_a, side_b, line = joined_sheets(20, "G0")
@@ -301,6 +604,68 @@ def loft_joint_ripple():
     return f"{summary(result)} max curvature {worst:.1e}"
 
 
+@case("G1 Loft from a two-Loft side: exactly tangent away from the joint, Seam Smoothing only near it")
+def loft_seam_smoothing_local():
+    # Seam Smoothing used to lean the whole Loft up to its 1 deg off the side faces, so zebra stripes broke
+    # all along a G1 seam (0.4.22). Now it is used only near the side's joints, and by default within 0.3 deg.
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    from OCP.BRep import BRep_Tool
+    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from OCP.GeomLProp import GeomLProp_SLProps
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    def one(points):
+        return {"profile": {"kind": "BEZIER", "closed": False, "segments": [[[v * 10 for v in p] for p in points]]},
+                "matrix": identity}
+
+    def edges_where(brep, test):
+        index = engine.shape_index(engine.read_shape(brep), TopAbs_EDGE)
+        for i in range(1, index.Extent() + 1):
+            edge = engine.shape_cast("Edge")(index.FindKey(i))
+            if test([BRep_Tool.Pnt_s(v) for v in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))]):
+                yield i
+    first = call({"action": "LOFT", "sections": [one([(0, 0, 0), (0, 10, 40), (0, 50, 30), (0, 80, 0)]),
+                                                 one([(60, 0, 0), (60, 20, 30), (60, 60, 30), (60, 80, 0)])]})
+    far = next(edges_where(first["brep"], lambda ends: all(abs(p.X() - 600) < 1e-3 for p in ends)))
+    second = call({"action": "LOFT", "continuity": ["G1", "G0"],
+                   "sections": [{"brep": first["brep"], "matrix": identity, "edge": far},
+                                one([(120, 0, 0), (120, 30, 50), (120, 70, 20), (120, 80, 0)])]})
+    sewn = call({"action": "SEW", "surfaces": [{"brep": first["brep"], "matrix": identity},
+                                               {"brep": second["brep"], "matrix": identity}]})
+    ground = next(edges_where(sewn["brep"], lambda ends: all(abs(p.Y()) < 1e-3 and abs(p.Z()) < 1e-3 for p in ends)))
+    arc = one([(0, -80, 0), (40, -80, 20), (90, -80, 15), (120, -80, 0)])
+    faces = list(engine.shape_faces(engine.read_shape(sewn["brep"])))
+
+    def at(face, point):
+        surface = BRep_Tool.Surface_s(face)
+        u, v = GeomAPI_ProjectPointOnSurf(point, surface).LowerDistanceParameters()
+        return GeomLProp_SLProps(surface, u, v, 1, 1e-9)
+    report = []
+    for smoothing in (None, 1.0):
+        request = {"action": "LOFT", "continuity": ["G1", "G0"],
+                   "sections": [{"brep": sewn["brep"], "matrix": identity, "edge": ground, "chain": True}, arc]}
+        if smoothing is not None:
+            request["seam_smoothing"] = smoothing
+        (loft,) = engine.shape_faces(engine.read_shape(call(request)["brep"]))
+        near = away = 0.0
+        for step in range(1, 80):
+            point = gp_Pnt(1200 * step / 80, 0, 0)
+            a = min((at(face, point) for face in faces), key=lambda p: p.Value().Distance(point))
+            angle = math.degrees(gp_Vec(a.Normal()).Angle(gp_Vec(at(loft, point).Normal())))
+            angle = min(angle, 180 - angle)
+            if abs(step / 80 - 0.5) > engine.JOINT_SMOOTHING_SPAN:
+                away = max(away, angle)
+            else:
+                near = max(near, angle)
+        limit = engine.JOINT_SMOOTHING if smoothing is None else smoothing
+        assert away < 0.05, f"Seam Smoothing {smoothing}: {away:.3f} deg off the faces away from the joint"
+        assert near < limit + 0.05, f"Seam Smoothing {smoothing}: {near:.3f} deg off the faces at the joint"
+        report.append(f"{smoothing}: away {away:.3f} deg, joint {near:.2f} deg")
+    return "; ".join(report)
+
+
 @case("G1 Loft from a three-face side walked backwards, from a user's scene: no crease at the seams, Seam Smoothing 0")
 def loft_seam_crease():
     import json
@@ -323,7 +688,8 @@ def loft_seam_crease():
                     worst = max(worst, abs(props.MaxCurvature()), abs(props.MinCurvature()))
         # The side's joints were placed as if it ran forwards (0.47 instead of 0.53) and OCCT sized the end
         # tangents unevenly there: a crease of 4e-3 /mm across the middle. Smooth, it stays near 1e-3.
-        assert worst < 1.5e-3, f"curvature spike {worst:.2e} /mm (smoothing {smoothing})"
+        # (Exact G1, smoothing 0: the border now follows the edges within ~0.02 mm, so the faces' own kink shows, ~2e-3.)
+        assert worst < 3e-3, f"curvature spike {worst:.2e} /mm (smoothing {smoothing})"
         out.append(f"{smoothing}: {summary(result)} max curvature {worst:.1e}")
     return "; ".join(out)
 
@@ -691,6 +1057,26 @@ def patch_tension_plate():
         gaps.append(tangent_gap(sheet["brep"], side[0], result["brep"], 12 * k))
     assert gaps[0] > gaps[1] > gaps[2], f"higher tension should hug the tangent plane longer: {gaps}"
     return summary(result) + " gaps " + ", ".join(f"{g:.2f}" for g in gaps)
+
+
+@case("Remove several faces at once (Shift+X on a multi-face pick)")
+def remove_several_faces():
+    from OCP.TopAbs import TopAbs_SHELL
+    source = box(40, 40, 20)["brep"]
+    one = call({"action": "REMOVE_FACE", "brep": source, "face": 6})
+    two = call({"action": "REMOVE_FACE", "brep": source, "face": 6, "faces": [5]})
+    count = lambda brep: len(list(engine.shape_faces(engine.read_shape(brep))))
+    assert count(one["brep"]) == 5 and count(two["brep"]) == 4, (count(one["brep"]), count(two["brep"]))
+    # Top and bottom gone: the four sides still form one connected open shell.
+    shells = engine.unique_shapes(engine.read_shape(two["brep"]), TopAbs_SHELL)
+    assert len(shells) == 1, f"expected one shell, got {len(shells)}"
+    try:
+        call({"action": "REMOVE_FACE", "brep": source, "face": 1, "faces": [2, 3, 4, 5, 6]})
+    except Exception as error:
+        assert "no surface" in str(error), error
+    else:
+        raise AssertionError("removing every face should fail")
+    return summary(two)
 
 
 @case("Patch G1 tension on an open box (rounded cap)")
@@ -1099,6 +1485,22 @@ def _():
     return "; ".join(report)
 
 
+@case("Overdrive Fillet/Chamfer on 80 cutout edges goes the ordinary way (rounded corners, no freeze), at large size")
+def _():
+    brep = CUTOUT_ARRAY.read_text()
+    edges = [e for loop in cutout_edges(brep)[:20] for e in loop]
+    report = []
+    for action in ("FILLET", "CHAMFER"):
+        start = time.perf_counter()
+        result = call({**RES, "action": action, "brep": brep, "edge": edges[0], "edges": edges,
+                       "distance": 150.0, "overdrive": True})
+        seconds = time.perf_counter() - start
+        # Overdrive mitred each edge on its own (corners left sharp) and took 33 s of booleans here.
+        assert not result.get("overdrive") and seconds < 8, (result.get("overdrive"), seconds)
+        report.append(f"{action} {seconds:.1f} s")
+    return "; ".join(report)
+
+
 @case("PREVIEW Custom quality: no body-size floor on the chord error, still under the triangle budget")
 def _():
     brep = CUTOUT_ARRAY.read_text()   # 13.6 m body: the Medium floor alone is 0.54 mm
@@ -1331,6 +1733,180 @@ def _():
     expected_gain = 100 * scale * (10 * scale) ** 2 * (1 - math.pi / 4)
     assert abs(gain - expected_gain) < 1e-6 * expected_gain, (gain, expected_gain)
     return "; ".join(results) + "; concave edge adds the right volume"
+
+
+@case("Overdrive on the edge where a sketch extrusion (spline side face) meets a box, at large size")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakePrism
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.Geom import Geom_Circle, Geom_TrimmedCurve
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.GeomConvert import GeomConvert
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
+
+    box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), 6000, 6000, 6000).Shape()
+    # The sketch circle comes in two spline arcs (300 and 60 degrees), as a seam or a stray vertex leaves it.
+    circle = Geom_Circle(gp_Ax2(gp_Pnt(0, 3000, 3000), gp_Dir(-1, 0, 0)), 1000)
+    wire = BRepBuilderAPI_MakeWire()
+    for start, end in ((0.0, 5.2), (5.2, 2 * math.pi)):
+        wire.Add(BRepBuilderAPI_MakeEdge(GeomConvert.CurveToBSplineCurve_s(Geom_TrimmedCurve(circle, start, end))).Edge())
+    disc = BRepBuilderAPI_MakeFace(wire.Wire()).Face()
+    body = engine.boolean_operation("FUSE", box, BRepPrimAPI_MakePrism(disc, gp_Vec(-5000, 0, 0)).Shape()).Shape()
+    edges = engine.unique_shapes(body, TopAbs_EDGE)
+
+    def mesh_volume(shape):
+        shape = engine.read_shape(engine.pack_shape(shape))
+        BRepMesh_IncrementalMesh(shape, 1.0, False, 0.1, False)
+        total = 0.0
+        for face in engine.shape_faces(shape):
+            location = TopLoc_Location()
+            mesh = BRep_Tool.Triangulation_s(face, location)
+            moved = location.Transformation()
+            nodes = [mesh.Node(index).Transformed(moved) for index in range(1, mesh.NbNodes() + 1)]
+            for index in range(1, mesh.NbTriangles() + 1):
+                a, b, c = mesh.Triangle(index).Get()
+                if face.Orientation() == TopAbs_REVERSED:
+                    b, c = c, b
+                p, q, r = nodes[a - 1], nodes[b - 1], nodes[c - 1]
+                total += (p.X() * (q.Y() * r.Z() - q.Z() * r.Y()) - p.Y() * (q.X() * r.Z() - q.Z() * r.X())
+                          + p.Z() * (q.X() * r.Y() - q.Y() * r.X())) / 6
+        return total
+
+    def at_box(item):
+        curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(item))
+        return curve.GetType().name == "GeomAbs_BSplineCurve" and abs(curve.Value(curve.FirstParameter()).X()) < 1
+    numbers = [index for index, item in enumerate(edges, 1) if at_box(item)]
+    assert len(numbers) == 2, numbers
+    brep = engine.pack_shape(body)
+    results = []
+    for action, size, number in (("CHAMFER", 1196.0, numbers[0]), ("FILLET", 1196.0, numbers[0]),
+                                 ("CHAMFER", 200.0, numbers[1])):
+        started = time.perf_counter()
+        result = call({**RES, "action": action, "brep": brep, "edge": number, "distance": size, "overdrive": True})
+        seconds = time.perf_counter() - started
+        assert result.get("overdrive"), result.keys()
+        shape = engine.read_shape(result["brep"])
+        assert engine.is_valid(shape)
+        if action == "CHAMFER":
+            # The whole ring, either arc picked: a triangle of legs `size` swept round the axis at its centroid.
+            # Measured on a fine mesh: VolumeProperties is off by several % on these spline faces.
+            expected = 2 * math.pi * (1000 + size / 3) * size * size / 2
+            gained = mesh_volume(shape) - mesh_volume(body)
+            assert abs(gained - expected) < 0.01 * expected, (action, size, gained, expected)
+        assert seconds < 3, f"{action} {seconds:.1f} s"
+        results.append(f"{action} {size:.0f} mm {seconds:.2f} s")
+    # Past the wall's edges the fill is trimmed by the wall's outline: a 2500 mm chamfer (ring out to
+    # 3500 mm from the axis, 3000 mm to the box's sides) stays inside the box's square.
+    result = call({**RES, "action": "CHAMFER", "brep": brep, "edge": numbers[0], "distance": 2500.0, "overdrive": True})
+    bounds = Bnd_Box()
+    BRepBndLib.AddOptimal_s(engine.read_shape(result["brep"]), bounds, False, False)
+    low, high = bounds.CornerMin(), bounds.CornerMax()
+    assert min(low.Y(), low.Z()) > -1 and max(high.Y(), high.Z()) < 6001, (low.Coord(), high.Coord())
+    results.append("2500 mm trimmed to the wall")
+    # Without Overdrive a chamfer goes on past the wall's edge the way a fillet rolls over (Open CASCADE's
+    # chamfer stops there); Clamp Size still finds the plain limit.
+    beyond = call({**RES, "action": "CHAMFER", "brep": brep, "edge": numbers[0], "distance": 2500.0})
+    assert beyond.get("overdrive"), beyond.keys()
+    clamped = call({**RES, "action": "CHAMFER", "brep": brep, "edge": numbers[0], "distance": 4000.0,
+                    "clamp_size": True})
+    assert clamped.get("applied_distance", 4000.0) < 4000.0, clamped.get("applied_distance")
+    results.append(f"plain 2500 mm builds, Clamp Size {clamped['applied_distance']:.0f} mm")
+    return "; ".join(results)
+
+
+@case("Conic, G2 and Chordal on the circle where a shaft meets a wall (filled) and on its end cap (cut), sketch circle in two spline arcs too, at large size")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
+    from OCP.Geom import Geom_Circle, Geom_TrimmedCurve
+    from OCP.GeomConvert import GeomConvert
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Vec
+
+    box = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), 3000, 3000, 3000).Shape()
+    axis = gp_Ax2(gp_Pnt(0, 1500, 1500), gp_Dir(-1, 0, 0))
+    circle = Geom_Circle(axis, 1000)
+    wire = BRepBuilderAPI_MakeWire()
+    for start, end in ((0.0, 5.2), (5.2, 2 * math.pi)):
+        wire.Add(BRepBuilderAPI_MakeEdge(GeomConvert.CurveToBSplineCurve_s(Geom_TrimmedCurve(circle, start, end))).Edge())
+    shafts = {"exact": BRepPrimAPI_MakeCylinder(axis, 1000, 5000).Shape(),
+              "spline arcs": BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(wire.Wire()).Face(), gp_Vec(-5000, 0, 0)).Shape()}
+    results = []
+    for name, shaft in shafts.items():
+        body = engine.boolean_operation("FUSE", box, shaft).Shape()
+        before = engine.solid_volume(body)
+        edges = engine.unique_shapes(body, TopAbs_EDGE)
+
+        def rim_at(x):
+            for index, item in enumerate(edges, 1):
+                curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(item))
+                if curve.GetType().name != "GeomAbs_Line" and abs(curve.Value(curve.FirstParameter()).X() - x) < 1:
+                    return index
+            raise AssertionError(f"no rim at x={x}")
+
+        brep = engine.pack_shape(body)
+        for x, grows in ((0, True), (-5000, False)):
+            for profile in ("CONIC", "G2", "CHORDAL"):
+                started = time.perf_counter()
+                result = call({**RES, "action": "FILLET", "brep": brep, "edge": rim_at(x), "distance": 300.0,
+                               "profile": profile, "tension": 0.5})
+                seconds = time.perf_counter() - started
+                shape = engine.read_shape(result["brep"])
+                assert engine.is_valid(shape), (name, x, profile)
+                change = engine.solid_volume(shape) - before
+                # A filled wall rim adds material, a cut end cap removes it: a ring of the profile's section.
+                assert (change > 0) == grows and 1e7 < abs(change) < 2e8, (name, x, profile, change)
+                assert len(result.get("fillet_faces", [])) == 1, (name, x, profile, result.get("fillet_faces"))
+                assert seconds < 3, f"{name} {profile} {seconds:.1f} s"
+        results.append(f"{name}: wall and end cap")
+    return "; ".join(results)
+
+
+@case("Overdrive chamfers on two edges meeting at a corner cut each other the same together and one after another, at large size")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Pnt
+
+    size = 3000.0
+    box = BRepPrimAPI_MakeBox(size, size, size).Shape()
+
+    def edge_near(shape, point):
+        edges = engine.unique_shapes(shape, TopAbs_EDGE)
+
+        def gap(item):
+            curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(item))
+            return curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2).Distance(point)
+        return min(range(len(edges)), key=lambda index: gap(edges[index])) + 1
+
+    along_x, along_y = gp_Pnt(size / 2, 0, size), gp_Pnt(0, size / 2, size)
+    brep = engine.pack_shape(box)
+    out = []
+    for fraction in (0.6, 0.9):
+        d = fraction * size
+        # Two wedges of legs d, overlapping in a pyramid of d^3 / 3.
+        expected = size ** 3 - (d * d * size - d ** 3 / 3)
+        both = call({**RES, "action": "CHAMFER", "brep": brep, "edge": edge_near(box, along_x),
+                     "edges": [edge_near(box, along_x), edge_near(box, along_y)], "distance": d, "overdrive": True})
+        first = call({**RES, "action": "CHAMFER", "brep": brep, "edge": edge_near(box, along_x), "distance": d,
+                      "overdrive": True})
+        shape = engine.read_shape(first["brep"])
+        second = call({**RES, "action": "CHAMFER", "brep": first["brep"], "edge": edge_near(shape, along_y),
+                       "distance": d, "overdrive": True})
+        for label, result in (("together", both), ("one after another", second)):
+            volume = engine.solid_volume(engine.read_shape(result["brep"]))
+            assert abs(volume - expected) < 1e-6 * size ** 3, (label, d, volume, expected)
+        out.append(f"{d:.0f} mm")
+    return ", ".join(out)
 
 
 def _try(request):
@@ -1630,6 +2206,136 @@ def _():
     return "; ".join(out) + "; cylinder caps OK"
 
 
+@case("OFFSET Along Body flows over faces both ways, clamps and previews curves only")
+def _():
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+
+    # A 100 mm box shelled 10 mm with its y = 0 face open; offset the rim's outer loop.
+    body = box(100, 100, 100)["brep"]
+    front = next(index for index, face in enumerate(engine.unique_shapes(engine.read_shape(body), TopAbs_FACE), 1)
+                 if engine.face_plane(engine.shape_cast("Face")(face))[1].Y() < -.9)
+    shell = call({"action": "SHELL", "kind": "SHELL", "brep": body, "matrix": IDENTITY, "inverse": IDENTITY,
+                  "distance": -10, "face": front, "faces": [front]})["brep"]
+    shape = engine.read_shape(shell)
+    edges = engine.shape_index(shape, TopAbs_EDGE)
+    rim = next(face for face in engine.shape_faces(shape)
+               if engine.flow_plane(face) and abs(engine.face_plane(face)[0].Y()) < 1e-6
+               and abs(engine.face_plane(face)[1].Y()) > .9)
+    loop = [edges.FindIndex(edge) for edge in engine.unique_shapes(BRepTools.OuterWire_s(rim), TopAbs_EDGE)]
+    out = []
+    # +30: across the 10 mm rim onto the inner walls (y = 20); -30: back along the outer walls (y = 30).
+    for distance, depth in ((30, 20), (-30, 30)):
+        lines = offset(shell, edges=loop, edge=loop[0], mode="SECTION", flow=True, distance=distance,
+                       preview_only=True)
+        assert "triangles" not in lines and len(lines["edges"]) == 4, lines.keys()
+        assert all(abs(point[1] - depth) < 1e-4 for edge in lines["edges"] for point in edge), (distance, lines["edges"])
+        # The slide limits stop each point at its face's border: the outer walls end at y = 0 and y = 100,
+        # the inner walls at y = 0 (rim) and y = 90 (bottom).
+        span = (30, 70) if distance < 0 else (20, 70)
+        for edge, limits in zip(lines["edges"], lines["edge_limits"]):
+            assert len(limits) == len(edge), (len(limits), len(edge))
+            reach = sorted(abs(value) for value in limits[0])
+            assert all(abs(a - b) < .5 for a, b in zip(reach, sorted(span))), (distance, limits)
+        result = offset(shell, edges=loop, edge=loop[0], mode="SECTION", flow=True, distance=distance)
+        assert faces(result) == 15, (distance, faces(result))
+        out.append(f"{distance:+}: y={depth}, faces 15")
+    try:
+        offset(shell, edges=loop, edge=loop[0], mode="SECTION", flow=True, distance=-500, preview_only=True)
+        raise AssertionError("an offset past the body was accepted")
+    except ValueError:
+        pass
+    clamped = offset(shell, edges=loop, edge=loop[0], mode="SECTION", flow=True, distance=-500, clamp=True,
+                     preview_only=True)
+    assert 149 < -clamped["applied_offset"] < 150 and clamped["model_size"] > 170, clamped["applied_offset"]
+    out.append(f"clamp -500 -> {clamped['applied_offset']:.2f}")
+    return "; ".join(out)
+
+@case("OFFSET Along Body lines survive a later Push Face and Extrude Face")
+def _():
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_EDGE
+
+    def area(face):
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        return props.Mass()
+
+    # Two offsets of a 100 mm box's top front edge: -30 along the top face, +30 down the front face.
+    brep = box(100, 100, 100)["brep"]
+    shape = engine.read_shape(brep)
+    edges = engine.shape_index(shape, TopAbs_EDGE)
+    edge = next(index for index in range(1, edges.Extent() + 1)
+                if all(abs(value - target) < 1e-6 for value, target in zip(
+                    engine.flow_edge_frame(engine.shape_cast("Edge")(edges.FindKey(index)))[1].Coord(), (50, 0, 100))))
+    for distance in (-30, 30):
+        brep = offset(brep, edges=[edge], edge=edge, mode="SECTION", flow=True, distance=distance)["brep"]
+    marks = len(engine.imprinted_edges(engine.read_shape(brep)))
+    assert marks == 2, marks
+    shape = engine.read_shape(brep)
+    # The larger piece of the top face (y > 30) moves up / grows a boss; both drawn lines must stay.
+    top = max((index for index, face in enumerate(engine.unique_shapes(shape, engine.TopAbs_FACE_kind()), 1)
+               if abs(engine.face_plane(engine.shape_cast("Face")(face))[0].Z() - 100) < 1e-6
+               and engine.face_plane(engine.shape_cast("Face")(face))[1].Z() > .9),
+              key=lambda index: area(engine.face_at(shape, index)))
+    out = []
+    for name, request in (("push", {"action": "PUSH_FACE", "face": top, "distance": 20.0}),
+                          ("extrude", {"action": "EXTRUDE_FACE", "face": top, "distance": 20, "along_normal": True,
+                                       "join": True})):
+        result = engine.read_shape(call({**request, "brep": brep})["brep"])
+        kept = len(engine.imprinted_edges(result))
+        assert kept >= 1, (name, kept)
+        out.append(f"{name}: {kept} drawn line(s) kept")
+    return "; ".join(out)
+
+@case("OFFSET Along Body flows over a fillet onto the next faces")
+def _():
+    from OCP.TopAbs import TopAbs_EDGE
+
+    def middles(shape):
+        edges = engine.shape_index(shape, TopAbs_EDGE)
+        return edges, {index: engine.flow_edge_frame(engine.shape_cast("Edge")(edges.FindKey(index)))[1].Coord()
+                       for index in range(1, edges.Extent() + 1)}
+
+    brep = box(100, 100, 200)["brep"]
+    _, centre = middles(engine.read_shape(brep))
+    top = next(index for index, point in centre.items() if abs(point[1]) < 1e-6 and abs(point[2] - 200) < 1e-6)
+    brep = call({"action": "FILLET", "kind": "FILLET", "brep": brep, "edges": [top], "edge": top, "distance": 30,
+                 "matrix": IDENTITY, "inverse": IDENTITY})["brep"]
+    _, centre = middles(engine.read_shape(brep))
+    # The x = 100 side's outline at the front: vertical edge, fillet arc, top edge.
+    chain = [index for index, point in centre.items() if abs(point[0] - 100) < 1e-6
+             and point[1] < 99 and point[2] > 1]
+    lines = offset(brep, edges=chain, edge=chain[0], mode="SECTION", flow=True, distance=-20, preview_only=True)
+    assert len(lines["edges"]) == 3 and not lines.get("warning"), lines["edges"]
+    # The piece on the fillet is drawn along the arc, not as a chord through the body.
+    arc = max(lines["edges"], key=len)
+    assert len(arc) > 10 and all(abs(math.hypot(p[1] - 30, p[2] - 170) - 30) < .05 for p in arc), len(arc)
+    assert all(abs(point[0] - 80) < 1e-3 for edge in lines["edges"] for point in edge), lines["edges"]
+    assert faces(offset(brep, edges=chain, edge=chain[0], mode="SECTION", flow=True, distance=-20)) == 10
+    # From the bottom front edge up the front face (170 mm), over the 30 mm fillet (47.1 mm) onto the top.
+    bottom = next(index for index, point in centre.items() if abs(point[1]) < 1e-6 and abs(point[2]) < 1e-6)
+    lines = offset(brep, edges=[bottom], edge=bottom, mode="SECTION", flow=True, distance=220, preview_only=True)
+    y = lines["edges"][0][0][1]
+    assert abs(y - (30 + 220 - 170 - 15 * math.pi)) < 1e-3, y
+    return f"side chain: 3 lines at x=80; 220 mm from the bottom edge: top at y={y:.2f}"
+
+@case("OFFSET Along Body at distance 0 always hands over the arrow, even where no side previews")
+def _():
+    from OCP.TopAbs import TopAbs_EDGE
+
+    brep = box(100, 100, 200)["brep"]
+    count = engine.shape_index(engine.read_shape(brep), TopAbs_EDGE).Extent()
+    brep = call({"action": "FILLET", "kind": "FILLET", "brep": brep, "edges": list(range(1, count + 1)),
+                 "edge": 1, "distance": 15, "matrix": IDENTITY, "inverse": IDENTITY})["brep"]
+    total = engine.shape_index(engine.read_shape(brep), TopAbs_EDGE).Extent()
+    for edge in range(1, total + 1):
+        result = offset(brep, edges=[edge], edge=edge, mode="SECTION", flow=True, distance=.01, zero_probe=True,
+                        preview_only=True)
+        assert result.get("offset_handle"), edge
+    return f"{total} edges of a rounded box all have the arrow"
+
 @case("BOOLEAN Cut by a cylinder flush with a box face leaves no sliver, at small and large size")
 def _():
     from OCP.TopAbs import TopAbs_FACE
@@ -1650,6 +2356,43 @@ def _():
             counts.append(engine.shape_index(engine.read_shape(result["brep"]), TopAbs_FACE).Extent())
         assert len(set(counts)) == 1 and counts[0] == 7, (size, counts)
         out.append(f"{size} mm: {counts[0]} faces")
+    return "; ".join(out)
+
+
+@case("BOOLEAN Cut and Union with a rotated cylinder whose cap is flush with a box face keep no overlapping faces")
+def _():
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    # A cylinder turned 90 degrees in Blender: float32 sin/cos give -4.37e-8 terms, so its cap, centred
+    # exactly on the box's y = 0 face, is tilted by that angle. The near-contact check measured only the
+    # cap centre (gap 0), ran the Boolean exact and kept the box face and the cap overlapping.
+    tilt = -4.371139e-08
+    out = []
+    for size in (20, 2000):
+        base = box(size, size, size)["brep"]
+        cylinder = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [size * .4, size * .7],
+                         "start_mm": 0.0, "centered": False})["brep"]
+        identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+        for kind, side in (("CUT", 1), ("FUSE", -1)):
+            # Local +Z runs into the box for Cut, out of it for Union; the cylinder hangs over the x = size side.
+            placed = [[1, 0, 0, size * .9], [0, tilt, side, 0.0], [0, -side, tilt, size / 2]]
+            result = call({"action": "BOOLEAN", "kind": kind, "check_cut_overlap": True, "cut_phase": 0.0,
+                           "operands": [{"brep": base, "matrix": identity},
+                                        {"brep": cylinder, "matrix": placed, "cylinder": kind == "CUT"}]})
+            front = 0.0
+            for face in engine.shape_faces(engine.read_shape(result["brep"])):
+                props = GProp_GProps()
+                BRepGProp.SurfaceProperties_s(face, props)
+                if abs(props.CentreOfMass().Y()) < size * 1e-6:
+                    front += props.Mass()
+            # Faces on y = 0: the box face minus the part of the disc on it, and after Union also the cap's
+            # overhang beyond x = size. Both faces kept whole add the disc again (the flickering patch).
+            r = size * .4
+            overhang = r * r * (math.acos(.25) - .25 * math.sqrt(1 - .0625))   # cap part beyond x = size
+            expected = size * size - (math.pi * r * r - overhang) + (overhang if kind == "FUSE" else 0.0)
+            assert abs(front - expected) <= expected * 1e-6, (size, kind, front, expected)
+        out.append(f"{size} mm: no overlap")
     return "; ".join(out)
 
 
@@ -1724,6 +2467,106 @@ def _():
         assert abs(volume - expected) < 0.5, (distance, volume, expected)
         out.append(f"{distance:+}: {volume:.1f} mm3")
     return "; ".join(out)
+
+
+def face_towards(brep, axis, sign):
+    """1-based number of the face whose centre lies furthest along `axis` (0 x, 1 y, 2 z) in direction `sign`."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    def centre(face):
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        return props.CentreOfMass().Coord()[axis] * sign
+
+    faces = list(engine.shape_faces(engine.read_shape(brep)))
+    return max(range(len(faces)), key=lambda index: centre(faces[index])) + 1
+
+
+def shell(brep, distance, faces=(), scale=1):
+    matrix = [[scale if i == j else 0 for j in range(4)] for i in range(3)]
+    inverse = [[1 / scale if i == j else 0 for j in range(4)] for i in range(3)]
+    config = {"faces": list(faces), "face": faces[0]} if faces else {}
+    return call({"action": "SHELL", "kind": "SHELL", "brep": brep, "matrix": matrix, "inverse": inverse,
+                 "distance": distance, **config})
+
+
+@case("SHELL box: open top inside and outside, closed hollow, two open faces")
+def _():
+    body = box(20, 20, 10)["brep"]
+    top, front = face_towards(body, 2, 1), face_towards(body, 1, -1)
+    out = []
+    # exact volumes: inside 20x20x10 - 16x16x8; outside 24x24x12 - 20x20x10; closed 20x20x10 - 16x16x6
+    for distance, faces, expected in ((-2, [top], 1952.0), (2, [top], 2912.0), (-2, [], 2464.0),
+                                      (-2, [top, front], 4000 - 16 * 18 * 8)):
+        result = shell(body, distance, faces)
+        volume = engine.solid_volume(engine.read_shape(result["brep"]))
+        assert result["solid"] and abs(volume - expected) < 0.5, (distance, faces, volume, expected)
+        handle = result["offset_handle"]
+        assert handle and handle["value"] == distance, handle
+        out.append(f"{distance:+}/{len(faces)} open: {volume:.0f} mm3")
+    return "; ".join(out)
+
+
+@case("SHELL filleted cylinder at large size keeps the wall and the mesh budget")
+def _():
+    from OCP.TopAbs import TopAbs_EDGE
+
+    body = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [1000, 1500],
+                 "start_mm": 0.0, "centered": False})
+    top = face_towards(body["brep"], 2, 1)
+    edges = engine.shape_index(engine.read_shape(body["brep"]), TopAbs_EDGE)
+    bottom_edge = next(index for index in range(1, edges.Extent() + 1) if all(
+        abs(point[2]) < 1e-6 for point in engine.edge_polyline(engine.shape_cast("Edge")(edges.FindKey(index)), 1)))
+    rounded = call({"action": "FILLET", "brep": body["brep"], "edge": bottom_edge, "edges": [bottom_edge],
+                    "distance": 200})
+    top = face_towards(rounded["brep"], 2, 1)
+    result = shell(rounded["brep"], -20, [top])
+    volume = engine.solid_volume(engine.read_shape(result["brep"]))
+    full = engine.solid_volume(engine.read_shape(rounded["brep"]))
+    assert result["solid"] and 0 < volume < full * 0.2, (volume, full)
+    return f"wall volume {volume / full:.1%} of the body, tris={len(result['triangles'])}"
+
+
+@case("SHELL fully filleted box, fillets thinner and thicker than the wall, both ways")
+def _():
+    from OCP.TopAbs import TopAbs_EDGE
+
+    out = []
+    for radius, distance in ((3, -1), (3, 1), (1, -2), (1, 2)):
+        body = box(40, 30, 20)["brep"]
+        count = engine.shape_index(engine.read_shape(body), TopAbs_EDGE).Extent()
+        rounded = call({"action": "FILLET", "brep": body, "edge": 1, "edges": list(range(1, count + 1)),
+                        "distance": radius})
+        result = shell(rounded["brep"], distance, [face_towards(rounded["brep"], 2, 1)])
+        shape = engine.read_shape(result["brep"])
+        volume, full = engine.solid_volume(shape), engine.solid_volume(engine.read_shape(rounded["brep"]))
+        assert result["solid"] and 0 < volume and (distance > 0 or volume < full * .5), (radius, distance, volume)
+        out.append(f"r{radius} {distance:+}: {volume:.0f}")
+    return "; ".join(out)
+
+
+@case("SHELL scaled body: thickness in world millimetres")
+def _():
+    body = box(20, 20, 10)["brep"]
+    top = face_towards(body, 2, 1)
+    result = shell(body, -2, [top], scale=2)   # world 40x40x20, 2 mm walls -> local 1 mm
+    volume = engine.solid_volume(engine.read_shape(result["brep"]))
+    expected = 4000 - 18 * 18 * 9
+    assert abs(volume - expected) < 0.5, (volume, expected)
+    return f"{volume:.0f} mm3 local"
+
+
+@case("SHELL rejects open surfaces and all faces open")
+def _():
+    errors = []
+    for brep, faces in ((open_box_shell(), []), (box()["brep"], [1, 2, 3, 4, 5, 6])):
+        try:
+            shell(brep, -1, faces)
+        except ValueError as error:
+            errors.append(str(error))
+    assert len(errors) == 2, errors
+    return " / ".join(errors)
 
 
 @case("SPIRAL preview is a helix, not a straight line (whole turns)")
@@ -1883,6 +2726,106 @@ def face_area(face):
     return props.Mass()
 
 
+@case("EXTRUDE_FACE region along normals: adjacent box faces share mitred walls (Blender Extrude Along Normals)")
+def _():
+    from OCP.gp import gp_Vec
+
+    brep = box()["brep"]
+    shape = engine.read_shape(brep)
+
+    def facing(x, y, z):
+        return next(index for index, face in enumerate(engine.shape_faces(shape), 1)
+                    if engine.face_plane(face)[1].Normalized().IsEqual(gp_Vec(x, y, z), 1e-6, 1e-6))
+
+    top, right, back = facing(0, 0, 1), facing(1, 0, 0), facing(0, 1, 0)
+
+    def grown(faces, distance, **extra):
+        result = call({"action": "EXTRUDE_FACE", "brep": brep, "face": faces[0], "faces": faces, "along_normal": True,
+                       "distance": distance, "join": True, **extra})
+        return engine.solid_volume(engine.read_shape(result["brep"])) - 600, result
+
+    separate, _ = grown([top, right], 2)
+    assert math.isclose(separate, 340, abs_tol=1e-6), separate     # old mode: two blocks, gap at the corner
+    two, _ = grown([top, right], 2, region=True)
+    assert math.isclose(two, 380, abs_tol=1e-6), two                # + the 2x2x10 mitred corner
+    three, result = grown([top, right, back], 2, region=True)
+    assert math.isclose(three, 576, abs_tol=1e-6), three            # 14x12x7 box minus the 12x10x5 one
+    assert len(list(engine.shape_faces(engine.read_shape(result["brep"])))) == 6
+    cut, _ = grown([top, right], -1, region=True)
+    assert math.isclose(cut, -160, abs_tol=1e-6), cut
+    alone = call({"action": "EXTRUDE_FACE", "brep": brep, "face": top, "faces": [top, right], "along_normal": True,
+                  "distance": 2, "region": True})
+    assert math.isclose(engine.solid_volume(engine.read_shape(alone["brep"])), 380, abs_tol=1e-6)
+    # Extrude Region extras: own length per face, Inset (ledge), Taper (walls lean in).
+    per_face, _ = grown([top, right], 2, region=True, face_distances=[2, 1])
+    assert math.isclose(per_face, 310, abs_tol=1e-6), per_face           # 12x2 + 1x5 + 1x2 corner, x10
+    inset, _ = grown([top], 2, inset=1)
+    assert math.isclose(inset, 160, abs_tol=1e-6), inset                 # 10x8 foot, 2 high
+    tapered, _ = grown([top], 2, taper=45)
+    assert math.isclose(tapered, 2 / 6 * (120 + 48 + 4 * 80), abs_tol=1e-4), tapered   # 12x10 -> 8x6 frustum
+    pocket, _ = grown([top], -2, taper=20)
+    narrow = 2 * math.tan(math.radians(20))
+    assert math.isclose(pocket, -2 / 6 * (120 + (12 - 2 * narrow) * (10 - 2 * narrow)
+                                          + 4 * (12 - narrow) * (10 - narrow)), abs_tol=1e-4), pocket
+    ring, _ = grown([top, right], 2, region=True, inset=1)
+    assert math.isclose(ring, 272, abs_tol=1e-6), ring                   # (11x2 + 2x4 + 2x2) x 8
+    # One Direction: both faces slide along their area-weighted mean normal (50 x + 120 z) / 130 as one block.
+    straight, result = grown([top, right], 2, region="DIRECTION")
+    assert math.isclose(straight, (12 * 240 / 130 + 5 * 100 / 130) * 10, abs_tol=1e-6), straight
+    assert len(list(engine.shape_faces(engine.read_shape(result["brep"])))) == 8
+    return f"separate +{separate:.0f}, region +{two:.0f} / +{three:.0f}, cut {cut:.0f} mm3"
+
+
+@case("EXTRUDE_FACE region along normals over a fillet: flat + rounded + flat faces grow as one piece")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    block = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), 12, 10, 5).Shape()
+    fillet = BRepFilletAPI_MakeFillet(block)
+    for edge in engine.unique_shapes(block, TopAbs_EDGE):
+        curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(edge))
+        middle = curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2)
+        if abs(middle.X() - 12) < 1e-6 and abs(middle.Z() - 5) < 1e-6:
+            fillet.Add(2.0, engine.shape_cast("Edge")(edge))     # R2 round between the top and the +X side
+    brep = engine.pack_shape(fillet.Shape())
+    shape = engine.read_shape(brep)
+    picked = [index for index, face in enumerate(engine.shape_faces(shape), 1)
+              if BRepAdaptor_Surface(face).GetType() != GeomAbs_Plane
+              or any(engine.face_plane(face)[1].IsEqual(gp_Vec(*n), 1e-6, 1e-6) for n in ((0, 0, 1), (1, 0, 0)))]
+    assert len(picked) == 3, picked
+    volume = engine.solid_volume(shape)
+    grown = {}
+    for distance in (1, -1):
+        result = call({"action": "EXTRUDE_FACE", "brep": brep, "face": picked[0], "faces": picked, "distance": distance,
+                       "along_normal": True, "join": True, "region": True})
+        grown[distance] = engine.solid_volume(engine.read_shape(result["brep"])) - volume
+    # Top 10x10 + side 3x10 slabs and the round's ring between R2 and R2±1, 10 long.
+    assert math.isclose(grown[1], 130 + math.pi / 4 * 5 * 10, abs_tol=1e-4), grown
+    assert math.isclose(grown[-1], -(130 + math.pi / 4 * 3 * 10), abs_tol=1e-4), grown
+    # Per-face lengths over the round (set in Direction, then Normals): the region grows by the shortest length,
+    # the top face 1 mm more on top of it.
+    top = next(index for index, face in enumerate(engine.shape_faces(shape), 1)
+               if BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane
+               and engine.face_plane(face)[1].IsEqual(gp_Vec(0, 0, 1), 1e-6, 1e-6))
+    stepped = call({"action": "EXTRUDE_FACE", "brep": brep, "face": picked[0], "faces": picked, "distance": 1,
+                    "along_normal": True, "join": True, "region": True,
+                    "face_distances": [2 if index == top else 1 for index in picked]})
+    assert math.isclose(engine.solid_volume(engine.read_shape(stepped["brep"])) - volume, grown[1] + 100,
+                        abs_tol=1e-4)
+    try:
+        call({"action": "EXTRUDE_FACE", "brep": brep, "face": picked[0], "faces": picked, "distance": 1,
+              "along_normal": True, "join": True, "region": True, "taper": 10})
+        raise AssertionError("Taper over a fillet should ask for flat faces")
+    except ValueError as error:
+        assert "flat faces" in str(error), error
+    return f"+{grown[1]:.2f} / {grown[-1]:.2f} mm3"
+
+
 @case("EXTRUDE_FACE on a curved face imprinted on a cylinder: boss outward, pocket inward, new body")
 def _():
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
@@ -1931,6 +2874,49 @@ def _():
     imprint = cut("IMPRINT", {"kind": "POLY", "closed": False, "segments": [[[20, -10, 0], [70, 30, 0]]]})
     assert split == [1, 1] and hole == [1] and imprint == [1], (split, hole, imprint)
     return f"split {split}, hole {hole}, imprint {imprint}"
+
+
+@case("SPLIT_BODY by a plane, a body and an extended surface; imprint keeps one body; surfaces split too")
+def _():
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.Geom import Geom_CylindricalSurface
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.gp import gp_Ax3, gp_Dir, gp_Pln, gp_Pnt
+
+    body = box(20, 10, 10)["brep"]
+
+    def split(tool, mode="SPLIT", brep=body):
+        pieces = call({"action": "SPLIT_BODY", "mode": mode, "brep": brep, "tool": tool})["pieces"]
+        shapes = [engine.read_shape(piece["brep"]) for piece in pieces]
+        if all(piece["solid"] for piece in pieces):
+            return [round(engine.solid_volume(shape), 3) for shape in shapes]
+        return [len(engine.unique_shapes(shape, TopAbs_FACE)) for shape in shapes]
+
+    plane = split({"kind": "PLANE", "plane": [[5, 0, 0], [1, 0, 0]]})
+    assert plane == [500.0, 1500.0], plane
+    imprint = call({"action": "SPLIT_BODY", "mode": "CUT", "brep": body,
+                    "tool": {"kind": "PLANE", "plane": [[5, 0, 0], [1, 0, 0]]}})["pieces"]
+    assert len(imprint) == 1 and len(engine.unique_shapes(engine.read_shape(imprint[0]["brep"]), TopAbs_FACE)) == 10
+    rod = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [4, 30], "start_mm": 0.0,
+                "centered": False})["brep"]
+    tool_body = split({"kind": "SHAPE", "brep": rod, "matrix": [[1, 0, 0, 10], [0, 1, 0, 5], [0, 0, 1, -5]]})
+    assert len(tool_body) == 2 and abs(min(tool_body) - math.pi * 16 * 10) < 1e-3, tool_body
+    small = engine.pack_shape(BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 0, 3, 0, 3).Face())
+    lifted = [[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 4]]
+    try:
+        split({"kind": "SHAPE", "brep": small, "matrix": lifted})
+        raise AssertionError("a surface inside the body split it without Extend")
+    except ValueError:
+        pass
+    extended = split({"kind": "SHAPE", "brep": small, "matrix": lifted, "extend": True})
+    assert extended == [800.0, 1200.0], extended
+    sheet = engine.pack_shape(BRepBuilderAPI_MakeFace(Geom_CylindricalSurface(
+        gp_Ax3(gp_Pnt(10, 5, -20), gp_Dir(0, 1, 0), gp_Dir(1, 0, 0)), 22), 0.3, 0.6, -2, 2, 1e-6).Face())
+    curved = split({"kind": "SHAPE", "brep": sheet, "matrix": IDENTITY, "extend": True})
+    assert len(curved) == 2 and math.isclose(sum(curved), 2000, rel_tol=1e-7), curved
+    surface = split({"kind": "PLANE", "plane": [[29.5, 0, 0], [1, 0, 0]]}, brep=sheet)
+    assert surface == [1, 1], surface
+    return f"plane {plane}, body {tool_body}, extended {extended}, curved {curved}, surface {surface}"
 
 
 @case("PIPE on partly tapered spirals (narrowing and widening) builds up to the clamp limit")
@@ -2207,6 +3193,465 @@ def bridge_surface_edge():
         assert abs(engine._unit(bridge_derivatives(along, 0)[1])[2]) < 1e-9
         out.append(f"x{scale}: across face +Z, along edge flat, {len(result['edges'][0])} pts")
     return "; ".join(out)
+
+
+@case("MIRROR live copy, picked-face plane with offset handle, and MERGE into one seamless solid")
+def _():
+    from OCP.TopAbs import TopAbs_FACE
+
+    body = box(10, 6, 4)   # x 0..10
+    source = {"brep": body["brep"], "matrix": IDENTITY}
+    copy = call({"action": "MIRROR", "source": source, "plane": "YZ", "origin": [0, 0, 0], "mode": "LIVE"})
+    assert abs(solid_volume(copy["brep"]) - 240) < 1e-6
+    handle = copy["offset_handle"]
+    assert handle["direction"] == [1.0, 0.0, 0.0] and abs(handle["point"][1] - 3) < 1e-9, handle
+    # A face picked in the viewport (float32 noise) snaps to the exact side face x = 10, then the offset moves it.
+    picked = call({"action": "MIRROR", "source": source, "plane": "CUSTOM", "origin": [10.0000004, 2, 1],
+                   "normal": [1, 0.0000002, 0], "offset": 1.5, "mode": "LIVE"})
+    assert abs(picked["mirror_plane"][0][0] - 11.5) < 1e-9 and picked["mirror_plane"][1] == [1.0, 0.0, 0.0], picked["mirror_plane"]
+    assert picked["offset_handle"]["value"] == 1.5
+    # MERGE about the touching face: one 20 x 6 x 4 block with 6 faces, no seam.
+    merged = call({"action": "MIRROR", "source": source, "plane": "CUSTOM", "origin": [10, 3, 2],
+                   "normal": [1, 0, 0], "mode": "MERGE"})
+    faces = engine.shape_index(engine.read_shape(merged["brep"]), TopAbs_FACE).Extent()
+    assert faces == 6 and abs(solid_volume(merged["brep"]) - 480) < 1e-6, (faces, solid_volume(merged["brep"]))
+    assert merged["solid"] and "warning" not in merged
+    apart = call({"action": "MIRROR", "source": source, "plane": "YZ", "origin": [-5, 0, 0], "mode": "MERGE"})
+    assert "warning" in apart and abs(solid_volume(apart["brep"]) - 480) < 1e-6
+    # Settings saved before Live Mirror (no mode, no offset) still build a plain copy.
+    old = call({"action": "MIRROR", "source": source, "plane": "XY", "origin": [0, 0, 0]})
+    assert abs(solid_volume(old["brep"]) - 240) < 1e-6
+    return f"merged {faces} faces"
+
+
+@case("Loft from a chain of picked rim edges of an open box to an open curve (Whole Side and Picked Edges), at large size")
+def loft_picked_chain():
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopoDS import TopoDS_Shell
+
+    size = 2000.0
+    faces = list(engine.shape_faces(BRepPrimAPI_MakeBox(size, size, size / 2).Shape()))
+    builder, shell = BRep_Builder(), TopoDS_Shell()
+    builder.MakeShell(shell)
+    for face in faces:
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        if props.CentreOfMass().Z() < size / 2 - 1e-6:   # every face but the top
+            builder.Add(shell, face)
+    brep = engine.pack_shape(shell)
+    rim = {}
+    for index, edge in enumerate(engine.unique_shapes(engine.read_shape(brep), TopAbs_EDGE), 1):
+        curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(edge))
+        a, b = curve.Value(curve.FirstParameter()), curve.Value(curve.LastParameter())
+        if abs(a.Z() - size / 2) < 1e-6 and abs(b.Z() - size / 2) < 1e-6:
+            if abs(a.Y()) < 1e-6 and abs(b.Y()) < 1e-6:
+                rim["front"] = index
+            elif abs(a.X() - size) < 1e-6 and abs(b.X() - size) < 1e-6:
+                rim["right"] = index
+    assert len(rim) == 2, rim
+    curve = line_curve((-0.2 * size, -1.2 * size, size), (2.2 * size, 1.2 * size, size))
+    out = []
+    for chain in (True, False):
+        item = {"brep": brep, "matrix": IDENTITY3, "edge": rim["front"], "edges": [rim["front"], rim["right"]]}
+        if chain:
+            item["chain"] = True   # the whole opening is closed: the open curve takes the picked chain
+        result = call({"action": "LOFT", "sections": [item, curve]})
+        shape = engine.read_shape(result["brep"])
+        faces = len(list(engine.shape_faces(shape)))
+        assert not result["solid"] and faces >= 1, (chain, faces)
+        # The surface spans both picked edges: it reaches the box's far right corner (x = size, y = size).
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+        from OCP.gp import gp_Pnt
+        corner = BRepBuilderAPI_MakeVertex(gp_Pnt(size, size, size / 2)).Vertex()
+        gap = BRepExtrema_DistShapeShape(corner, shape).Value()
+        assert gap < 1e-3, (chain, gap)
+        out.append(f"{'Whole Side' if chain else 'Picked'}: {summary(result)}")
+    return "; ".join(out)
+
+
+@case("CENTER_WIRE moves a far-away curve's origin to the middle of its bounds and keeps its shape")
+def _():
+    far = {"kind": "BSPLINE", "closed": False, "degree": 3, "knots": [0, 1], "multiplicities": [4, 4],
+           "poles": [[9000, 400, 0], [9020, 440, 0], [9060, 440, 0], [9080, 400, 0]]}
+    result = call({"action": "CENTER_WIRE", "profile": far})
+    assert abs(result["offset"][0] - 9040) < 1.0 and abs(result["offset"][1] - 420) < 25, result["offset"]
+    wire = result["profile"]
+    assert wire["kind"] == "WIRE"
+    before = call({"action": "WIRE_PREVIEW", "profile": far})
+    after = call({"action": "WIRE_PREVIEW", "profile": wire})
+    first, last = before["edges"][0][0], before["edges"][0][-1]
+    moved_first, moved_last = after["edges"][0][0], after["edges"][0][-1]
+    for a, b in ((first, moved_first), (last, moved_last)):
+        for axis in range(3):
+            assert abs(a[axis] - b[axis] - result["offset"][axis]) < 1e-6, (a, b, result["offset"])
+    again = call({"action": "CENTER_WIRE", "profile": wire})
+    assert max(abs(v) for v in again["offset"]) < 1e-3, again["offset"]
+
+
+@case("DUPLICATE_CURVES copies picked edges and face outlines as joined, independent curves")
+def duplicate_curves():
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+
+    body = box(12, 10, 5)
+    shape = engine.read_shape(body["brep"])
+    edges = engine.unique_shapes(shape, TopAbs_EDGE)
+
+    def ends(number):
+        edge = engine.shape_cast("Edge")(edges[number - 1])
+        return [BRep_Tool.Pnt_s(vertex) for vertex in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))]
+
+    def corners(wire):
+        """Wire vertices back in body space, rounded."""
+        shape, frame = engine.make_wire(wire["profile"]), wire["frame"]
+        assert engine.is_valid(shape)
+        points = set()
+        for vertex in engine.unique_shapes(shape, TopAbs_VERTEX):
+            p = BRep_Tool.Pnt_s(engine.shape_cast("Vertex")(vertex))
+            local = (p.X(), p.Y(), p.Z())
+            if frame:
+                local = [sum(frame[r][k] * local[k] for k in range(3)) + frame[r][3] for r in range(3)]
+            points.add(tuple(round(value, 6) + 0 for value in local))
+        return points, len(engine.unique_shapes(shape, TopAbs_EDGE))
+
+    faces = list(engine.shape_faces(shape))
+    top = next(n for n, face in enumerate(faces, 1)
+               if all(abs(p.Z() - 5) < 1e-9 for e in engine.unique_shapes(face, TopAbs_EDGE)
+                      for p in ends(engine.shape_index(shape, TopAbs_EDGE).FindIndex(e))))
+    # A face: its closed outline, framed on the face with Z along the outward normal.
+    wires = call({"action": "DUPLICATE_CURVES", "brep": body["brep"], "faces": [top]})["wires"]
+    assert len(wires) == 1 and wires[0]["profile"]["closed"], wires
+    frame = wires[0]["frame"]
+    assert [round(frame[r][2], 9) for r in range(3)] == [0, 0, 1] and [round(frame[r][3], 9) for r in range(3)] == [6, 5, 5], frame
+    points, count = corners(wires[0])
+    assert count == 4 and points == {(0, 0, 5), (12, 0, 5), (0, 10, 5), (12, 10, 5)}, points
+    # Three touching top edges join into one open curve; two separate vertical edges stay two curves.
+    tops = [n for n in range(1, len(edges) + 1) if all(abs(p.Z() - 5) < 1e-9 for p in ends(n))]
+    chain = [tops[0]]
+    while len(chain) < 3:
+        chain.append(next(n for n in tops if n not in chain and any(
+            p.Distance(q) < 1e-9 for p in ends(chain[-1]) for q in ends(n))))
+    wires = call({"action": "DUPLICATE_CURVES", "brep": body["brep"], "edges": [chain[2], chain[0], chain[1]]})["wires"]
+    assert len(wires) == 1 and not wires[0]["profile"]["closed"] and corners(wires[0])[1] == 3, wires
+    risers = [n for n in range(1, len(edges) + 1) if sorted(round(p.Z()) for p in ends(n)) == [0, 5]]
+    apart = [risers[0], next(n for n in risers[1:] if all(p.Distance(q) > 11 for p in ends(risers[0]) for q in ends(n)))]
+    wires = call({"action": "DUPLICATE_CURVES", "brep": body["brep"], "edges": apart})["wires"]
+    assert len(wires) == 2 and all(wire["frame"] is None for wire in wires), wires
+    # Two neighbouring faces: the shared edge is inside, so one closed 6-edge outline (not flat, no frame).
+    side = next(n for n, face in enumerate(faces, 1) if n != top and any(
+        edge.IsSame(other) for edge in engine.unique_shapes(face, TopAbs_EDGE)
+        for other in engine.unique_shapes(faces[top - 1], TopAbs_EDGE)))
+    wires = call({"action": "DUPLICATE_CURVES", "brep": body["brep"], "faces": [top, side]})["wires"]
+    assert len(wires) == 1 and wires[0]["profile"]["closed"] and wires[0]["frame"] is None, wires
+    assert corners(wires[0])[1] == 6
+    # A cylinder's side: its seam is dropped, the two circles come out as closed, flat curves.
+    cylinder = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [4, 6],
+                     "start_mm": 0.0, "centered": False})
+    sides = [n for n, face in enumerate(engine.shape_faces(engine.read_shape(cylinder["brep"])), 1)
+             if len(engine.unique_shapes(face, TopAbs_EDGE)) == 3]
+    wires = call({"action": "DUPLICATE_CURVES", "brep": cylinder["brep"], "faces": sides})["wires"]
+    assert len(wires) == 2 and all(w["profile"]["closed"] and w["frame"] for w in wires), wires
+    # A copied face outline is a working profile: it extrudes along its own Z into a 12 x 10 x 3 solid.
+    outline = call({"action": "DUPLICATE_CURVES", "brep": body["brep"], "faces": [top]})["wires"][0]
+    solid = call({"action": "EXTRUDE", "profile": outline["profile"], "distance": 3, "direction": [0, 0, 1]})
+    assert solid["solid"] and abs(solid_volume(solid["brep"]) - 360) < 1e-6, solid_volume(solid["brep"])
+    # A body whose B-rep carries a location (moved copy, array item): copies land on its edges, not offset twice.
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
+    turn = gp_Trsf()
+    turn.SetRotation(gp_Ax1(gp_Pnt(3, 0, 0), gp_Dir(0, 0, 1)), math.pi / 2)
+    moved = engine.pack_shape(shape.Moved(TopLoc_Location(turn)))
+    wires = call({"action": "DUPLICATE_CURVES", "brep": moved, "faces": [top]})["wires"]
+    assert corners(wires[0])[0] == {(3, -3, 5), (3, 9, 5), (-7, -3, 5), (-7, 9, 5)}, corners(wires[0])[0]
+    try:
+        call({"action": "DUPLICATE_CURVES", "brep": body["brep"]})
+        raise AssertionError("an empty pick must fail")
+    except ValueError:
+        pass
+    return "outlines, chains, cylinder, located body"
+
+
+@case("Move Edge and Move Vertex rebuild the faces around them, Fillet/Chamfer still build, at large size")
+def move_edge_vertex():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_Circle
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+
+    def volume(result):
+        return engine.solid_volume(engine.read_shape(result["brep"]))
+
+    def edges(result):
+        return [engine.shape_cast("Edge")(edge)
+                for edge in engine.unique_shapes(engine.read_shape(result["brep"]), TopAbs_EDGE)]
+
+    def middle(edge):
+        curve = BRepAdaptor_Curve(edge)
+        spot = curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2)
+        return round(spot.X(), 3), round(spot.Y(), 3), round(spot.Z(), 3)
+
+    def move(result, offset, edges=(), vertices=()):
+        return call({"action": "MOVE_TOPOLOGY", "brep": result["brep"], "edges": list(edges),
+                     "vertices": list(vertices), "offset": list(offset)})
+
+    def refused(result, offset, edges=(), vertices=(), words=""):
+        try:
+            move(result, offset, edges, vertices)
+        except ValueError as error:
+            assert words in str(error), error
+            return
+        raise AssertionError("the move must be refused")
+
+    for scale in (1, 100):
+        body = box(12 * scale, 10 * scale, 5 * scale)
+        front_top = next(n for n, edge in enumerate(edges(body), 1) if middle(edge) == (6 * scale, 0, 5 * scale))
+        # The front top edge up: the front stays flat (taller), the top tilts into one plane, 600 + 180.
+        lifted = move(body, (0, 0, 3 * scale), edges=[front_top])
+        assert lifted["solid"] and abs(volume(lifted) - 780 * scale ** 3) < 1e-6 * scale ** 3, volume(lifted)
+        assert lifted["moved_edges"] and len(lifted["moved_vertices"]) == 2, lifted
+        # Out over the front: the sides stay flat.
+        out = move(body, (0, -3 * scale, 0), edges=[front_top])
+        assert abs(volume(out) - 690 * scale ** 3) < 1e-6 * scale ** 3, volume(out)
+        # One corner up: the top becomes a twisted (ruled) face, +1/4 of the lift over the top's area.
+        corner = move(body, (0, 0, 2 * scale), vertices=[1])
+        assert abs(volume(corner) - 660 * scale ** 3) < 1e-6 * scale ** 3, volume(corner)
+        # Through the body: the top would turn over.
+        refused(body, (0, 0, -6 * scale), edges=[front_top], words="inside out")
+        refused(body, (0, 12 * scale, 0), edges=[front_top], words="inside out")
+        # Fillet and Chamfer build on the moved edge and on every edge beside it.
+        for kind in ("FILLET", "CHAMFER"):
+            for edge in range(1, len(edges(lifted)) + 1):
+                made = call({"action": kind, "brep": lifted["brep"], "edge": edge, "edges": [edge],
+                             "distance": 0.8 * scale, "profile": "ROUND"})
+                assert made["solid"], (kind, edge)
+
+    # A cylinder's top circle moved aside: an oblique cylinder of the same volume; up: taller.
+    cylinder = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [4, 6],
+                     "start_mm": 0.0, "centered": False})
+    top = next(n for n, edge in enumerate(edges(cylinder), 1)
+               if BRepAdaptor_Curve(edge).GetType() == GeomAbs_Circle and middle(edge)[2] == 6)
+    leaning = move(cylinder, (2, 0, 0), edges=[top])
+    assert abs(volume(leaning) - math.pi * 16 * 6) < 1e-6, volume(leaning)
+    assert abs(volume(move(cylinder, (0, 0, 2), edges=[top])) - math.pi * 16 * 8) < 1e-6
+    refused(cylinder, (0, 0, -7), edges=[top], words="inside out")
+
+    # A rounded corner (an arc on the top) lifted: the top bends into a Coons patch that holds its edges
+    # exactly, the fillet face becomes ruled, and Fillet/Chamfer still build on the arc and its neighbours.
+    body = box()
+    vertical = next(n for n, edge in enumerate(edges(body), 1) if middle(edge) == (0, 0, 2.5))
+    rounded = call({"action": "FILLET", "brep": body["brep"], "edge": vertical, "edges": [vertical],
+                    "distance": 3.0, "profile": "ROUND"})
+    arc = next(n for n, edge in enumerate(edges(rounded), 1)
+               if BRepAdaptor_Curve(edge).GetType() == GeomAbs_Circle and middle(edge)[2] == 5)
+    bent = move(rounded, (0, 0, 2), edges=[arc])
+    shape = engine.read_shape(bent["brep"])
+    assert len(engine.unique_shapes(shape, TopAbs_FACE)) == 7
+    from OCP.BRep import BRep_Tool
+    assert max(BRep_Tool.Tolerance_s(edge) for edge in edges(bent)) < 1e-5, "loose edges on the bent face"
+    moved_arc = bent["moved_edges"][0]
+    for kind in ("FILLET", "CHAMFER"):
+        made = call({"action": kind, "brep": bent["brep"], "edge": moved_arc, "edges": [moved_arc],
+                     "distance": 1.0, "profile": "ROUND"})
+        assert made["solid"]
+        # Every edge but the two where the fillet face runs smoothly into the sides (never blendable).
+        smooth = 0
+        for edge in range(1, len(edges(bent)) + 1):
+            try:
+                call({"action": kind, "brep": bent["brep"], "edge": edge, "edges": [edge],
+                      "distance": 0.5, "profile": "ROUND"})
+            except ValueError:
+                smooth += 1
+        assert smooth == 2, (kind, smooth)
+
+    # A vertex picked by number moves with its saved position when the numbering changed upstream.
+    shifted = call({"action": "MOVE_TOPOLOGY", "brep": body["brep"], "vertices": [99],
+                    "vertex_points": [[0, 0, 0]], "offset": [0, 0, -1]})
+    assert abs(volume(shifted) - 630) < 1e-6, volume(shifted)
+    return "edges, vertices, cylinder, bent top, blends"
+
+
+@case("REBUILD_CURVE gives fit points or fitted control points for any curve")
+def rebuild_curve_points():
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+    bend = {"kind": "BEZIER", "closed": False, "segments": [[[0, 0, 0], [10, 0, 0], [20, 10, 0], [30, 30, 5]]]}
+    fit = call({"action": "REBUILD_CURVE", "profile": bend, "count": 7, "mode": "FIT"})
+    assert len(fit["points"]) == 7 and not fit["closed"]
+    assert fit["points"][0] == [0, 0, 0] and [round(v, 9) for v in fit["points"][-1]] == [30, 30, 5], fit["points"]
+    control = call({"action": "REBUILD_CURVE", "profile": bend, "count": 12, "mode": "CONTROL"})
+    assert len(control["points"]) == 12 and control["degree"] == 3 and control["deviation"] < 0.01, control["deviation"]
+    circle = call({"action": "REBUILD_CURVE", "profile": {"kind": "CIRCLE", "closed": True, "radius": 10},
+                   "count": 12, "mode": "CONTROL"})
+    assert circle["closed"] and len(circle["points"]) == 12 and circle["deviation"] < 0.01, circle["deviation"]
+    # A face outline copied from a body (a WIRE of four lines) becomes editable points around it.
+    box_shape = engine.pack_shape(BRepPrimAPI_MakeBox(20, 10, 5).Shape())
+    outline = call({"action": "DUPLICATE_CURVES", "brep": box_shape, "faces": [1]})["wires"][0]["profile"]
+    loop = call({"action": "REBUILD_CURVE", "profile": outline, "count": 6, "mode": "FIT"})
+    assert loop["closed"] and len(loop["points"]) == 6
+    for mode, count in (("FIT", 1), ("CONTROL", 600)):
+        try:
+            call({"action": "REBUILD_CURVE", "profile": bend, "count": count, "mode": mode})
+            raise AssertionError(f"{count} points must fail")
+        except ValueError:
+            pass
+    return f"control dev {control['deviation']:.4f}, circle {circle['deviation']:.4f}"
+
+
+def _loop_faces(brep):
+    return len(list(engine.shape_faces(engine.read_shape(brep))))
+
+
+def _ring_edge(brep, faces):
+    """The first edge whose loop crosses `faces` faces and closes."""
+    from OCP.TopAbs import TopAbs_EDGE
+
+    count = engine.shape_index(engine.read_shape(brep), TopAbs_EDGE).Extent()
+    for edge in range(1, count + 1):
+        try:
+            ring = call({"action": "LOOP_PREVIEW", "brep": brep, "edge": edge, "rows": 5})
+        except ValueError:
+            continue
+        if ring["faces"] == faces and ring["closed"]:
+            return edge, ring
+    raise AssertionError(f"no closed loop over {faces} faces")
+
+
+@case("Loop split (Ctrl+R) runs round a filleted box, at large size")
+def loop_split_filleted_box():
+    scale = 100
+    box_ = call({"action": "PRIMITIVE", "primitive": "BOX", "dimensions": [12 * scale, 10 * scale, 5 * scale],
+                 "start_mm": 0.0, "centered": False})
+    filleted = call({"action": "FILLET", "brep": box_["brep"], "edge": 1, "distance": 2.0 * scale})
+    before = _loop_faces(filleted["brep"])
+    edge, ring = _ring_edge(filleted["brep"], 5)   # round the fillet and the four flat faces it joins
+    assert len(ring["rows"]) == 5 and len(ring["rows"][0]) == 5, ring
+    assert any(len(line) == engine.LOOP_PREVIEW_POINTS for line in ring["rows"][0]), "fillet cut not sampled"
+    assert len(ring["row_faces"][0]) == 5 and edge in ring["edges"] and len(ring["edges"]) == 5, ring["edges"]
+    one = call({"action": "SPLIT_FACE", "brep": filleted["brep"], "loop": True, "edge": edge, "fractions": [0.3]})
+    assert one["solid"] and _loop_faces(one["brep"]) == before + 5
+    three = call({"action": "SPLIT_FACE", "brep": filleted["brep"], "loop": True, "edge": edge,
+                  "fractions": [0.25, 0.5, 0.75]})
+    assert three["solid"] and _loop_faces(three["brep"]) == before + 15
+    # The fillet is split into two cylinder faces (an exact arc cut, not a B-spline patch).
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    shape = engine.read_shape(one["brep"])
+    cylinders = [face for face in engine.shape_faces(shape) if BRepAdaptor_Surface(face).GetType() == GeomAbs_Cylinder]
+    assert len(cylinders) == 2, len(cylinders)
+    for bad in ([0.0], [1.0]):
+        try:
+            call({"action": "SPLIT_FACE", "brep": filleted["brep"], "loop": True, "edge": edge, "fractions": bad})
+            raise AssertionError("a loop on a corner must fail")
+        except ValueError:
+            pass
+    return f"edge {edge}, {before} -> {_loop_faces(three['brep'])} faces"
+
+
+@case("Loop split limited to selected faces")
+def loop_split_selected_faces():
+    filleted = call({"action": "FILLET", "brep": box()["brep"], "edge": 1, "distance": 2.0})
+    before = _loop_faces(filleted["brep"])
+    edge, _ = _ring_edge(filleted["brep"], 5)
+    shape = engine.read_shape(filleted["brep"])
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    adjacency = engine.collection_type("shape_adjacency")()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, adjacency)
+    faces = list(engine.shape_faces(shape))
+    hovered = engine.shape_index(shape, TopAbs_EDGE).FindKey(edge)
+    touching = sorted({next(n for n, face in enumerate(faces, 1) if face.IsSame(item))
+                       for item in adjacency.FindFromKey(hovered)})
+    limited = call({"action": "SPLIT_FACE", "brep": filleted["brep"], "loop": True, "edge": edge,
+                    "fractions": [0.5], "faces": touching})
+    assert _loop_faces(limited["brep"]) == before + len(touching) == before + 2, touching
+    preview = call({"action": "LOOP_PREVIEW", "brep": filleted["brep"], "edge": edge, "faces": touching[:1]})
+    assert preview["faces"] == 1 and not preview["closed"]
+    return f"faces {touching}"
+
+
+@case("Loop split runs on past an earlier cut that ends at its edge (T-junction)")
+def loop_split_t_junction():
+    from OCP.TopAbs import TopAbs_EDGE
+    plain = box()["brep"]
+    # Split one face only (Selected Faces): its cut ends on the neighbouring faces' edges.
+    first = call({"action": "SPLIT_FACE", "brep": plain, "loop": True, "edge": 1, "fractions": [0.5], "faces": [1]})
+    base = _loop_faces(first["brep"])
+    assert base == 7, base
+    best = 0
+    count = engine.shape_index(engine.read_shape(first["brep"]), TopAbs_EDGE).Extent()
+    for edge in range(1, count + 1):
+        try:
+            result = call({"action": "SPLIT_FACE", "brep": first["brep"], "loop": True, "edge": edge,
+                           "fractions": [0.3]})
+        except ValueError:
+            continue
+        best = max(best, _loop_faces(result["brep"]) - base)
+    # A loop across the split face's halves goes on round all four faces of its ring.
+    assert best >= 4, best
+    return f"best loop splits {best} faces"
+
+
+@case("Loop split round a cylinder crosses its seam")
+def loop_split_cylinder():
+    cylinder = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [5, 10], "start_mm": 0.0})
+    before = _loop_faces(cylinder["brep"])
+    for edge in (1, 2, 3):   # rim circles and the seam all give the ring round the side
+        result = call({"action": "SPLIT_FACE", "brep": cylinder["brep"], "loop": True, "edge": edge,
+                       "fractions": [0.4]})
+        assert result["solid"] and _loop_faces(result["brep"]) == before + 1
+    return f"{before} -> {before + 1} faces"
+
+
+@case("Split Face along the surface between two boundary points")
+def split_face_on_surface():
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    filleted = call({"action": "FILLET", "brep": box()["brep"], "edge": 1, "distance": 2.0})
+    faces = list(engine.shape_faces(engine.read_shape(filleted["brep"])))
+    face = next(n for n, item in enumerate(faces, 1) if BRepAdaptor_Surface(item).GetType() == GeomAbs_Cylinder)
+    # The fillet runs up the box edge at x = y = 0 between the lines (0, 2, z) and (2, 0, z): a slanted cut.
+    result = call({"action": "SPLIT_FACE", "brep": filleted["brep"], "face": face, "surface": True,
+                   "endpoints": [[0, [0, 2, 0.5]], [0, [2, 0, 4.5]]]})
+    assert result["solid"] and _loop_faces(result["brep"]) == len(faces) + 1
+    return f"face {face} split"
+
+
+@case("Diagnostics curvature map: convex fillet and sphere positive, planes zero")
+def diagnostics_curvature():
+    filleted = call({"action": "FILLET", "brep": box()["brep"], "edge": 1, "distance": 2.0})
+    result = call({"action": "PREVIEW", "brep": filleted["brep"], "curvature": True})
+    rows = result["surface_curvatures"]
+    assert len(rows) == len(result["surface_types"])
+    by_type = {}
+    for kind, face in zip(result["surface_types"], rows):
+        by_type.setdefault(kind, []).extend(face)
+    assert all(k1 == 0 and k2 == 0 for _, k1, k2 in by_type["Plane"])
+    assert all(abs(k1) < 1e-6 and abs(k2 - 0.5) < 1e-4 for _, k1, k2 in by_type["Cylinder"]), "fillet r2 -> +0.5"
+    covered = {vertex for face in rows for vertex, _, _ in face}
+    assert covered == set(range(len(result["vertices"])))
+    plain = call({"action": "PREVIEW", "brep": filleted["brep"]})
+    assert "surface_curvatures" not in plain and plain["vertices"] == result["vertices"]
+    sphere = engine.preview(engine.read_shape(call({"action": "PRIMITIVE", "primitive": "SPHERE", "dimensions": [10],
+                                                  "start_mm": 0.0})["brep"]), 0.05, 0.25, curvature=True)
+    values = [k for face in sphere["surface_curvatures"] for _, *pair in face for k in pair]
+    assert all(abs(k - 0.1) < 1e-4 for k in values), "sphere r10 -> +0.1 everywhere, poles included"
+    return f"{len(covered)} vertices"
+
+
+@case("Diagnostics zebra mesh is denser and flagged")
+def diagnostics_zebra_mesh():
+    filleted = call({"action": "FILLET", "brep": box()["brep"], "edge": 1, "distance": 2.0})
+    plain = call({"action": "PREVIEW", "brep": filleted["brep"]})
+    dense = call({"action": "PREVIEW", "brep": filleted["brep"], "analysis_mesh": True})
+    assert dense.get("analysis_mesh") and "analysis_mesh" not in plain
+    assert len(dense["triangles"]) > 2 * len(plain["triangles"])
+    return f"{len(plain['triangles'])} -> {len(dense['triangles'])} triangles"
 
 
 print("\n===== ENGINE RESULTS")

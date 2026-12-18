@@ -104,7 +104,7 @@ def make_box_and_invoke():
         view.view_distance = 0.09
         sel = bpy.context.window_manager.cad_workbench_selection
         sel.body, sel.kind, sel.index, sel.face_set = box, "FACE", 6, ""
-        assert bpy.ops.cad_workbench.offset_curve('INVOKE_DEFAULT') == {"RUNNING_MODAL"}
+        assert bpy.ops.cad_workbench.offset_curve('INVOKE_DEFAULT', distance=-5) == {"RUNNING_MODAL"}
     log("PASS", "invoke Offset on top face")
     return 1.0
 

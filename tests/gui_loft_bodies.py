@@ -140,6 +140,10 @@ def bodies():
         found = [(o.name, f) for o, f in module("surfaces").selection(bpy.context, "LOFT")]
         log("PASS" if sum(name == big.name and f < 0 for name, f in found) == 1 else "FAIL",
             "two edges picked on one body make one Loft section", found)
+        section = next(f for name, f in found if name == big.name)
+        chain = module("surfaces").picked_edges(bpy.context, big, section)
+        log("PASS" if sorted(chain) == sorted((picks[0][1], extra)) else "FAIL",
+            "the section keeps both picked edges for a Picked Edges chain", chain)
         cad.select_edges(bpy.context, selection, big, model, extra, Vector(model.edges[extra - 1][0]),
                          Vector((0, 0, 1)), True, False)
         curve.select_set(True)
@@ -248,7 +252,7 @@ def network():
     ok = result == {"RUNNING_MODAL"} and all(roles.get(n) for n in state["guides"]) and not roles.get(middle.name)
     log("PASS" if ok else "FAIL", "curves across the sections become guides by themselves", (result, roles))
     rows = labels(p) if p else []
-    log("PASS" if "Whole Side" in rows and "One Edge" in rows else "FAIL", "Loft panel offers Whole Side / One Edge", rows)
+    log("PASS" if "Whole Side" in rows and "Picked Edges" in rows else "FAIL", "Loft panel offers Whole Side / Picked Edges", rows)
     return 0.5
 
 

@@ -178,7 +178,7 @@ def snap_toggles():
     from types import SimpleNamespace
     tools = bpy.context.scene.tool_settings
     editor, curves = module("sketch_editor"), module("curves")
-    defaults = bool(bpy.context.scene.get(editor.SNAP_DEFAULTS_KEY))
+    defaults = module("snap_state").SAVED_KEY in bpy.context.scene   # the CAD workspace saved the user's snapping
     tools.use_snap, tools.snap_elements = True, {"GRID", "VERTEX", "EDGE", "EDGE_MIDPOINT", "FACE"}
     window, area, region = view3d()
     with bpy.context.temp_override(window=window, area=area, region=region):

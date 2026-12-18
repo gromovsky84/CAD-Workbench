@@ -15,6 +15,7 @@ from mathutils import Vector
 
 from . import ADDON_ID, BOOLEANS, PRIMITIVES, PRIMITIVE_ICONS, WORKSPACE_KEY, release_engine, warm_engine
 from . import arrays, bridge, cad_interaction, curve_cut, curves, direct_features, face_tools, sketch_editor, surface_edit, surfaces
+from . import snap_state
 
 
 _subscriptions = object()
@@ -141,9 +142,15 @@ class CADWORKBENCH_MT_curves(bpy.types.Menu):
             commands.append(MenuCommand("Edit Spiral", "cad_workbench.spiral", "FORCE_VORTEX", {"target": active.name}))
         commands.extend((None, MenuCommand("Trim (T)", "cad_workbench.trim_curve", "SCULPTMODE_HLT")))
         commands.append(MenuCommand("Join Curves", "cad_workbench.join_curves", "AUTOMERGE_ON"))
+        commands.append(MenuCommand("Edges to Curves", "cad_workbench.edges_to_curves", "OUTLINER_OB_CURVE",
+                                    enabled=bool(curves.edge_copy_sources(context))))
         commands.append(MenuCommand("Bridge Curve", "cad_workbench.bridge_curve", "IPO_BEZIER",
                                     enabled=bridge.available(context)))
         commands.append(MenuCommand("Split Curve", "cad_workbench.split_curve", "HANDLE_ALIGNED"))
+        commands.append(MenuCommand("Center Origin", "cad_workbench.center_curve_origin", "PIVOT_BOUNDBOX",
+                                    enabled=bpy.ops.cad_workbench.center_curve_origin.poll()))
+        commands.append(MenuCommand("Rebuild Curve", "cad_workbench.rebuild_points", "MOD_CURVE",
+                                    enabled=bpy.ops.cad_workbench.rebuild_points.poll()))
         if curves.is_editable_spline(context.active_object):
             commands.append(MenuCommand("Spline Type", "cad_workbench.spline_type", "CURVE_BEZCURVE"))
         commands.append(MenuCommand("Bevel Corner (Ctrl+B)", "cad_workbench.bevel_corner", "MOD_BEVEL",
@@ -191,17 +198,24 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
         if current == "EDIT_FILLET":
             commands[0] = MenuCommand("Resize Fillet", "cad_workbench.direct_feature", "MOD_BEVEL",
                                       properties={"kind": "FILLET", "edit_selected": True})
-        face = face_tools.selected_face(context)
         planar = face_tools.selected_face(context, multiple=True)
         commands.extend((
             MenuCommand("Chamfer Edge", "cad_workbench.chamfer", "MOD_SOLIDIFY", enabled=current == "FILLET"),
+            MenuCommand("Move Edges / Vertices (G)", "cad_workbench.move_topology", "EDGESEL",
+                        enabled=bpy.ops.cad_workbench.move_topology.poll()),
             MenuCommand("Extrude Face (E)", "cad_workbench.drag_extrusion", "EMPTY_ARROWS",
                         {"solid_face": True}, bool(planar and curves.REGION_KEY not in planar[0])),
-            MenuCommand("Split Face", "cad_workbench.split_face", "SCULPTMODE_HLT", enabled=face is not None),
-            MenuCommand("Cut by Curve", "cad_workbench.cut_by_curve", "SCULPTMODE_HLT",
+            MenuCommand("Split Face", "cad_workbench.split_face", "SCULPTMODE_HLT",
+                        enabled=face_tools.CADWORKBENCH_OT_split_face.poll(context)),
+            MenuCommand("Loop Split (Ctrl+R)", "cad_workbench.loop_split", "MOD_EDGESPLIT",
+                        enabled=face_tools.CADWORKBENCH_OT_loop_split.poll(context)),
+            MenuCommand("Cut / Split Body", "cad_workbench.cut_by_curve", "SCULPTMODE_HLT",
                         enabled=curve_cut.selection(context) is not None),
             MenuCommand("Remove Face (Shift+X)", "cad_workbench.remove_face", "TRASH",
                         enabled=face_tools.CADWORKBENCH_OT_remove_face.poll(context)),
+            MenuCommand("Shell", "cad_workbench.shell", "MOD_SOLIDIFY", enabled=bpy.ops.cad_workbench.shell.poll()),
+            MenuCommand("Edges to Curves", "cad_workbench.edges_to_curves", "OUTLINER_OB_CURVE",
+                        enabled=bool(curves.edge_copy_sources(context))),
             MenuCommand("Edit Surface", "cad_workbench.edit_surface", "SURFACE_DATA",
                         enabled=surface_edit.selected_face(context) is not None),
         ))
@@ -235,8 +249,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
         commands.extend((None, MenuCommand("Array Along Curve", "cad_workbench.array", "CURVES",
                                           properties={"kind": "CURVE"},
                                           enabled=arrays.selected_inputs(context, "CURVE")[0] is not None),
-                         MenuCommand("Array on Surface", "cad_workbench.pick_array_face", "MOD_ARRAY"),
-                         MenuCommand("Radial Array", "cad_workbench.pick_radial_center", "MOD_ARRAY",
+                         MenuCommand("Array on Surface", "cad_workbench.pick_array_face", "SURFACE_NSURFACE"),
+                         MenuCommand("Radial Array", "cad_workbench.pick_radial_center", "MESH_CIRCLE",
                                      enabled=bpy.ops.cad_workbench.pick_radial_center.poll()),
                          MenuCommand("Rectangular Array", "cad_workbench.array", "MOD_ARRAY",
                                      {"kind": "RECTANGULAR"}, arrays.spatial_inputs(context, "RECTANGULAR")[0] is not None)))
@@ -326,6 +340,16 @@ class CADWORKBENCH_OT_view_mode(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _smooth_seams_changed(scene, context):
+    from . import viewport
+
+    viewport.set_smooth_seams(scene.cad_workbench_smooth_seams)
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
 class CADWORKBENCH_MT_display(bpy.types.Menu):
     bl_label = "Display"
 
@@ -337,6 +361,12 @@ class CADWORKBENCH_MT_display(bpy.types.Menu):
                 MenuCommand("Show CAD Edges", "wm.context_toggle",
                             "CHECKBOX_HLT" if context.scene.cad_workbench_show_edges else "CHECKBOX_DEHLT",
                             {"data_path": "scene.cad_workbench_show_edges"}, current != "WIRE"),
+                MenuCommand("Show Hidden Curves", "wm.context_toggle",
+                            "CHECKBOX_HLT" if context.scene.cad_workbench_show_hidden_curves else "CHECKBOX_DEHLT",
+                            {"data_path": "scene.cad_workbench_show_hidden_curves"}, current != "WIRE"),
+                MenuCommand("Smooth G1 Seams", "wm.context_toggle",
+                            "CHECKBOX_HLT" if context.scene.cad_workbench_smooth_seams else "CHECKBOX_DEHLT",
+                            {"data_path": "scene.cad_workbench_smooth_seams"}, current != "WIRE"),
                 MenuCommand("Show Engine Mesh", "wm.context_toggle",
                             "CHECKBOX_HLT" if context.scene.cad_workbench_show_mesh else "CHECKBOX_DEHLT",
                             {"data_path": "scene.cad_workbench_show_mesh"})]
@@ -385,6 +415,13 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
             if sketch_editor.selected_workplane(context):
                 commands.append(MenuCommand("Sketch on Face", "cad_workbench.edit_sketch", "FACESEL", {"on_face": True}))
             commands.append(MenuCommand("Mirror", "cad_workbench.mirror", "MOD_MIRROR"))
+            from . import mirror
+
+            if mirror.MIRROR_KEY in obj and mirror.settings_of(obj)["mode"] != "MERGE":
+                commands.append(MenuCommand("Mirror Settings", "cad_workbench.mirror", "MOD_MIRROR",
+                                            {"target": obj.name}))
+                commands.append(MenuCommand("Apply Mirror", "cad_workbench.mirror_apply", "CHECKMARK",
+                                            {"target": obj.name}))
             if len([item for item in context.selected_objects if cad_interaction.is_body(item)]) == 2:
                 commands.extend(command for command in CADWORKBENCH_MT_modify.commands(context)
                                 if command and command.operator == "cad_workbench.boolean")
@@ -660,6 +697,26 @@ def arc_path(x, y, rx, ry, start=0, end=2 * pi):
                   y + ry * sin(start + (end - start) * step / 16)) for step in range(17))
 
 
+def radial_dots(count=8, radius=5.6, dot=1.7):
+    """Radial Array: copies as short dots spaced evenly round a circle."""
+    return tuple(((8 + radius * cos(a) + dot / 2 * sin(a), 8 + radius * sin(a) - dot / 2 * cos(a)),
+                  (8 + radius * cos(a) - dot / 2 * sin(a), 8 + radius * sin(a) + dot / 2 * cos(a)))
+                 for a in (2 * pi * index / count + pi / 8 for index in range(count)))
+
+
+def sheet_point(u, v):
+    """A bent sheet (two wavy sides) for Array on Surface, u along the wave, v across it."""
+    x = 1 + 11 * u + 3 * v
+    return x, 2.5 + 11 * v + 2 * sin(pi * (2 * u - 0.5)) * (1 - 0.4 * v)
+
+
+def surface_dots(dot=0.06):
+    """Array on Surface: the bent sheet's outline and dots lying on it along its curve."""
+    outline = (*(sheet_point(step / 12, 0) for step in range(13)), *(sheet_point(1 - step / 12, 1) for step in range(13)))
+    return ((*outline, outline[0]),
+            *((sheet_point(u - dot, v), sheet_point(u + dot, v)) for v in (0.33, 0.67) for u in (0.25, 0.5, 0.75)))
+
+
 TRIM_GLYPH = (
     arc_path(4, 3, 2.5, 2.5), arc_path(12, 3, 2.5, 2.5),
     ((5.5, 5), (14, 15)), ((10.5, 5), (2, 15)),
@@ -695,6 +752,9 @@ COMMAND_GLYPHS = {
     "FORCE_VORTEX": (tuple((8 + 6 * cos(pi * step / 9), 2 + step / 3 + 1.8 * sin(pi * step / 9))
                            for step in range(37)),),
     "SCULPTMODE_HLT": TRIM_GLYPH,
+    # Loop Split: a box with a loop running round its faces.
+    "MOD_EDGESPLIT": (((1, 4), (11, 4), (11, 14), (1, 14), (1, 4)), ((11, 4), (15, 7), (15, 16), (11, 14)),
+                      ((1, 14), (5, 16), (15, 16)), ((6, 4), (6, 14), (10, 16)), ((11, 9), (15, 11.5))),
     "CHECKMARK": (((2, 8), (6, 3), (14, 13)),),
     "CHECKBOX_DEHLT": (((2, 2), (14, 2), (14, 14), (2, 14), (2, 2)),),
     "CHECKBOX_HLT": (((2, 2), (14, 2), (14, 14), (2, 14), (2, 2)), ((4, 8), (7, 5), (12, 11))),
@@ -718,6 +778,8 @@ COMMAND_GLYPHS = {
     "CURVES": (((2, 3), (5, 8), (10, 8), (14, 13)), ((1, 1), (3, 1)), ((8, 6), (10, 6)), ((13, 15), (15, 15))),
     "MOD_ARRAY": (((2, 2), (5, 2)), ((10, 2), (13, 2)), ((2, 8), (5, 8)), ((10, 8), (13, 8)),
                   ((2, 14), (5, 14)), ((10, 14), (13, 14))),
+    "MESH_CIRCLE": radial_dots(),          # Radial Array
+    "SURFACE_NSURFACE": surface_dots(),    # Array on Surface
     "FILE_REFRESH": (arc_path(8, 8, 6, 6, 0, 1.8 * pi), ((12, 1), (14, 5), (10, 5))),
     "IMPORT": (((8, 15), (8, 5)), ((4, 9), (8, 5), (12, 9)), ((2, 6), (2, 2), (14, 2), (14, 6))),
     "EXPORT": (((8, 5), (8, 15)), ((4, 11), (8, 15), (12, 11)), ((2, 6), (2, 2), (14, 2), (14, 6))),
@@ -883,9 +945,9 @@ def run_menu_command(context, command):
         return
     _open_menus.pop(context.region.as_pointer(), None)
     undo = command.operator in {"cad_workbench.patch", "cad_workbench.remove_face", "cad_workbench.edit_surface",
-                                "cad_workbench.join_curves", "cad_workbench.spline_type", "cad_workbench.scale_curve_points",
+                                "cad_workbench.join_curves", "cad_workbench.edges_to_curves", "cad_workbench.rebuild_points", "cad_workbench.center_curve_origin", "cad_workbench.spline_type", "cad_workbench.scale_curve_points",
                                 "cad_workbench.revolve", "cad_workbench.spiral", "cad_workbench.extrude_curve",
-                                "cad_workbench.offset_curve", "cad_workbench.thicken", "cad_workbench.pipe",
+                                "cad_workbench.offset_curve", "cad_workbench.thicken", "cad_workbench.shell", "cad_workbench.pipe",
                                 "cad_workbench.bridge_curve"}
     command.action()("INVOKE_DEFAULT", undo, **command.properties)
 
@@ -1302,6 +1364,7 @@ def update_active_workspaces():
     for state, live in ((_active_tools, active_areas), (_hovered, active_regions), (_open_menus, active_regions)):
         for key in state.keys() - live:
             del state[key]
+    snap_state.sync()
     sync_engine()
 
 
@@ -1310,6 +1373,7 @@ def subscribe():
     bpy.msgbus.subscribe_rna(
         key=(bpy.types.Window, "workspace"), owner=_subscriptions, args=(), notify=update_active_workspaces,
     )
+    bpy.msgbus.subscribe_rna(key=(bpy.types.Window, "scene"), owner=_subscriptions, args=(), notify=snap_state.sync)
 
 
 @persistent
@@ -1321,7 +1385,6 @@ def on_load(_):
     _context_pies.clear()
     subscribe()
     update_active_workspaces()
-    sketch_editor.snap_defaults(bpy.data.scenes)
 
 
 @persistent
@@ -1337,6 +1400,7 @@ def redraw_outliners_after_undo(_scene):
     manager = bpy.context.window_manager
     if manager is None:
         return
+    snap_state.sync()   # undo may return the scene to before CAD saved the user's snapping
     for window in manager.windows:
         if window.workspace.get(WORKSPACE_KEY):
             for area in window.screen.areas:
@@ -1360,6 +1424,16 @@ def register():
         name="Show CAD Edges", default=True,
         description="Show CAD edge lines in shaded views. Selected elements remain highlighted",
     )
+    bpy.types.Scene.cad_workbench_smooth_seams = BoolProperty(
+        name="Smooth G1 Seams", default=False, update=_smooth_seams_changed,
+        description=("Blend the shading across smooth seams between faces, so a G1 join shows no crisp highlight "
+                     "line. Turn off to inspect the real surface (zebra, curvature)"),
+    )
+    bpy.types.Scene.cad_workbench_show_hidden_curves = BoolProperty(
+        name="Show Hidden Curves", default=True,
+        description=("Draw sketch curves faintly through the bodies: a curve lying on a face or hidden behind "
+                     "a body stays visible"),
+    )
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     if not bpy.app.background:
@@ -1377,6 +1451,7 @@ def register():
             )
             object_shortcuts, view_shortcuts = [], []
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_body", "G", "PRESS", head=True))
+            object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_topology", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_vertex", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_curve_point", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.scale_curve_points", "S", "PRESS", head=True))
@@ -1406,6 +1481,11 @@ def register():
             )
             remove_face.properties.shortcut = True
             object_shortcuts.append(remove_face)
+            loop_split = object_mode.keymap_items.new(
+                "cad_workbench.loop_split", "R", "PRESS", ctrl=True, head=True,
+            )
+            loop_split.properties.shortcut = True
+            object_shortcuts.append(loop_split)
             view_shortcuts.append(keymap.keymap_items.new(
                 "cad_workbench.copy_bodies", "C", "PRESS", ctrl=True, head=True,
             ))
@@ -1439,6 +1519,8 @@ def register():
 def unregister():
     global _dock_draw_handle, _dock_keymap, _context_keymap, _box_keymap
     del bpy.types.Scene.cad_workbench_show_edges
+    del bpy.types.Scene.cad_workbench_show_hidden_curves
+    del bpy.types.Scene.cad_workbench_smooth_seams
     if not bpy.app.background:
         bpy.types.VIEW3D_HT_tool_header.remove(draw_tool_header)
         if _dock_keymap is not None:

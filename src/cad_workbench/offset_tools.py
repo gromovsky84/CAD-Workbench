@@ -17,8 +17,9 @@ MODES = (
     ("CURVE", "Curve", "Create a separate offset curve in the same plane"),
     # Kept for history steps saved before In Face was merged into Along Body; not offered in the UI.
     ("FACE", "In Face", "Inset a closed boundary to divide a planar face"),
-    ("SECTION", "Along Body", "Negative distance divides the solid's faces at a shifted section; "
-                              "positive distance insets the boundary inside its planar face"),
+    ("SECTION", "Along Body", "Draw the offset onto the body: it runs over the faces on one side of the "
+                              "selected edges (the sign picks the side) and flows across edges onto the next "
+                              "flat faces"),
 )
 CORNERS = (("ROUND", "Round", "Connect offset segments with arcs"),
            ("SHARP", "Sharp", "Extend offset segments until they meet"))
@@ -71,6 +72,9 @@ def feature_request(context, source, config, pending=None, section=None):
     return request
 
 
+ZERO_PROBE = .01   # mm: the preview distance of an Offset Curve that still shows zero
+
+
 class OffsetDialog:
     def start_controls(self, context, source, target):
         """Viewport panel + manipulator when a 3D view is available; returns None otherwise."""
@@ -105,14 +109,25 @@ class OffsetDialog:
         if preview := getattr(self, "preview", None):
             try:
                 source, target, config = self.parameters(context)
+                request = feature_request(context, source, config, section=self.section_object(target, config))
+                if self.starts_at_zero(config):
+                    # Zero gives no offset: preview a hair's breadth away, so the arrow, the drag speed and the
+                    # sliding lines are ready at once; OK at zero just closes the tool.
+                    request.update(distance=ZERO_PROBE, zero_probe=True)
+                # A new Along Body offset previews only its curves over the body: no re-meshing while dragging.
+                lines_only = config.get("flow") and target is None
+                if lines_only:
+                    request["preview_only"] = True
                 preview.replace = frozenset(obj.session_uid for obj in (target or source,)
-                                            if obj is not None and config.get("mode") != "CURVE")
-                preview.queue(feature_request(context, source, config,
-                                              section=self.section_object(target, config)))
+                                            if obj is not None and config.get("mode") != "CURVE" and not lines_only)
+                preview.queue(request)
             except curves.ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
         return True
+
+    def starts_at_zero(self, config):
+        return self.kind == "OFFSET_CURVE" and abs(config.get("distance", 1.0)) < .001
 
     def draw_error(self):
         if (preview := getattr(self, "preview", None)) and preview.error:
@@ -171,8 +186,12 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
 
     mode: EnumProperty(name="Result", items=MODES, options={"SKIP_SAVE"})
     corners: EnumProperty(name="Corners", items=CORNERS)
-    distance: FloatProperty(name="Distance (mm)", default=-5, description="Change the sign to offset in the opposite direction")
+    distance: FloatProperty(name="Distance (mm)", default=0, options={"SKIP_SAVE"},
+                            description="Change the sign to offset in the opposite direction")
+    clamp: BoolProperty(name="Clamp", default=False,
+                        description="Along Body: stop the distance where the offset would run off the body's faces")
     target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    size_scaled_drag = True   # dragging the Distance field moves faster on big bodies
 
     @classmethod
     def poll(cls, context):
@@ -186,10 +205,13 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
         if target is not None:
             source = target.cad_workbench_operand_a
             self.mode, self.distance, self.corners = config["mode"], config["distance"], config["corners"]
+            self.clamp = config.get("clamp", False)
         else:
             source, self.topology = selection(context)
             if not self.properties.is_property_set("mode"):
                 self.mode = "SECTION" if self.topology else "CURVE"
+            if not self.properties.is_property_set("distance"):
+                self.distance = 0.0   # a new offset starts from zero, not from the last one (like Plasticity)
         self.has_body = cad_interaction.is_body(source)
         if (started := self.start_controls(context, source, target)) is not None:
             return started
@@ -199,6 +221,8 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
 
     def panel_rows(self):
         rows = [[("Distance", "distance", "", 1)]]
+        if self.mode == "SECTION":
+            rows = [[("Distance", "distance", "", 1), ("Clamp", "clamp", True, .42)]]
         if uses_corners(self.mode, self.distance):
             rows.insert(0, [("Round", "corners", "ROUND", 1), ("Sharp", "corners", "SHARP", 1)])
         if self.has_body and not self.target:
@@ -210,14 +234,19 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
         if target is not None:
             values = {name: getattr(self, name) if self.properties.is_property_set(name) else saved[name]
                       for name in ("distance", "corners")}
+            if "flow" in saved:
+                values["clamp"] = self.clamp if self.properties.is_property_set("clamp") else saved.get("clamp", False)
             return target.cad_workbench_operand_a, target, {**saved, **values}
         if hasattr(self, "topology"):
             source, topology = bpy.data.objects.get(self.source_name), self.topology
         else:
             source, topology = selection(context)
         mode = self.mode if self.properties.is_property_set("mode") else ("SECTION" if topology else "CURVE")
-        return source, None, {**topology, "kind": self.kind, "mode": mode,
-                              "distance": self.distance, "corners": self.corners}
+        config = {**topology, "kind": self.kind, "mode": mode, "distance": self.distance, "corners": self.corners}
+        if mode == "SECTION":
+            # Steps saved before the flowing offset keep the old section/inset result (no "flow" key).
+            config.update(flow=True, clamp=self.clamp)
+        return source, None, config
 
     def draw(self, context):
         if self.has_body and not self.target:
@@ -227,6 +256,8 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
         if uses_corners(self.mode, self.distance):
             self.layout.row(align=True).prop(self, "corners", expand=True)
         self.layout.prop(self, "distance")
+        if self.mode == "SECTION":
+            self.layout.prop(self, "clamp")
         self.draw_error()
 
 
@@ -281,6 +312,68 @@ class CADWORKBENCH_OT_thicken(OffsetDialog, bpy.types.Operator):
 
     def draw(self, context):
         self.layout.prop(self, "distance")
+        self.draw_error()
+
+
+def shell_faces(context, obj):
+    """Faces of `obj` picked to stay open (1-based OCCT numbers)."""
+    picked = context.window_manager.cad_workbench_selection
+    return tuple(picked.face_indices) if obj is not None and picked.body == obj else ()
+
+
+class CADWORKBENCH_OT_shell(OffsetDialog, bpy.types.Operator):
+    bl_idname = "cad_workbench.shell"
+    bl_label = "Shell"
+    bl_description = ("Hollow a solid body into walls of the given thickness. Selected faces of the body stay "
+                      "open; with no face selected the body becomes a closed hollow")
+    bl_options = {"UNDO"}
+    kind = "SHELL"
+
+    distance: FloatProperty(name="Thickness (mm)", default=-2,
+                            description="Wall thickness: negative grows the walls into the body, positive around it")
+    target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (context.mode == "OBJECT" and cad_interaction.in_workspace(context)
+                and (is_feature(obj, cls.kind) or (cad_interaction.is_body(obj) and not obj.get(SURFACE_KEY))))
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        if not self.target and is_feature(obj, self.kind) and not shell_faces(context, obj):
+            self.target = obj.name
+        target, config = self.target_settings()
+        source = target.cad_workbench_operand_a if target else obj
+        self.open_faces = tuple(config.get("faces", ())) if config is not None else shell_faces(context, source)
+        if config is not None:
+            self.distance = config["distance"]
+        if (started := self.start_controls(context, source, target)) is not None:
+            return started
+        return self.start_dialog(context, source, (target,) if target else ())
+
+    panel_title = "Shell"
+
+    def panel_rows(self):
+        return [[("Thickness", "distance", "", 1)]]
+
+    def parameters(self, context):
+        target, config = self.target_settings()
+        if target is not None:
+            distance = self.distance if self.properties.is_property_set("distance") else config["distance"]
+            return target.cad_workbench_operand_a, target, {**config, "distance": distance}
+        source = bpy.data.objects.get(self.source_name) if hasattr(self, "source_name") else context.active_object
+        faces = getattr(self, "open_faces", None)
+        faces = shell_faces(context, source) if faces is None else faces
+        config = {"kind": self.kind, "distance": self.distance}
+        if faces:
+            config.update(face=faces[0], faces=list(faces))
+        return source, None, config
+
+    def draw(self, context):
+        self.layout.prop(self, "distance")
+        faces = len(getattr(self, "open_faces", ()))
+        self.layout.label(text=f"{faces} open face{'s' if faces != 1 else ''}" if faces else "Closed hollow")
         self.draw_error()
 
 
@@ -418,7 +511,7 @@ class CADWORKBENCH_OT_pipe(OffsetDialog, bpy.types.Operator):
         self.draw_error()
 
 
-CLASSES = (CADWORKBENCH_OT_offset_curve, CADWORKBENCH_OT_thicken, CADWORKBENCH_OT_pipe)
+CLASSES = (CADWORKBENCH_OT_offset_curve, CADWORKBENCH_OT_thicken, CADWORKBENCH_OT_shell, CADWORKBENCH_OT_pipe)
 
 
 def register():

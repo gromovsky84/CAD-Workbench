@@ -175,7 +175,7 @@ def watch_preview_edges():
 def drag_arrow():
     watch_preview_edges()
     x, y = state["grab"]
-    direction = state["direction"]
+    direction = -state["direction"] if state.get("inward") else state["direction"]
     simulate("LEFTMOUSE", "PRESS", x, y)
     for i in range(1, 9):
         simulate("MOUSEMOVE", "NOTHING", x + direction.x * 6 * i, y + direction.y * 6 * i)
@@ -204,7 +204,7 @@ def reopened():
     distance = open_now[0].operator.distance if open_now else None
     ok = (len(open_now) == 1 and open_now[0].operator is old and distance is not None
           and distance > state["start"] + 0.5)
-    log("PASS" if ok else "FAIL", "dragging the arrow goes on from the panel radius and keeps its panel",
+    log("PASS" if ok else "FAIL", f"dragging the arrow grows the panel's {state.get('label', 'fillet')} and keeps its panel",
         f"{state['start']:.3f} -> {distance} panels={len(open_now)}")
     picked = list(bpy.context.window_manager.cad_workbench_selection.edge_indices) or [
         bpy.context.window_manager.cad_workbench_selection.index]
@@ -218,7 +218,28 @@ def reopened():
 @step
 def closed():
     log("PASS" if not panels() else "FAIL", "Esc closes the panel", len(panels()))
-    return None
+    return 0.5 if len(steps) > 1 else None
+
+
+@step
+def chamfer_panel():
+    """Same again from a Chamfer panel on this convex edge: dragging against the arrow (into the body, the way
+    the chamfer face moves) grows the chamfer."""
+    window, area, region = view3d()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        obj = bpy.data.objects[state["body"]]
+        model = module("viewport").geometry(bpy.context, obj)
+        edge = state["edge"]
+        point, axis = model.edge_position(edge, (model.edges[edge - 1][0] + model.edges[edge - 1][-1]) / 2)
+        module("cad_interaction").select_edges(bpy.context, bpy.context.window_manager.cad_workbench_selection,
+                                               obj, model, edge, point, axis, False, False)
+        result = bpy.ops.cad_workbench.direct_feature('INVOKE_DEFAULT', kind="CHAMFER", distance=4.0)
+    log("PASS" if result == {"RUNNING_MODAL"} and len(panels()) == 1 else "FAIL", "Chamfer Edge panel opens",
+        (result, len(panels())))
+    state["label"] = "chamfer"
+    state["inward"] = True
+    steps[1:1] = [aim_arrow, hover_arrow, drag_arrow, release_arrow, reopened, closed]
+    return 0.5
 
 
 def runner():

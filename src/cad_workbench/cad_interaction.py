@@ -45,6 +45,10 @@ _draw_handle = None
 _last_workspaces = {}
 _primitive_previews = {}
 _body_clicks = {}
+_addon_keymaps = []
+_curve_cycles = {}
+_hidden_tool_gizmos = set()
+SMART_GIZMO_INTERVAL = 0.15
 
 
 def body_double_click(context, event, extend):
@@ -329,6 +333,55 @@ def select_face(context, selection, obj, index, point, normal, extend):
         direct.set_cylinder_face(context, obj, point, normal, face_type)
 
 
+def solid_vertex_under(context, objects, cursor, clamp):
+    """The vertex of a solid right under the cursor and not hidden behind a surface, as (obj, 1-based index).
+
+    Auto mode picks it before edges and faces, like Plasticity: a corner can then be moved on its own."""
+    from . import move_topology
+
+    region, view = context.region, context.region_data
+    limit = 6 * max(1, context.preferences.system.ui_scale)
+    best = None
+    for obj, data in objects:
+        if not data.points or not move_topology.is_solid_body(obj):
+            continue
+        for index, point in enumerate(data.points, 1):
+            world = obj.matrix_world @ point
+            pixel = location_3d_to_region_2d(region, view, world)
+            if pixel is None:
+                continue
+            distance = (pixel - cursor).length
+            if distance <= limit and (best is None or distance < best[0]):
+                best = distance, obj, index, world, pixel
+    if best is None:
+        return None
+    _, obj, index, world, pixel = best
+    origin, ray = viewport.mouse_ray(region, view, pixel, clamp=clamp)
+    depth = (world - origin).length
+    for other, data in objects:
+        hit = viewport.ray_cast(other, data, origin, ray)
+        if hit is not None and hit[0] < depth * 0.998:
+            return None
+    return obj, index
+
+
+def pick_body_vertex(context, selection, obj, index, extend, previous=()):
+    """Pick a solid's vertex; Shift adds it to (or takes it from) the vertices already picked on that body."""
+    indices = set(previous) ^ {index} if extend else {index}
+    clear_selection(context)
+    if extend:
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+    else:
+        select_body(context, obj)
+    if not indices:
+        return
+    anchor = index if index in indices else min(indices)
+    selection.body, selection.index, selection.kind = obj, anchor, "POINT"
+    if len(indices) > 1:
+        selection.point_set = json.dumps({str(obj.session_uid): sorted(indices)})
+
+
 def pick_clamp(context, objects):
     view = context.region_data
     if view.is_perspective or view.view_perspective == "CAMERA":
@@ -340,6 +393,31 @@ def pick_clamp(context, objects):
         default=0,
     )
     return max(2 * view.view_distance, ahead + view.view_distance)
+
+
+def select_whole_curve(context, selection, obj, extend=False):
+    """Auto mode picks a CAD curve as a whole (every segment); Edges mode still picks single segments."""
+    if extend:
+        selected = not obj.select_get()
+        obj.select_set(selected)
+        if selected:
+            context.view_layer.objects.active = obj
+        return
+    clear_selection(context)
+    select_body(context, obj)
+    selection.body, selection.kind = obj, "BODY"
+
+
+def curve_under_cursor(context, objects, cursor, mode):
+    """The nearest CAD curve segment near the cursor, seen through bodies (curves are drawn through them)."""
+    limit = (9 if mode == "AUTO" else 12) * max(1, context.preferences.system.ui_scale)
+    candidates = [
+        (d, index, point, axis, obj)
+        for obj, data in objects if curves.is_profile(obj)
+        for d, index, point, axis, _ in viewport.nearby_edges(context, obj, data, cursor, limit)
+    ]
+    best = min(candidates, key=lambda item: item[0], default=None)
+    return None if best is None else (best[4], best[1], best[2], best[3])
 
 
 def nearest_visible_edge(context, objects, cursor, mode, clamp):
@@ -611,6 +689,8 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
     extend: BoolProperty(default=False, options={"HIDDEN"})
     loop: BoolProperty(default=False, options={"HIDDEN"})
     body_click: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+    # Set by the 3D View click keymap: a click while Move, Rotate, Scale or another non-CAD tool is active.
+    any_tool: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -619,6 +699,9 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
     def invoke(self, context, event):
         from . import cad_ui, history_ui
 
+        if self.any_tool and (face_tool_active(context) or context.area is None
+                              or getattr(context.region, "type", "") != "WINDOW"):
+            return {"PASS_THROUGH"}   # the CAD Select tool's own keymap handles its clicks
         location = event.mouse_region_x, event.mouse_region_y
         if not self.extend and not self.loop and cad_ui.dock_action(context, location) is not None:
             bpy.ops.cad_workbench.dock_click("INVOKE_DEFAULT")
@@ -628,6 +711,11 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
         cursor = Vector(location)
         selection = context.window_manager.cad_workbench_selection
         mode = selection.mode
+        from . import move_topology
+
+        # Vertices already picked on a solid, for Shift-click (the pick below clears the selection first).
+        body_vertices = ((selection.body, move_topology.picked_vertices(selection, selection.body))
+                         if selection.body is not None and selection.body.select_get() else (None, ()))
         if self.loop and mode not in {"AUTO", "EDGE"}:
             return {"PASS_THROUGH"}
         editing = sketch_editor.session(context)
@@ -660,6 +748,18 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
             and (data := viewport.geometry(context, obj)) is not None
         ]
         clamp = pick_clamp(context, objects)
+        if mode == "AUTO" and editing is None and not self.loop and event.type == "LEFTMOUSE":
+            vertex = solid_vertex_under(context, objects, cursor, clamp)
+            if vertex is not None:
+                obj, index = vertex
+                previous = body_vertices[1] if body_vertices[0] == obj else ()
+                pick_body_vertex(context, selection, obj, index, self.extend, previous)
+                context.area.tag_redraw()
+                if (not self.extend and event.value == "PRESS"
+                        and bpy.ops.cad_workbench.move_topology.poll()):
+                    # Press and drag moves the corner at once; a plain click only picks it.
+                    bpy.ops.cad_workbench.move_topology("INVOKE_DEFAULT", drag_handle=True)
+                return {"FINISHED"}
         if (editing is not None and self.extend and mode in {"AUTO", "POINT"} and not self.loop
                 and sketch_point_under(context, cursor) is None):
             # In a sketch, shift-click a body's edge to use it with the sketch curves (as a Loft section).
@@ -673,6 +773,36 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
                 select_edges(context, selection, obj, viewport.geometry(context, obj), index, point, axis, True, False)
                 context.area.tag_redraw()
                 return {"FINISHED"}
+        if mode in {"AUTO", "EDGE"} and editing is None and not (self.extend or self.loop):
+            # Click cycle: the first click picks a curve under the cursor, even one lying on a face or behind
+            # a body; a second click on the same spot picks the body's edge or face there instead.
+            curve = curve_under_cursor(context, objects, cursor, mode)
+            previous = _curve_cycles.pop(key, None)
+            if curve is not None:
+                obj = curve[0]
+                again = (previous is not None and previous[0] == obj.session_uid
+                         and (previous[1] - cursor).length <= 6 * max(1, context.preferences.system.ui_scale)
+                         and selection.body == obj and selection.picked_kind in {"EDGE", "BODY"}
+                         and obj.select_get())
+                rest = [(other, data) for other, data in objects if not curves.is_profile(other)]
+                if again:
+                    ray_origin, ray_direction = viewport.mouse_ray(context.region, context.region_data, cursor,
+                                                                   clamp=clamp)
+                    again = (nearest_visible_edge(context, rest, cursor, mode, clamp) is not None
+                             or any(viewport.ray_cast(other, data, ray_origin, ray_direction) is not None
+                                    for other, data in rest))
+                if again:
+                    objects = rest
+                else:
+                    _, index, point, axis = curve
+                    if mode == "AUTO":
+                        select_whole_curve(context, selection, obj)
+                    else:
+                        select_edges(context, selection, obj, viewport.geometry(context, obj), index, point, axis,
+                                     False, False)
+                    _curve_cycles[key] = obj.session_uid, cursor.copy()
+                    context.area.tag_redraw()
+                    return {"FINISHED"}
         origin, ray = viewport.mouse_ray(context.region, context.region_data, cursor, clamp=clamp)
         hits = [hit for obj, data in objects if (hit := viewport.ray_cast(obj, data, origin, ray)) is not None]
         hit = min(hits, key=lambda value: value[0], default=None)
@@ -692,6 +822,10 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
                 obj, index, point, axis = edge
                 if extend_section and curves.is_profile(obj):
                     obj.select_set(not obj.select_get())
+                    context.area.tag_redraw()
+                    return {"FINISHED"}
+                if pick_edge and mode == "AUTO" and editing is None and not self.loop and curves.is_profile(obj):
+                    select_whole_curve(context, selection, obj, self.extend)
                     context.area.tag_redraw()
                     return {"FINISHED"}
                 if pick_edge:
@@ -745,6 +879,13 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
                 _, index, obj = min(choices, key=lambda choice: (
                     round(choice[0], 2), is_body(choice[2]), choice[2] != context.active_object,
                 ))
+                if move_topology.is_solid_body(obj):
+                    previous = body_vertices[1] if body_vertices[0] == obj else ()
+                    pick_body_vertex(context, selection, obj, index, self.extend, previous)
+                    context.area.tag_redraw()
+                    if not self.extend and bpy.ops.cad_workbench.move_topology.poll():
+                        bpy.ops.cad_workbench.move_topology("INVOKE_DEFAULT", drag_handle=True)
+                    return {"FINISHED"}
                 if self.extend and curves.editable_points(obj):
                     selected_points = {
                         peer: set(point_groups[str(peer.session_uid)]) for peer in context.selected_objects
@@ -1006,6 +1147,7 @@ class CADWORKBENCH_WST_face(bpy.types.WorkSpaceTool):
         ("cad_workbench.move_curve_point", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.scale_curve_points", {"type": "S", "value": "PRESS"}, None),
         ("cad_workbench.move_vertex", {"type": "G", "value": "PRESS"}, None),
+        ("cad_workbench.move_topology", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.move_body", {"type": "G", "value": "PRESS"}, None),
         *(("cad_workbench.point_axis", {"type": axis, "value": "PRESS"}, {"properties": [("axis", axis)]})
           for axis in curves.WORLD_AXES),
@@ -1224,6 +1366,18 @@ def draw_viewport():
                 projection[2][3] += projection[2][2] * pull
             projection[2] = projection[2] - projection[3] * 0.0000005
             gpu.matrix.load_projection_matrix(projection)
+            # Sketch curves hidden by a body, or lying in a face, are drawn faintly through it first (as in
+            # Plasticity), so a sketch on a face or inside a body can still be seen; the visible part goes on top.
+            if (not wireframe and not transparent
+                    and getattr(context.scene, "cad_workbench_show_hidden_curves", True)):
+                gpu.state.depth_test_set("NONE")
+                for matrix, geometry, shown, selected, temporary in drawables:
+                    if temporary is None and not geometry.triangles:
+                        with gpu.matrix.push_pop():
+                            gpu.matrix.multiply_matrix(matrix)
+                            geometry.draw_hidden_curve(geometry.whole_selected(shown, selected), scale,
+                                                       surface_curve=getattr(shown, "surface_curve", False))
+                gpu.state.depth_test_set("LESS_EQUAL")
             # Curves last: one lying on a surface's edge (a Loft's section) is drawn over that edge, not under it.
             for matrix, geometry, shown, selected, temporary in sorted(drawables, key=lambda item: not item[1].triangles):
                 with gpu.matrix.push_pop():
@@ -1329,6 +1483,76 @@ CLASSES = (
 )
 
 
+def tool_gizmo_wanted(window_manager):
+    """Smart gizmo: Blender's Move/Rotate/Scale gizmo shows for a whole object or picked points only.
+
+    A picked CAD face or edge belongs to Push Face, Extrude, Fillet and the like, whose own arrows
+    the transform gizmo would cover.
+    """
+    selection = window_manager.cad_workbench_selection
+    body = selection.body
+    if body is None or not selection.index or selection.picked_kind not in {"FACE", "EDGE"}:
+        return True
+    try:
+        return not body.select_get()
+    except (ReferenceError, RuntimeError):
+        return True
+
+
+def smart_gizmo_tick():
+    manager = bpy.context.window_manager
+    if manager is None:
+        return SMART_GIZMO_INTERVAL
+    wanted = tool_gizmo_wanted(manager)
+    for window in manager.windows:
+        workspace = window.workspace
+        cad = bool(workspace and workspace.get(WORKSPACE_KEY))
+        for area in window.screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            space = area.spaces.active
+            key = space.as_pointer()
+            if cad and not wanted:
+                if space.show_gizmo_tool:
+                    space.show_gizmo_tool = False
+                    _hidden_tool_gizmos.add(key)
+                    area.tag_redraw()
+            elif key in _hidden_tool_gizmos:
+                _hidden_tool_gizmos.discard(key)
+                if not space.show_gizmo_tool:
+                    space.show_gizmo_tool = True
+                    area.tag_redraw()
+    return SMART_GIZMO_INTERVAL
+
+
+def restore_tool_gizmos():
+    manager = bpy.context.window_manager
+    if manager is not None and _hidden_tool_gizmos:
+        for window in manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D" and area.spaces.active.as_pointer() in _hidden_tool_gizmos:
+                    area.spaces.active.show_gizmo_tool = True
+    _hidden_tool_gizmos.clear()
+
+
+def register_click_keymap():
+    """Click-select CAD bodies, faces and edges while Move, Rotate, Scale or Transform is the active tool.
+
+    Blender's own click select (3D View keymap) cannot hit CAD bodies, which are drawn by the add-on.
+    Add-on items go to the head of the 3D View keymap, and only CLICK is taken, so gizmo and tool drags
+    stay as they are. Outside the CAD workspace the operator's poll fails and the click passes on.
+    """
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig is None:
+        return
+    keymap = keyconfig.keymaps.new(name="3D View", space_type="VIEW_3D")
+    for value, shift in (("CLICK", False), ("CLICK", True), ("DOUBLE_CLICK", False), ("DOUBLE_CLICK", True)):
+        item = keymap.keymap_items.new(CADWORKBENCH_OT_select_topology.bl_idname, "LEFTMOUSE", value, shift=shift)
+        item.properties.any_tool = True
+        item.properties.extend = shift
+        _addon_keymaps.append((keymap, item))
+
+
 def register():
     global _draw_handle
     for cls in CLASSES:
@@ -1336,11 +1560,22 @@ def register():
     bpy.types.WindowManager.cad_workbench_selection = PointerProperty(type=CADWORKBENCH_PG_selection)
     if not bpy.app.background:
         bpy.utils.register_tool(CADWORKBENCH_WST_face, after={"builtin.select_box"}, separator=True)
+        register_click_keymap()
+        bpy.app.timers.register(smart_gizmo_tick, first_interval=SMART_GIZMO_INTERVAL, persistent=True)
         _draw_handle = bpy.types.SpaceView3D.draw_handler_add(draw_viewport, (), "WINDOW", "POST_VIEW")
 
 
 def unregister():
     global _draw_handle
+    for keymap, item in _addon_keymaps:
+        try:
+            keymap.keymap_items.remove(item)
+        except (ReferenceError, RuntimeError):
+            pass
+    _addon_keymaps.clear()
+    if bpy.app.timers.is_registered(smart_gizmo_tick):
+        bpy.app.timers.unregister(smart_gizmo_tick)
+    restore_tool_gizmos()
     if _draw_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_draw_handle, "WINDOW")
         _draw_handle = None
@@ -1349,6 +1584,7 @@ def unregister():
     _last_workspaces.clear()
     _primitive_previews.clear()
     _body_clicks.clear()
+    _curve_cycles.clear()
     del bpy.types.WindowManager.cad_workbench_selection
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

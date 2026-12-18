@@ -14,6 +14,12 @@ from . import cad_interaction, curves, face_tools, sketch_editor, snapping, view
 
 
 _move_gizmo = {}
+_move_axes = {}   # area pointer -> axis (0, 1, 2) a running move is locked to with X / Y / Z
+
+
+def locked_axis(context):
+    """The axis a running move in this area is locked to, or None: the gizmo then shows only that arrow."""
+    return _move_axes.get(context.area.as_pointer()) if context.area is not None else None
 
 
 def move_selection(context):
@@ -47,6 +53,25 @@ def movement_pivot(context, obj):
 def move_gizmo_active(context):
     return (context.active_object is not None and context.area is not None
             and _move_gizmo.get(context.area.as_pointer()) == move_selection(context))
+
+
+def auto_move_gizmo(context):
+    """Smart gizmo: in CAD Select the Move CAD arrows show on their own for whole selected objects.
+
+    A picked face, body edge or point hides them, so Push Face, Extrude, Fillet and point drags keep
+    their own handles; a picked curve segment counts as the whole curve. An open History step keeps its own gizmo.
+    """
+    from . import cad_ui, history_ui
+
+    if (not cad_interaction.face_tool_active(context) or history_ui.options_for(context) is not None
+            or cad_ui.active_tool_label(context) not in {"CAD Select", "Move CAD", "Move Curve"}):
+        return False
+    selection = context.window_manager.cad_workbench_selection
+    body = selection.body
+    if not (selection.index and body is not None and body.select_get()):
+        return True
+    # A click on a curve picks one of its segments as an edge: that is the whole curve selected.
+    return selection.picked_kind == "EDGE" and curves.is_profile(body)
 
 
 def body_axis_projection(region, view, pivot, direction):
@@ -168,6 +193,7 @@ class MoveModal:
         return f"{self.move_label} · Hold Ctrl to snap · X / Y / Z to constrain"
 
     def reposition(self, context, event, *, exact):
+        _move_axes[self.area.as_pointer()] = self.axis
         region, view = context.region, context.region_data
         mouse = pointer_position(context, event)
         direction = None if self.axis is None else Vector(tuple(float(i == self.axis) for i in range(3)))
@@ -264,6 +290,7 @@ class MoveModal:
     def finish(self, context):
         from . import cad_ui
 
+        _move_axes.pop(self.area.as_pointer(), None)
         snapping.show_axis_cue(context)
         self.area.header_text_set(None)
         cad_ui.set_active_tool(context)
@@ -321,17 +348,20 @@ class CADWORKBENCH_OT_move_body(MoveModal, bpy.types.Operator):
 class CADWORKBENCH_GT_move_arrow(bpy.types.Gizmo):
     bl_idname = "CADWORKBENCH_GT_move_arrow"
 
+    # A thin shaft and a slim, pointed head (shaft radius, head radius, where they meet, tip).
+    SHAFT, HEAD, START, NECK, TIP, SIDES = .011, .052, .32, 1.06, 1.32, 12
+
     def setup(self):
         points = []
-        for index in range(8):
-            angle = index * math.tau / 8
-            next_angle = (index + 1) * math.tau / 8
+        for index in range(self.SIDES):
+            angle = index * math.tau / self.SIDES
+            next_angle = (index + 1) * math.tau / self.SIDES
             a, b = (math.cos(angle), math.sin(angle)), (math.cos(next_angle), math.sin(next_angle))
-            start_a, start_b = (*(v * .027 for v in a), .36), (*(v * .027 for v in b), .36)
-            end_a, end_b = (*start_a[:2], 1.02), (*start_b[:2], 1.02)
-            head_a, head_b = (*(v * .11 for v in a), 1.02), (*(v * .11 for v in b), 1.02)
+            start_a, start_b = (*(v * self.SHAFT for v in a), self.START), (*(v * self.SHAFT for v in b), self.START)
+            end_a, end_b = (*start_a[:2], self.NECK), (*start_b[:2], self.NECK)
+            head_a, head_b = (*(v * self.HEAD for v in a), self.NECK), (*(v * self.HEAD for v in b), self.NECK)
             points.extend((start_a, start_b, end_a, end_a, start_b, end_b,
-                           head_a, head_b, (0, 0, 1.29), head_b, head_a, (0, 0, 1.02)))
+                           head_a, head_b, (0, 0, self.TIP), head_b, head_a, (0, 0, self.NECK)))
         self.shape = self.new_custom_shape("TRIS", points)
 
     def draw(self, context):
@@ -354,7 +384,8 @@ class CADWORKBENCH_GGT_move_body(bpy.types.GizmoGroup):
 
         key = context.area.as_pointer()
         if key not in _move_gizmo:
-            return False
+            return (CADWORKBENCH_OT_move_body.poll(context) and auto_move_gizmo(context)
+                    and not cad_ui.menu_is_open(context))
         if (not CADWORKBENCH_OT_move_body.poll(context) or _move_gizmo[key] != move_selection(context)):
             _move_gizmo.pop(key, None)
             return False
@@ -367,7 +398,7 @@ class CADWORKBENCH_GGT_move_body(bpy.types.GizmoGroup):
         self.center.properties.draw_options = {"FILL_SELECT"}
         self.center.color = (0.82, 0.88, 0.95)
         self.center.color_highlight = (1.0, 1.0, 1.0)
-        self.center.scale_basis = 0.25
+        self.center.scale_basis = 0.2
         self.center.alpha = self.center.alpha_highlight = 1
         self.center.use_draw_modal = True
         props = self.center.target_set_operator(CADWORKBENCH_OT_move_body.bl_idname)
@@ -392,12 +423,80 @@ class CADWORKBENCH_GGT_move_body(bpy.types.GizmoGroup):
         matrix = rotation.to_matrix().to_4x4()
         matrix.translation = origin
         self.center.matrix_basis = matrix
+        locked = locked_axis(context)
+        self.center.hide = locked is not None
         for arrow, direction in self.arrows:
             basis = direction.to_track_quat("Z", "Y").to_matrix().to_4x4()
             basis.translation = origin
             arrow.matrix_basis = basis
             projected, _ = body_axis_projection(context.region, context.region_data, origin, direction)
-            arrow.hide = projected is None or projected.length < 0.13
+            arrow.hide = (projected is None or projected.length < 0.13
+                          or (locked is not None and direction[locked] < 0.5))
+
+
+class CADWORKBENCH_GGT_move_point(bpy.types.GizmoGroup):
+    """Smart gizmo on a picked CAD curve point: arrows move it along X, Y or Z, the ring drags it freely.
+
+    It runs Move Curve Point, so joined curves and the other selected points follow as with a drag.
+    """
+    bl_idname = "CADWORKBENCH_GGT_move_point"
+    bl_label = "Move Curve Point"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "WINDOW"
+    bl_options = {"3D", "PERSISTENT"}
+
+    @classmethod
+    def poll(cls, context):
+        from . import cad_ui
+
+        label = cad_ui.active_tool_label(context)
+        # While a point move is locked to X / Y / Z, the gizmo stays to show that axis alone.
+        shown = label in {"CAD Select", "Sketch"} or (label == "Move Curve Point" and locked_axis(context) is not None)
+        return (shown and not cad_ui.menu_is_open(context)
+                and bpy.ops.cad_workbench.move_curve_point.poll()
+                and curves.selected_point_world(context) is not None)
+
+    def setup(self, context):
+        self.center = self.gizmos.new("GIZMO_GT_move_3d")
+        self.center.properties.draw_style = "RING_2D"
+        self.center.properties.draw_options = {"FILL_SELECT"}
+        self.center.color = (0.82, 0.88, 0.95)
+        self.center.color_highlight = (1.0, 1.0, 1.0)
+        self.center.scale_basis = 0.14
+        self.center.alpha = self.center.alpha_highlight = 1
+        props = self.center.target_set_operator("cad_workbench.move_curve_point")
+        props.drag, props.keep_group = True, True
+        self.arrows = []
+        for axis, color in enumerate(((0.92, 0.28, 0.25), (0.40, 0.78, 0.37), (0.34, 0.58, 0.98))):
+            arrow = self.gizmos.new(CADWORKBENCH_GT_move_arrow.bl_idname)
+            arrow.color = color
+            arrow.color_highlight = tuple(min(1.0, component + 0.2) for component in color)
+            arrow.alpha = arrow.alpha_highlight = 1
+            arrow.scale_basis = 0.6
+            props = arrow.target_set_operator("cad_workbench.move_curve_point")
+            props.drag, props.keep_group, props.axis_handle = True, True, "XYZ"[axis]
+            direction = Vector(tuple(float(index == axis) for index in range(3)))
+            self.arrows.append((arrow, direction))
+
+    def draw_prepare(self, context):
+        origin = curves.selected_point_world(context)
+        if origin is None:
+            return
+        normal = curves.point_move_plane(context, context.active_object)
+        matrix = context.region_data.view_rotation.to_matrix().to_4x4()
+        matrix.translation = origin
+        self.center.matrix_basis = matrix
+        locked = locked_axis(context)
+        self.center.hide = locked is not None
+        for arrow, direction in self.arrows:
+            basis = direction.to_track_quat("Z", "Y").to_matrix().to_4x4()
+            basis.translation = origin
+            arrow.matrix_basis = basis
+            projected, _ = body_axis_projection(context.region, context.region_data, origin, direction)
+            # An axis that leaves the sketch plane would not move the point: no arrow for it.
+            arrow.hide = (projected is None or projected.length < 0.13
+                          or (normal is not None and abs(normal.dot(direction)) > 1e-6)
+                          or (locked is not None and direction[locked] < 0.5))
 
 
 def body_copy_poll(context):
@@ -599,6 +698,7 @@ def register():
     bpy.utils.register_class(CADWORKBENCH_OT_move_body)
     bpy.utils.register_class(CADWORKBENCH_GT_move_arrow)
     bpy.utils.register_class(CADWORKBENCH_GGT_move_body)
+    bpy.utils.register_class(CADWORKBENCH_GGT_move_point)
     bpy.utils.register_class(CADWORKBENCH_OT_duplicate_body)
     bpy.utils.register_class(CADWORKBENCH_OT_copy_bodies)
     bpy.utils.register_class(CADWORKBENCH_OT_align_by_surface)
@@ -606,9 +706,11 @@ def register():
 
 def unregister():
     _move_gizmo.clear()
+    _move_axes.clear()
     bpy.utils.unregister_class(CADWORKBENCH_OT_align_by_surface)
     bpy.utils.unregister_class(CADWORKBENCH_OT_copy_bodies)
     bpy.utils.unregister_class(CADWORKBENCH_OT_duplicate_body)
+    bpy.utils.unregister_class(CADWORKBENCH_GGT_move_point)
     bpy.utils.unregister_class(CADWORKBENCH_GGT_move_body)
     bpy.utils.unregister_class(CADWORKBENCH_GT_move_arrow)
     bpy.utils.unregister_class(CADWORKBENCH_OT_move_body)
