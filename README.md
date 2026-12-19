@@ -7,10 +7,12 @@ A hybrid CAD add-on for Blender built on **Open CASCADE (OCCT)**: direct modelin
 ## Features
 
 - **Primitives:** box, cylinder, sphere drawn with the mouse, with vertex/edge/face snapping.
-- **Sketches & curves:** line, rectangle, circle, arc, spline, polyline, spiral, trim, offset, bridge curves (G0/G1/G2), regions, extrude.
-- **Direct editing:** fillet (round, conic, G2, chordal, variable, Overdrive), chamfer, push face, change diameter, split face, cut by curve, remove face, control-point surface editing with refit.
-- **Surfaces:** loft (with guides and G1/G2 to bodies), revolve, patch, sew, thicken, pipe.
-- **Bodies:** union / cut / intersection, mirror, align, arrays (along curve, on surface, radial, rectangular).
+- **Sketches & curves:** line, rectangle, circle, arc, spline, polyline, spiral, trim, offset (also along a body), bridge curves (G0/G1/G2), regions, extrude. Typed input while drawing (length, angle, radius, expressions) with direction hints. Rebuild Curve to editable splines, Edges to Curves, Center Origin.
+- **Direct editing:** fillet (round, conic, G2, chordal, variable, Overdrive), chamfer, push face, change diameter, Move Edges / Vertices, Shell, remove face (several at once), control-point surface editing with refit.
+- **Splitting:** Loop Split (Ctrl+R), Split Face (Surface / View / Section modes), cut by curve, Cut / Split Body by curve, plane, surface or body.
+- **Surfaces:** loft (with guides, and G1/G2 from body edges), revolve, patch (G0/G1/G2, guides, quad sided), sew, thicken, pipe.
+- **Bodies:** union / cut / intersection, Live Mirror (the copy follows the original), align, Extrude Region (separate / normals / direction, taper, inset), arrays (along curve, on surface, radial, rectangular).
+- **Diagnostics:** zebra stripes, curvature maps (mean, Gaussian, min, max) and draft analysis on the exact surfaces.
 - **History:** edit any step and dependent steps rebuild; freeze, delete or accept history.
 - **Exchange:** STEP import/export, mesh copies for rendering.
 
