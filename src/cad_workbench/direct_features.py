@@ -90,6 +90,7 @@ def settings_for(obj):
 def union_context(context, source, pending, updated_settings):
     original = source
     earlier = []
+    pushes = []
     seen = set()
     while original is not None and FEATURE_KEY in original and original not in seen:
         seen.add(original)
@@ -99,9 +100,13 @@ def union_context(context, source, pending, updated_settings):
         updated = updated_settings.get(original)
         settings = updated[1] if updated is not None else settings_for(original)
         previous = original.cad_workbench_operand_a
-        if settings["kind"] != "FILLET" or previous is None or BREP_KEY not in previous:
+        if settings["kind"] not in {"FILLET", "PUSH_FACE"} or previous is None or BREP_KEY not in previous:
             return None
-        if settings["distance"] > 0:
+        if settings["kind"] == "PUSH_FACE":
+            # An earlier push is replayed on the operand that owns its faces before this step.
+            pushes.append({"source": pending.get(previous, {}).get("brep", previous[BREP_KEY]),
+                           "faces": settings.get("faces") or [settings["face"]], "distance": settings["distance"]})
+        elif settings["distance"] > 0:
             if settings.get("profile", "ROUND") != "ROUND" or settings.get("trim_intersections"):
                 return None
             earlier.append({**settings, "source": pending.get(previous, {}).get("brep", previous[BREP_KEY])})
@@ -111,12 +116,16 @@ def union_context(context, source, pending, updated_settings):
     operands = original.cad_workbench_operand_a, original.cad_workbench_operand_b
     if any(obj is None or BREP_KEY not in obj for obj in operands):
         return None
+    if any(not pending[obj]["solid"] if obj in pending else obj.get(SURFACE_KEY) for obj in operands):
+        return None   # a Union with an open body: its operands are not solids to be fused again
     payload = []
     for obj in operands:
         operand = solid_payload(context, obj, pending[obj]["brep"] if obj in pending else None)
         operand["cylinder"] = obj.get(PRIMITIVE_KEY) == "CYLINDER"
         payload.append(operand)
     data = {"operands": payload}
+    if pushes:
+        data["pushes"] = pushes[::-1]
     if earlier:
         data["base"] = pending.get(original, {}).get("brep", original[BREP_KEY])
         data["earlier"] = earlier[::-1]
@@ -146,7 +155,8 @@ def feature_request(source, settings, pending=None):
         request["profile"] = settings.get("profile", "ROUND")
         request["tension"] = settings.get("tension", 0.5)
         made_by = (result or {}).get("boolean_kind", source.get(BOOLEAN_KEY) or source.get(ACCEPTED_BOOLEAN_KEY))
-        if request["profile"] == "ROUND" and made_by == "CUT":
+        solid = result["solid"] if result is not None else not source.get(SURFACE_KEY)
+        if request["profile"] == "ROUND" and made_by == "CUT" and solid:
             request["simplify_cut"] = True
         if request["profile"] == "VARIABLE":
             request["end_radius"] = settings["end_radius"]
@@ -159,7 +169,8 @@ def feature_request(source, settings, pending=None):
 
 def modeling_request(context, source, settings, pending=None, *, updated_settings=None):
     request = feature_request(source, settings, pending)
-    if request.get("profile") == "ROUND":
+    if request.get("profile") == "ROUND" or settings["kind"] == "PUSH_FACE":
+        # Push Face on a fused body (with rounds) re-pushes the operand and fuses again, as History would.
         union = union_context(context, source, pending or {}, updated_settings or {})
         if union is not None:
             request["union"] = union
@@ -222,9 +233,8 @@ def selected_feature(context):
     if selection.edge_indices and model.fillet_edges.issuperset(selection.edge_indices):
         return "FILLET"
     if len(selection.face_indices) > 1:
-        if (not obj.get(SURFACE_KEY) and model.solid_count == 1
-                and all(1 <= face <= len(model.types) and model.types[face - 1] == "Plane"
-                        for face in selection.face_indices)):
+        if (not obj.get(SURFACE_KEY) and model.solid_count
+                and all(1 <= face <= len(model.types) for face in selection.face_indices)):
             return "PUSH_FACE"
         return None
     if selection.single_face:
@@ -236,7 +246,8 @@ def selected_feature(context):
             return None
         if model.cylinder and model.cylinder["face"] == selection.index:
             return "PUSH_FACE"
-        if model.solid_count == 1 and selection.index <= len(model.types) and model.types[selection.index - 1] == "Plane":
+        # Any face of a solid: curved faces move along their normals, and rounds next to the face are rebuilt.
+        if model.solid_count and selection.index <= len(model.types):
             return "PUSH_FACE"
     return None
 

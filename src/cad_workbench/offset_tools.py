@@ -9,7 +9,7 @@ from mathutils import Vector
 
 from . import BREP_KEY, SURFACE_KEY, apply_solid, cad_interaction, cad_matrix, curves, hide_history_source
 from . import millimeters_per_unit
-from . import operation_preview, rebuild_history, run_engine
+from . import operation_preview, placement, rebuild_history, run_engine
 
 
 KEY = "cad_workbench_offset_feature"
@@ -45,7 +45,7 @@ def settings(obj):
 def feature_request(context, source, config, pending=None, section=None):
     if source is None:
         raise ValueError("The offset source is missing.")
-    frame = source.matrix_world.to_3x3()
+    frame = placement(source).to_3x3()
     try:
         inverse = frame.inverted()
     except ValueError as error:

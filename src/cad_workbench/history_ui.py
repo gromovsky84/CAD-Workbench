@@ -11,9 +11,9 @@ from mathutils import Vector
 from . import (
     BOOLEAN_KEY, BREP_KEY, BOOLEANS, BOX_CENTER_KEY, CUT_PHASE_KEY, DIMENSIONS_KEY, PRIMITIVE_FIELDS, PRIMITIVE_KEY, arrays, boolean_request, build_boolean, chamfers, curve_cut, curves, direct,
     FROZEN_KEY, STALE_KEY, direct_features, direct_steps, face_tools, history_inputs, history_object, history_upstream, millimeters_per_unit, mirror, operands,
-    primitive_request, rebuild_history, sketch_ops, surfaces, update_primitive, viewport,
+    placement, primitive_request, rebuild_history, sketch_ops, surfaces, update_primitive, viewport,
 )
-from . import bridge, history_highlight, history_remove, operation_preview, snapping, surface_edit
+from . import bridge, bridge_surface, history_highlight, history_remove, operation_preview, snapping, surface_edit
 
 
 LARGE_VALUE_MM = 500.0
@@ -49,13 +49,14 @@ def update_preview(options, context):
            for key, value in values.items()):
         clear_preview(context)
         return
-    matrix = node.matrix_world.copy()
+    matrix = history_highlight.history_matrix(options.root, node)
+    offset = history_highlight.history_offset(options.root, node)
     try:
         if action == "primitive":
             kind = node[PRIMITIVE_KEY]
             dimensions = tuple(values[key] for key in PRIMITIVE_FIELDS[kind])
             request = primitive_request(kind, dimensions, direct_steps(node), centered=bool(node.get(BOX_CENTER_KEY)))
-            matrix.translation = Vector(values["position"]) / millimeters_per_unit(context.scene)
+            matrix.translation = offset @ (Vector(values["position"]) / millimeters_per_unit(context.scene))
         elif action == "boolean":
             request = boolean_request(context, values["operation"], *operands(node), cut_phase=node.get(CUT_PHASE_KEY, 0.0))
         elif action == "face_offset":
@@ -70,10 +71,11 @@ def update_preview(options, context):
             topology = sketch_ops.extrusion_topology(node)
             if "face" in values:
                 topology["face"] = values["face"]
+            join_target = sketch_ops.body_target(node, values.get("extrude_body"))
             request = sketch_ops.face_extrusion_request(
                 context, node.cad_workbench_operand_a, distance=values["distance"], **topology,
                 along_normal=bool(node.get(sketch_ops.FACE_NORMAL_KEY)),
-                join_target=sketch_ops.extrusion_join_target(node),
+                join_target=join_target,
                 region=sketch_ops.region_request(sketch_ops.extrusion_mode(node)), **sketch_ops.extrusion_extras(node),
             )
         elif action == "loop_split":
@@ -105,6 +107,10 @@ def update_preview(options, context):
             context, replace=(options.root, node) if not move_operand else (), matrix=matrix, overlay_only=move_operand,
         )
         _history_previews[key] = preview
+    if not move_operand:
+        # Switched to Same Body: the preview holds the body the extrusion starts from, too.
+        consumed = (node.cad_workbench_operand_a,) if values.get("extrude_body") == "SAME" else ()
+        preview.replace = frozenset(obj.session_uid for obj in (options.root, node, *consumed) if obj is not None)
     if preview.matrix != matrix:
         preview.matrix = matrix
         if not preview.overlay_only and preview.result is not None:
@@ -147,6 +153,7 @@ class CADWORKBENCH_PG_history_options(bpy.types.PropertyGroup):
     tension: FloatProperty(name="Tension", min=0, max=1, precision=2, update=update_preview)
     end_radius: FloatProperty(name="End Radius (mm)", min=0.001, precision=3, update=update_preview)
     overdrive: BoolProperty(name="Overdrive", update=update_preview, description=chamfers.OVERDRIVE_TOOLTIP)
+    extrude_body: EnumProperty(name="Result", items=sketch_ops.EXTRUDE_BODIES, update=update_preview)
     operation: EnumProperty(name="Operation", items=BOOLEANS, update=update_preview)
     axis_plane: EnumProperty(name="Plane", items=[(plane, plane, "") for plane in ("XY", "XZ", "YZ")]
                              + [("CUSTOM", "Face", "A picked face's plane")])
@@ -195,7 +202,7 @@ def parameters(context, obj, index):
             return "face_offset", {"distance": distance}, {"kind": kind, "index": index}
     elif obj.get(PRIMITIVE_KEY):
         values = dict(zip(PRIMITIVE_FIELDS[obj[PRIMITIVE_KEY]], obj[DIMENSIONS_KEY]))
-        values["position"] = obj.matrix_world.translation * millimeters_per_unit(context.scene)
+        values["position"] = placement(obj).translation * millimeters_per_unit(context.scene)
         return "primitive", values, {}
     elif direct_features.FEATURE_KEY in obj:
         step = direct_features.settings_for(obj)
@@ -237,6 +244,8 @@ def parameters(context, obj, index):
         values = {"distance": obj[curves.EXTRUSION_KEY]}
         if not obj.get(sketch_ops.FACE_SET_KEY):
             values["face"] = obj[curves.FACE_EXTRUSION_KEY]
+        if obj.get(sketch_ops.FACE_NORMAL_KEY):
+            values["extrude_body"] = sketch_ops.extrusion_body(obj)
         return "extrude_region", values, {}
     elif curves.EXTRUSION_KEY in obj:
         return "extrude_curve", {"axis": obj.get(curves.EXTRUSION_AXIS_KEY, "PROFILE"),
@@ -332,7 +341,7 @@ def draw_settings(context, layout):
         if offset_tools.is_feature(obj, "THICKEN"):
             row.operator("cad_workbench.thicken", text="Thickness Settings", icon="MOD_SOLIDIFY").target = obj.name
         elif offset_tools.is_feature(obj, "SHELL"):
-            row.operator("cad_workbench.shell", text="Shell Settings", icon="MOD_SOLIDIFY").target = obj.name
+            row.operator("cad_workbench.shell", text="Shell Settings", icon="MOD_WIREFRAME").target = obj.name
         elif offset_tools.is_feature(obj, "PIPE"):
             row.operator("cad_workbench.pipe", text="Pipe Settings", icon="MOD_SKIN").target = obj.name
         else:
@@ -351,6 +360,11 @@ def draw_settings(context, layout):
         row.operator_context = "INVOKE_REGION_WIN"
         row.operator("cad_workbench.bridge_curve", text="Bridge Settings", icon="IPO_BEZIER").target = obj.name
         return
+    if bridge_surface.KEY in obj:
+        row = panel.row()
+        row.operator_context = "INVOKE_REGION_WIN"
+        row.operator("cad_workbench.bridge_surface", text="Bridge Settings", icon="SMOOTHCURVE").target = obj.name
+        return
     if mirror.MIRROR_KEY in obj:
         step = mirror.settings_of(obj)
         source = obj.cad_workbench_operand_a
@@ -368,7 +382,7 @@ def draw_settings(context, layout):
     if surface_edit.KEY in obj:
         row = panel.row()
         row.operator_context = "INVOKE_REGION_WIN"
-        row.operator("cad_workbench.edit_surface", text="Edit Control Points", icon="SURFACE_DATA").target = obj.name
+        row.operator("cad_workbench.edit_surface", text="Edit Control Points", icon="MESH_GRID").target = obj.name
         return
     from . import move_topology
 
@@ -388,6 +402,11 @@ def draw_settings(context, layout):
         return
     if face_tools.REMOVE_FACE_KEY in obj:
         removed = json.loads(obj[face_tools.REMOVE_FACE_KEY])
+        if removed.get("dissolve"):
+            edges = [removed["edge"], *removed.get("edges", ())]
+            text = f"Cut edge {edges[0]} removed" if len(edges) == 1 else f"{len(edges)} cut edges removed"
+            panel.label(text=text, icon="EDGESEL")
+            return
         faces = [removed["face"], *removed.get("faces", ())]
         text = f"Face {faces[0]} removed" if len(faces) == 1 else f"Faces {', '.join(map(str, sorted(faces)))} removed"
         panel.label(text=text, icon="FACESEL")
@@ -433,6 +452,8 @@ def draw_settings(context, layout):
             label = {"ROUND": "Radius (mm)", "CHORDAL": "Chord Width (mm)",
                      "VARIABLE": "Start Radius (mm)"}.get(options.profile, "Setback (mm)")
             panel.prop(options, widget, text=label)
+        elif field == "extrude_body":
+            panel.row(align=True).prop(options, field, expand=True)
         elif action == "array" and field in arrays.SURFACE_LABELS:
             panel.prop(options, widget, text=arrays.SURFACE_LABELS[field])
         elif action == "primitive" and obj.get(PRIMITIVE_KEY) == "CAPSULE" and field == "height":
@@ -555,6 +576,8 @@ class CADWORKBENCH_OT_history_apply(bpy.types.Operator):
             else:
                 if action == "mirror":
                     values["plane"] = values.pop("axis_plane")
+                if "extrude_body" in values:
+                    values["body"] = values.pop("extrude_body")
                 command = getattr(bpy.ops.cad_workbench, action)
                 if command("EXEC_DEFAULT", target=obj.name, **values, **fixed) != {"FINISHED"}:
                     return {"CANCELLED"}
@@ -595,14 +618,17 @@ class CADWORKBENCH_OT_history_move(bpy.types.Operator):
         self.node = options.node
         self.start = Vector(options.position)
         self.scale = millimeters_per_unit(context.scene)
+        # The position is the primitive's own; the body made from it may have been moved since.
+        self.offset = history_highlight.history_offset(options.root, options.node)
         if self.drag:
             if context.region is None or context.region_data is None:
                 return {"CANCELLED"}
             self.origin_mouse = Vector((event.mouse_x - context.region.x, event.mouse_y - context.region.y))
             if self.axis >= 0:
-                world = self.start / self.scale
+                world = self.offset @ (self.start / self.scale)
                 step = Vector((0, 0, 0))
                 step[self.axis] = 1 / self.scale
+                step = self.offset.to_3x3() @ step
                 begin = location_3d_to_region_2d(context.region, context.region_data, world)
                 end = location_3d_to_region_2d(context.region, context.region_data, world + step)
                 if begin is None or end is None or (end - begin).length_squared < 1e-8:
@@ -628,16 +654,19 @@ class CADWORKBENCH_OT_history_move(bpy.types.Operator):
                 delta = (co - self.origin_mouse).dot(self.pixels_per_mm) / self.pixels_per_mm.length_squared
                 direction = Vector(tuple(float(i == self.axis) for i in range(3)))
                 exclude = {options.root, self.node, *options.root.children_recursive}
-                position[self.axis] += self.scale * snapping.axis_hit(
-                    context, event, self.start / self.scale, direction, delta / self.scale,
-                    exact=click, exclude=exclude,
+                direction = self.offset.to_3x3() @ direction
+                stretch = direction.length
+                position[self.axis] += self.scale / stretch * snapping.axis_hit(
+                    context, event, self.offset @ (self.start / self.scale), direction / stretch,
+                    delta * stretch / self.scale, exact=click, exclude=exclude,
                 )
             else:
-                world = self.start / self.scale
-                position = region_2d_to_location_3d(context.region, context.region_data, co, world) * self.scale
+                world = self.offset @ (self.start / self.scale)
+                to_own = self.offset.inverted_safe()
+                position = to_own @ region_2d_to_location_3d(context.region, context.region_data, co, world) * self.scale
                 if self.drag:
                     origin = region_2d_to_location_3d(context.region, context.region_data, self.origin_mouse, world)
-                    position += self.start - origin * self.scale
+                    position += self.start - to_own @ origin * self.scale
             options.position = position
             self.area.tag_redraw()
             if click:
@@ -671,8 +700,9 @@ def placement_preview(context):
         model = viewport.geometry(context, obj)
     if model is None:
         return None
-    matrix = obj.matrix_world.copy()
-    matrix.translation = Vector(options.position) / millimeters_per_unit(context.scene)
+    matrix = history_highlight.history_matrix(options.root, obj)
+    offset = history_highlight.history_offset(options.root, obj)
+    matrix.translation = offset @ (Vector(options.position) / millimeters_per_unit(context.scene))
     return matrix, model, operand
 
 
@@ -730,14 +760,16 @@ class CADWORKBENCH_GGT_history_move(bpy.types.GizmoGroup):
             for arrow, _ in self.arrows:
                 arrow.hide = True
             return
-        origin = Vector(options.position) / millimeters_per_unit(context.scene)
+        offset = history_highlight.history_offset(options.root, options.node)
+        origin = offset @ (Vector(options.position) / millimeters_per_unit(context.scene))
         rotation = context.region_data.view_rotation
         matrix = rotation.to_matrix().to_4x4()
         matrix.translation = origin
         self.center.matrix_basis = matrix
         self.center.hide = False
         eye = rotation @ Vector((0, 0, 1))
-        for arrow, direction in self.arrows:
+        for arrow, axis in self.arrows:
+            direction = (offset.to_3x3() @ axis).normalized()
             basis = direction.to_track_quat("Z", "Y").to_matrix().to_4x4()
             basis.translation = origin
             arrow.matrix_basis = basis

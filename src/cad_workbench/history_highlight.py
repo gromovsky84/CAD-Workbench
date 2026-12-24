@@ -2,13 +2,16 @@
 """Draw the selected history step over the current CAD result."""
 
 from collections import defaultdict
+from itertools import pairwise
 import json
+import math
 
 import gpu
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
-from . import HISTORY_FACES_KEY, PRIMITIVE_KEY, direct_steps, face_tools, viewport
+from . import (HISTORY_FACES_KEY, PRIMITIVE_KEY, direct_features, direct_steps, face_tools, history_inputs,
+               move_topology, operands, placement, sketch_ops, surface_edit, viewport)
 
 
 COLOR = (0.25, 0.78, 1.0)
@@ -24,10 +27,179 @@ def reset():
     _highlights.clear()
 
 
+def history_path(root, node):
+    """The steps from `root` down to `node`, both included; empty when `root` was not built from it."""
+    stack, seen = [(root,)], set()
+    while stack:
+        path = stack.pop()
+        step = path[-1]
+        if step == node:
+            return path
+        if step is None or step in seen:
+            continue
+        seen.add(step)
+        stack.extend((*path, source) for source in reversed(history_inputs(step)))
+    return ()
+
+
+def geometry_frame(step):
+    """The world frame a step's B-rep was computed in: its source's for a step that edits one body (it is
+    parented to the source), the world itself for steps that join placed bodies."""
+    parent = step.parent
+    if parent is not None and (parent in operands(step) or parent in history_inputs(step)):
+        return placement(parent)
+    return Matrix.Identity(4)
+
+
+def history_matrix(root, node):
+    """Where the geometry of a history step sits in the body `root` shows now. A hidden source keeps the
+    place it had when it was consumed, so a body moved later leaves it behind."""
+    path = history_path(root, node)
+    if not path:
+        return placement(node)
+    matrix = placement(root)
+    for user, step in pairwise(path):
+        if step.visible_get():
+            matrix = placement(step)   # still a body or curve of its own, drawn where it stands
+        else:
+            matrix = matrix @ geometry_frame(user).inverted_safe() @ placement(step)
+    return matrix.copy()
+
+
+def history_offset(root, node):
+    """From the step's own world placement to where its geometry sits in the finished body."""
+    return history_matrix(root, node) @ placement(node).inverted_safe()
+
+
+def moves_faces(step):
+    """Whether the step carries faces of its source to new places instead of only trimming or adding faces."""
+    if direct_features.FEATURE_KEY in step:
+        return direct_features.settings_for(step)["kind"] == "PUSH_FACE"
+    return move_topology.KEY in step or surface_edit.KEY in step
+
+
+def surviving_faces(old, new, to_old):
+    """{face of `new`: the face of `old` it is a piece of}, for the faces that still lie on the old surface."""
+    if old.tree is None or new.tree is None:
+        return {}
+    stretch = max(column.length for column in to_old.to_3x3().col)
+    curved = max(2e-6, 2 * (stretch * new.deflection + old.deflection))
+    extent = max((abs(value) for axis in old.bounds for value in axis), default=0.0)
+    flat = max(2e-6, 1e-6 * extent)   # float32 vertices of a big body are off by more than a fixed step
+    pieces = defaultdict(list)
+    for face, indices in zip(new.faces, new.triangles):
+        pieces[face].append(indices)
+    found = {}
+    for face, triangles in pieces.items():
+        kind = new.types[face - 1]
+        samples = sorted({part * (len(triangles) - 1) // 4 for part in range(5)})
+        votes = defaultdict(int)
+        for index in samples:
+            first, second, third = (new.vertices[i] for i in triangles[index])
+            nearest, _, triangle, distance = old.tree.find_nearest(to_old @ ((first + second + third) / 3))
+            if nearest is None:
+                continue
+            source = old.faces[triangle]
+            if old.types[source - 1] == kind and distance <= (flat if kind == "Plane" else curved):
+                votes[source] += 1
+        if votes:
+            source = max(votes, key=votes.get)
+            if 2 * votes[source] > len(samples):
+                found[face] = source
+    return found
+
+
+def face_measures(model):
+    """{face: (area, centre)}."""
+    areas, centres = defaultdict(float), {}
+    for face, (i, j, k) in zip(model.faces, model.triangles):
+        a, b, c = model.vertices[i], model.vertices[j], model.vertices[k]
+        area = (b - a).cross(c - a).length / 2
+        areas[face] += area
+        centres[face] = centres.get(face, Vector((0, 0, 0))) + area * (a + b + c) / 3
+    return {face: (area, centres[face] / area) for face, area in areas.items() if area > 0}
+
+
+def face_neighbours(model):
+    users = defaultdict(set)
+    for face, edges in enumerate(model.face_edges, 1):
+        for edge in edges:
+            users[edge].add(face)
+    return {face: set().union(*(users[edge] for edge in edges)) - {face}
+            for face, edges in enumerate(model.face_edges, 1)}
+
+
+def carried_faces(old, new, to_old):
+    """surviving_faces() plus the faces a push or a moved vertex carried off their surface: paired by their
+    type, the surviving faces around them, their size and how far they went, the closest pairs first."""
+    found = surviving_faces(old, new, to_old)
+    kept = set(found.values())
+    before, after = face_measures(old), face_measures(new)
+    around_old, around_new = face_neighbours(old), face_neighbours(new)
+    stretch = max(column.length for column in to_old.to_3x3().col)
+    size = max(Vector([high - low for low, high in old.bounds]).length, 1e-9)
+    pairs = []
+    for face in after.keys() - found.keys():
+        beside = {found[other] for other in around_new.get(face, ()) if other in found}
+        area, centre = after[face]
+        centre = to_old @ centre
+        for source in before.keys() - kept:
+            if old.types[source - 1] != new.types[face - 1]:
+                continue
+            source_area, source_centre = before[source]
+            distance = (centre - source_centre).length / size
+            if distance > 1:
+                continue
+            reference = around_old.get(source, set()) & kept
+            union = reference | beside
+            differ = 1 - len(reference & beside) / len(union) if union else 0
+            grown = abs(math.log(area * stretch * stretch / source_area))
+            pairs.append((differ + distance + 0.5 * grown, face, source))
+    used = set()
+    for _, face, source in sorted(pairs):
+        if face not in found and source not in used:
+            found[face] = source
+            used.add(source)
+    return found
+
+
+def faces_now(context, root, node, model, faces):
+    """The faces of the finished body `root` that the given faces of the step `node` became."""
+    path = history_path(root, node)[::-1]
+    final = viewport.geometry(context, root)
+    if not path or final is None or not faces:
+        return ()
+
+    def follow(source, first, target, second, faces, match):
+        to_first = history_matrix(root, source).inverted_safe() @ history_matrix(root, target)
+        return {face for face, origin in match(first, second, to_first).items() if origin in faces}
+
+    direct = surviving_faces(model, final, history_matrix(root, node).inverted_safe() @ placement(root))
+    result = {face for face, origin in direct.items() if origin in faces}
+    if set(faces) <= set(direct.values()) or not any(moves_faces(step) for step in path[1:]):
+        return tuple(result)
+    # Meshed side by side: hidden steps are rebuilt without a mesh.
+    viewport.prefetch(context, [step for pair in pairwise(path) if moves_faces(pair[1]) for step in pair])
+    current, shape, tracked = node, model, set(faces)
+    for source, step in pairwise(path):
+        if not moves_faces(step):
+            continue
+        before, after = viewport.geometry(context, source), viewport.geometry(context, step)
+        if before is None or after is None:
+            return tuple(result)
+        if source != current:
+            tracked = follow(current, shape, source, before, tracked, surviving_faces)
+        tracked = follow(source, before, step, after, tracked, carried_faces)
+        current, shape = step, after
+    if current != root:
+        tracked = follow(current, shape, root, final, tracked, surviving_faces)
+    return tuple(result | tracked)
+
+
 def changed_faces(obj, model, source, original):
     if original is None or original.tree is None or model.tree is None:
         return ()
-    to_source = source.matrix_world.inverted_safe() @ obj.matrix_world
+    to_source = placement(source).inverted_safe() @ geometry_frame(obj)
     stretch = max(column.length for column in to_source.to_3x3().col)
     tolerance = 2 * (stretch * model.deflection + original.deflection)
     triangles = defaultdict(list)
@@ -51,6 +223,15 @@ def changed_faces(obj, model, source, original):
     return tuple(faces)
 
 
+def added_faces(obj, model, source, original):
+    """The faces an extrusion joined to its body added to it. A side of the body that merged with a new wall in
+    its plane is a face the body had, whichever part of it the samples of changed_faces() fall on."""
+    to_source = placement(source).inverted_safe() @ geometry_frame(obj)
+    kept = set(surviving_faces(original, model, to_source))
+    kept.update(surviving_faces(model, original, to_source.inverted_safe()).values())
+    return tuple(sorted(set(model.faces) - kept))
+
+
 def cylinder_faces(obj, model, index):
     steps = direct_steps(obj)
     if not model.cylinder or not 0 <= index < len(steps):
@@ -66,7 +247,9 @@ def cylinder_faces(obj, model, index):
 
 class Highlight:
     def __init__(self, node, obj, model, faces=(), *, outline_only=False):
+        """Marks `faces` of `obj`, the finished body or an earlier step of it, for the picked step `node`."""
         self.node, self.obj, self.model = node, obj, model
+        self.final = None   # the finished body's mesh the mark was made for
         self.faces = frozenset(faces)
         self.outline_only = outline_only
         self.prepared = False
@@ -97,8 +280,8 @@ class Highlight:
     def draw(self, context, root, scale, *, wireframe=False):
         self.prepare()
         with gpu.matrix.push_pop():
-            gpu.matrix.multiply_matrix(self.obj.matrix_world)
-            through = self.obj != root and not wireframe
+            gpu.matrix.multiply_matrix(history_matrix(root, self.obj))
+            through = self.node != root and not wireframe
             if self.fill is not None and not wireframe:
                 shader, batch = self.fill
                 shader.bind()
@@ -126,6 +309,12 @@ def prepare(context, options):
     model = viewport.geometry(context, node)
     if model is None:
         return
+    root = options.root
+
+    def show(mark):
+        mark.final = viewport.geometry(context, root)
+        _highlights[context.area.as_pointer()] = mark
+
     source = node.cad_workbench_operand_a
     faces = ()
     if options.index >= 0:
@@ -136,17 +325,34 @@ def prepare(context, options):
         faces = json.loads(node[HISTORY_FACES_KEY])
     elif source is not None:
         original = viewport.geometry(context, source)
-        if original and face_tools.REMOVE_FACE_KEY in node:
+        if original and face_tools.REMOVE_FACE_KEY in node and "face" in json.loads(node[face_tools.REMOVE_FACE_KEY]):
             face = json.loads(node[face_tools.REMOVE_FACE_KEY])["face"]
-            mark = Highlight(node, source, original, (face,), outline_only=True)
-            _highlights[context.area.as_pointer()] = mark
+            show(Highlight(node, source, original, (face,), outline_only=True))
             return
-        faces = changed_faces(node, model, source, original)
-    _highlights[context.area.as_pointer()] = Highlight(node, node, model, faces)
+        if original and direct_features.FEATURE_KEY in node and moves_faces(node):
+            # The pushed faces themselves, not the walls that grew with them.
+            settings = direct_features.settings_for(node)
+            pushed = set(settings.get("faces") or [settings["face"]])
+            to_source = placement(source).inverted_safe() @ geometry_frame(node)
+            faces = [face for face, origin in carried_faces(original, model, to_source).items() if origin in pushed]
+        if original and sketch_ops.extrusion_join_target(node) == source:
+            faces = added_faces(node, model, source, original)
+        faces = faces or changed_faces(node, model, source, original)
+    if node == root or root is None:
+        show(Highlight(node, node, model, faces))
+    elif current := faces_now(context, root, node, model, faces):
+        # Marked on the finished body itself: later steps may have moved or trimmed these faces.
+        show(Highlight(node, root, viewport.geometry(context, root), current))
+    else:
+        # Nothing of the step is left on the body (or it is still a body of its own): its outline as it was.
+        show(Highlight(node, node, model, faces, outline_only=not node.visible_get()))
 
 
 def active(context, options):
     if options is None or context.area is None:
         return None
     mark = _highlights.get(context.area.as_pointer())
+    if mark and mark.node == options.node and mark.final is not viewport.geometry(context, options.root):
+        prepare(context, options)   # the body was rebuilt since: its faces are numbered anew
+        mark = _highlights.get(context.area.as_pointer())
     return mark if mark and mark.node == options.node else None

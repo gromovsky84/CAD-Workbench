@@ -224,13 +224,14 @@ class DialogPanel:
         context = bpy.context
         return max(1.0, context.preferences.system.ui_scale) * getattr(context.scene, "cad_workbench_panel_scale", 1.0)
 
-    def __init__(self, context, operator, title, *, passive=False, draw_method="draw"):
-        """`passive`: a settings panel shown beside a running tool (curve drawing). It has no OK or Cancel,
-        handles only what happens on the panel, and leaves every other event to the tool."""
+    def __init__(self, context, operator, title, *, passive=False, draw_method="draw", on_confirm=None):
+        """`passive`: a settings panel shown beside a running tool (curve drawing). It handles only what happens
+        on the panel and leaves every other event to the tool. It has OK and Cancel only with `on_confirm`, the
+        tool's own finish: called with the context, it closes the panel itself or keeps it open on an error."""
         from . import cad_ui
 
         self.operator, self.title = operator, title
-        self.passive, self.draw_method = passive, draw_method
+        self.passive, self.draw_method, self.on_confirm = passive, draw_method, on_confirm
         self.area, self.region = context.area, context.region
         self.workspace, self.scene = context.workspace, context.scene
         self.pressed = self.drag = self.editing = None
@@ -307,7 +308,7 @@ class DialogPanel:
 
     def layout(self, context):
         rows = self.rows(context)
-        if not self.passive:
+        if not self.passive or self.on_confirm is not None:
             rows.append([("CONFIRM", None, None, "OK"), ("CANCEL", None, None, "Cancel")])
         toolbar = next((item for item in self.area.regions if item.type == "TOOLS"), None)
         offset = toolbar.x + toolbar.width - self.region.x if toolbar and context.space_data.show_region_toolbar else 0
@@ -601,6 +602,8 @@ class DialogPanel:
             self.area.tag_redraw()
 
     def confirm(self, context):
+        if self.on_confirm is not None:
+            return self.on_confirm(context)
         self.close(context)
         result = self.operator.execute(context)
         # RUNNING_MODAL: the operator goes on in its own modal() (Loft computing), under the same handler.

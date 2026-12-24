@@ -10,7 +10,7 @@ from . import (
     BREP_KEY, FACE_TYPES_KEY, FILLET_FACES_KEY, HISTORY_HIDDEN_KEY, JUNCTIONS_KEY, PREVIEW_HINTS_KEY, SURFACE_KEY,
     ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY,
     cad_mode, chamfers, curves,
-    direct, direct_features, direct_steps, face_tools, history_inputs, rebuild_history, run_engine, sketch_ops,
+    direct, direct_features, direct_steps, face_tools, history_inputs, placement, rebuild_history, run_engine, sketch_ops,
     show_history_source, viewport,
 )
 
@@ -159,7 +159,7 @@ def compatible_source(obj):
     source = obj.cad_workbench_operand_a
     if source is None or not source.get(BREP_KEY):
         return None
-    if all(abs(a - b) < 1e-7 for row_a, row_b in zip(obj.matrix_world, source.matrix_world)
+    if all(abs(a - b) < 1e-7 for row_a, row_b in zip(placement(obj), placement(source))
            for a, b in zip(row_a, row_b)):
         return source
     return None
@@ -260,7 +260,7 @@ class CADWORKBENCH_OT_history_remove(bpy.types.Operator):
         for entry in affected:
             for child in tuple(entry.children):
                 if child not in affected:
-                    matrix = child.matrix_world.copy()
+                    matrix = placement(child).copy()
                     child.parent = source if entry == node and source is not None else None
                     child.matrix_world = matrix
         for entry in affected:

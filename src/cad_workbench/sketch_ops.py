@@ -9,8 +9,8 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 from mathutils import Vector
 
 from . import (
-    BREP_KEY, SURFACE_KEY, apply_solid, creation_collection, hide_history_source, millimeters_per_unit,
-    rebuild_history, run_engine,
+    BREP_KEY, HISTORY_HIDDEN_KEY, SURFACE_KEY, apply_solid, creation_collection, hide_history_source,
+    millimeters_per_unit, placement, rebuild_history, run_engine, show_history_source,
     start_engine_request, viewport,
 )
 from . import curves
@@ -24,7 +24,7 @@ def relative_profile(context, obj, reference, overrides=None):
         obj_local = obj.matrix_parent_inverse @ obj.matrix_basis
         reference_local = reference.matrix_parent_inverse @ reference.matrix_basis
         return transformed_profile(context, obj, reference_local.inverted_safe() @ obj_local, overrides)
-    return profile_in_plane(context, obj, reference.matrix_world, overrides)
+    return profile_in_plane(context, obj, placement(reference), overrides)
 
 
 def flat_profile(item):
@@ -47,7 +47,7 @@ def flat_profile(item):
 
 
 def profile_in_plane(context, obj, matrix, overrides=None):
-    return transformed_profile(context, obj, matrix.inverted_safe() @ obj.matrix_world, overrides)
+    return transformed_profile(context, obj, matrix.inverted_safe() @ placement(obj), overrides)
 
 
 def transformed_profile(context, obj, transform, overrides=None):
@@ -76,6 +76,11 @@ EXTRUDE_MODES = (
     ("DIRECTION", "Direction", "All faces move as one block in one common direction (their mean normal): "
                                "straight, parallel side walls"),
 )
+EXTRUDE_BODIES = (
+    ("NEW", "New Body", "The extrusion is a body of its own beside the one it starts from"),
+    ("SAME", "Same Body", "The extrusion becomes part of the body or surface it starts from. "
+                          "Dragged inward, it cuts a pocket into it"),
+)
 _trim_markers = {}
 
 
@@ -90,7 +95,7 @@ def build_regions(context, sources, overrides=None, reference=None, *, allow_emp
         from . import sketch_editor
 
         if reference.get(sketch_editor.SKETCH_GROUP):
-            plane = reference.matrix_world
+            plane = placement(reference)
             sources = [obj for obj in sources if sketch_editor.coplanar(context, obj, plane)]
     else:
         reference = sources[0]
@@ -102,13 +107,13 @@ def build_regions(context, sources, overrides=None, reference=None, *, allow_emp
 
 
 def extrusion_base(source, *, along_normal=False, anchor=None):
+    """The body an extrusion can become part of: the one its faces are on (a solid or an open surface), or the
+    solid its sketch is drawn on."""
     if along_normal:
-        base = source
-    else:
-        anchor = anchor if anchor is not None else source.cad_workbench_operand_a
-        from . import sketch_editor
+        return source if source is not None and source.get(BREP_KEY) else None
+    from . import sketch_editor
 
-        base = sketch_editor.sketch_host(anchor)
+    base = sketch_editor.sketch_host(anchor if anchor is not None else source.cad_workbench_operand_a)
     return base if base is not None and base.get(BREP_KEY) and not base.get(SURFACE_KEY) else None
 
 
@@ -147,16 +152,37 @@ def store_extras(obj, taper=0.0, inset=0.0, deltas=()):
         del obj[FACE_DELTAS_KEY]
 
 
-def update_face_extrusion(context, obj, distance, mode, face=None, **extras):
+def extrusion_body(feature):
+    return "SAME" if extrusion_join_target(feature) is not None else "NEW"
+
+
+def body_target(obj, body):
+    """The body a face extrusion step is part of once `body` ("NEW" or "SAME") applies to it."""
+    if body in (None, extrusion_body(obj)) or not obj.get(FACE_NORMAL_KEY):
+        return extrusion_join_target(obj)
+    if body == "NEW":
+        return None
+    source = extrusion_base(obj.cad_workbench_operand_a, along_normal=True)
+    if source is None:
+        raise ValueError("The body this extrusion starts from is missing.")
+    if source.get(HISTORY_HIDDEN_KEY):
+        raise ValueError("Same Body is not possible here: a later step already uses the body this starts from.")
+    return source
+
+
+def update_face_extrusion(context, obj, distance, mode, face=None, body=None, **extras):
     """Rebuild an existing face extrusion step with a new distance, mode, Taper, Inset or per-face lengths
-    (History settings, the panel left open after the drag). Extras not given keep their stored values."""
+    (History settings, the panel left open after the drag). Extras not given keep their stored values.
+    `body`: "NEW" or "SAME" (EXTRUDE_BODIES), None keeps what the step has."""
+    before = extrusion_join_target(obj)
+    target = body_target(obj, body)
     faces = obj.get(FACE_SET_KEY, ())
     along_normal = bool(obj.get(FACE_NORMAL_KEY))
     mode = mode if faces and along_normal else "SEPARATE"
     extras = {**extrusion_extras(obj), **extras} if along_normal else {}
     result = build_face_extrusion(context, obj.cad_workbench_operand_a,
                                   faces[0] if faces else face or obj[curves.FACE_EXTRUSION_KEY], distance,
-                                  along_normal=along_normal, join_target=extrusion_join_target(obj), faces=faces,
+                                  along_normal=along_normal, join_target=target, faces=faces,
                                   region=region_request(mode), **extras)
     rebuild_history(context, {obj: result})
     obj[curves.EXTRUSION_KEY] = distance
@@ -166,6 +192,13 @@ def update_face_extrusion(context, obj, distance, mode, face=None, **extras):
         obj[FACE_REGION_KEY] = "" if mode == "SEPARATE" else mode
     if along_normal:
         store_extras(obj, **extras)
+    if target != before:
+        # The body it starts from is used up by Same Body and stands on its own again with New Body.
+        obj[FACE_JOIN_KEY] = target is not None
+        if target is not None:
+            hide_history_source(context, target)
+        else:
+            show_history_source(context, before)
 
 
 def extrusion_topology(feature):
@@ -196,7 +229,7 @@ def face_extrusion_request(context, source, face, distance, pending=None, *, alo
         request["join"] = True
         if join_target != source:
             base = pending.get(join_target)
-            transform = source.matrix_world.inverted_safe() @ join_target.matrix_world
+            transform = placement(source).inverted_safe() @ placement(join_target)
             scale = millimeters_per_unit(context.scene)
             request["base"] = {
                 "brep": base["brep"] if base is not None else join_target[BREP_KEY],
@@ -288,6 +321,7 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
     taper: FloatProperty(name="Taper (°)", description="Walls lean in by this angle (out when negative)",
                          soft_min=-60, soft_max=60, min=-89, max=89)
     inset: FloatProperty(name="Inset (mm)", description="Pull the extrusion's foot in from the outline")
+    body: EnumProperty(name="Result", items=EXTRUDE_BODIES, default="NEW")
 
     def invoke(self, context, event):
         obj = bpy.data.objects.get(self.target)
@@ -295,7 +329,7 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
             if obj is None or curves.FACE_EXTRUSION_KEY not in obj:
                 return {"CANCELLED"}
             self.face, self.distance = extrusion_topology(obj)["face"], obj[curves.EXTRUSION_KEY]
-            self.mode = extrusion_mode(obj)
+            self.mode, self.body = extrusion_mode(obj), extrusion_body(obj)
             extras = extrusion_extras(obj)
             self.taper, self.inset = extras.get("taper", 0.0), extras.get("inset", 0.0)
         elif not self.properties.is_property_set("face"):
@@ -322,6 +356,7 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
         if obj is not None and obj.get(FACE_NORMAL_KEY):
             self.layout.prop(self, "taper")
             self.layout.prop(self, "inset")
+            self.layout.row(align=True).prop(self, "body", expand=True)
 
     def execute(self, context):
         obj = bpy.data.objects.get(self.target) if self.target else None
@@ -333,8 +368,11 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
                 result = build_face_extrusion(context, source, self.face, self.distance)
                 add_face_extrusion(context, source, self.face, self.distance, result)
             else:
-                extras = {"taper": self.taper, "inset": self.inset} if obj.get(FACE_NORMAL_KEY) else {}
-                update_face_extrusion(context, obj, self.distance, self.mode, face=self.face, **extras)
+                # History's Apply passes only what its panel shows: the rest stays as the step has it.
+                given = [key for key in ("taper", "inset", "body") if self.properties.is_property_set(key)]
+                extras = {key: getattr(self, key) for key in given} if obj.get(FACE_NORMAL_KEY) else {}
+                mode = self.mode if self.properties.is_property_set("mode") else extrusion_mode(obj)
+                update_face_extrusion(context, obj, self.distance, mode, face=self.face, **extras)
         except curves.ERRORS as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -688,8 +726,8 @@ def add_split_point(context, obj, point):
     index = split_segment(sketch, point)
     if min((Vector(item) - Vector(point)).length for item in points) < 1e-3:
         raise ValueError("There is already a point here.")
-    sketch = curves.shift_joints(sketch, index + 1, 1)
-    sketch["points"] = [*points[:index + 1], list(point), *points[index + 1:]]
+    sketch = curves.insert_sketch_point(sketch, index)   # halfway to the next point, with its own knot if needed
+    sketch["points"][index + 1] = list(point)
     curves.commit_points(context, {obj: (curves.SKETCH_KEY, json.dumps(sketch))})
     return index + 1
 
@@ -817,7 +855,6 @@ def trim_request(context, obj, edge, point, cutters, action="TRIM"):
 def draw_tools(layout, obj):
     column = layout.column(align=True)
     column.operator("cad_workbench.trim_curve")
-    column.operator("cad_workbench.regions")
     if obj is not None and curves.REGION_KEY in obj:
         column.operator("cad_workbench.extrude_region")
 

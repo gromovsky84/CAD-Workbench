@@ -264,6 +264,8 @@ class OffsetControls:
                         self.editing = None
                         self.drag = mouse, direction, ratio, self.operator.distance
             elif event.value == "RELEASE":
+                if self.drag is not None and hasattr(self.operator, "snap_distance"):
+                    snapping.show_axis_cue(context)
                 self.drag = None
                 field_drag, self.field_drag = self.field_drag, None
                 control, self.pressed = self.pressed, None
@@ -306,9 +308,12 @@ class OffsetControls:
                 self.update_field_cursor(context, cad_move.pointer_position(context, event))
         elif event.type == "MOUSEMOVE" and self.drag is not None:
             start, direction, ratio, distance = self.drag
-            event = snapping.fine_event(self, event, self.drag)
-            delta = (cad_move.pointer_position(context, event) - start).dot(direction)
-            self.change(context, "distance", distance + delta * ratio)
+            fine = snapping.fine_event(self, event, self.drag)
+            delta = (cad_move.pointer_position(context, fine) - start).dot(direction)
+            value = distance + delta * ratio
+            if (snap := getattr(self.operator, "snap_distance", None)) is not None:
+                value = snap(context, event, value, ratio)   # Mirror: the plane sticks to vertices and faces
+            self.change(context, "distance", value)
         self.area.tag_redraw()
         return {"RUNNING_MODAL"}
 

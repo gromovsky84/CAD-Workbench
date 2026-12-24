@@ -223,6 +223,10 @@ class CADWORKBENCH_OT_move_topology(bpy.types.Operator):
         direction = None if self.axis is None else Vector(tuple(float(i == self.axis) for i in range(3)))
         active = (snapping.ctrl_geometry_modes(context, event, fallback=("VERTEX", "EDGE_MIDPOINT", "EDGE", "FACE"))
                   if not self.typed else set())
+        if active:
+            # Vertices always count while Ctrl is held, whatever the scene's snap settings hold (Face or Grid
+            # alone left nothing to line a vertex up with).
+            active |= {"VERTEX", "EDGE_MIDPOINT"}
         if direction is None:
             free = cad_move.view_plane_offset(region, view, self.pointer, mouse, self.pivot)
         else:
@@ -238,6 +242,12 @@ class CADWORKBENCH_OT_move_topology(bpy.types.Operator):
                                                    curved_face=True)):
             target, label = hit[0], hit[1]
             snapping.show_axis_cue(context, target, label)
+        elif active and direction is not None and (reference := snapping.axis_reference(
+                context, self.pivot, direction, mouse, active, exact=False)) is not None:
+            # On an axis: line up with a vertex (of this body too) whose position along the axis is under the
+            # pointer, like Plasticity's axis inference.
+            target, label = reference
+            snapping.show_axis_cue(context, target, f"{label} · aligned {'XYZ'[self.axis]}")
         else:
             snapping.show_axis_cue(context)
         scale = millimeters_per_unit(context.scene)

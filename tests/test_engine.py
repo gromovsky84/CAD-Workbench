@@ -2826,6 +2826,78 @@ def _():
     return f"+{grown[1]:.2f} / {grown[-1]:.2f} mm3"
 
 
+@case("EXTRUDE_FACE joined to an open surface: same shape as on the closed solid, in every mode")
+def extrude_joined_sheet():
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
+
+    def made(faces_of, distance, mode, keep):
+        shape = engine.read_shape(faces_of)
+        faces = list(engine.shape_faces(shape))
+        picked = [index for index, face in enumerate(faces, 1) if keep(engine.extrusion_normal(face))]
+        result = call({"action": "EXTRUDE_FACE", "brep": faces_of, "face": picked[0], "faces": picked, "join": True,
+                       "along_normal": True, "distance": distance, "region": mode})
+        return result, engine.read_shape(result["brep"])
+
+    size = 5000.0
+    body = call({"action": "PRIMITIVE", "primitive": "BOX", "dimensions": [size, size * .6, size * .4],
+                 "start_mm": 0.0})["brep"]
+    sewing = BRepBuilderAPI_Sewing(1e-6)
+    for face in engine.shape_faces(engine.read_shape(body)):
+        if engine.extrusion_normal(face).X() > -.9:   # the end at x = 0 stays open
+            sewing.Add(face)
+    sewing.Perform()
+    sheet = engine.pack_shape(sewing.SewedShape())
+    out = []
+    for mode in (False, True, "DIRECTION"):
+        for distance in (400.0, -400.0):
+            keep = lambda normal: normal.Z() > .9 or normal.Y() < -.9  # noqa: E731
+            solid, closed = made(body, distance, mode, keep)
+            result, opened = made(sheet, distance, mode, keep)
+            assert solid["solid"] and not result["solid"] and engine.is_valid(opened)
+            end = sum(engine.face_area(face) for face in engine.shape_faces(closed)
+                      if engine.face_sense(face)[1].X() < -.9 and abs(engine.face_sense(face)[0].X()) < 1e-6)
+            if distance > 0:
+                end = size * .6 * size * .4   # outward the new end walls close, only the old opening stays
+            gap = engine.face_area(closed) - end - engine.face_area(opened)
+            assert abs(gap) < 1e-3 * size, f"{mode} {distance}: area differs by {gap:.1f}"
+            top = max(engine.shape_faces(opened), key=lambda face: engine.face_sense(face)[0].Z())
+            assert engine.face_sense(top)[1].Z() > .5, "the surface turned inside out"
+            out.append(f"{len(list(engine.shape_faces(opened)))}")
+    return "faces " + "/".join(out)
+
+
+@case("EXTRUDE_FACE on a band round a cylinder: a ring outward, a groove inward, new or same body")
+def extrude_cylinder_band():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    radius, low, band, high = 3000.0, 1000.0, 2500.0, 1500.0
+    body, start = None, 0.0
+    for height in (low, band, high):
+        part = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, start), gp_Dir(0, 0, 1)), radius, height).Shape()
+        body, start = part if body is None else BRepAlgoAPI_Fuse(body, part).Shape(), start + height
+    volume = engine.solid_volume(body)
+    middle = next(index for index, face in enumerate(engine.shape_faces(body), 1)
+                  if engine.is_band(face) and low < engine.face_sense(face)[0].Z() < low + band)
+    for distance in (500.0, 9000.0, -500.0, -2900.0):
+        ring = math.pi * band * ((radius + distance) ** 2 - radius ** 2)
+        for join in (False, True):
+            result = call({"action": "EXTRUDE_FACE", "brep": engine.pack_shape(body), "face": middle, "join": join,
+                           "along_normal": True, "distance": distance})
+            made = engine.solid_volume(engine.read_shape(result["brep"]))
+            expected = volume + ring if join else abs(ring)
+            assert result["solid"] and math.isclose(made, expected, rel_tol=1e-6), f"{distance} {join}: {made}"
+    try:
+        call({"action": "EXTRUDE_FACE", "brep": engine.pack_shape(body), "face": middle, "join": True,
+              "along_normal": True, "distance": -radius - 100})
+    except ValueError as error:
+        assert "shorter distance" in str(error), str(error)
+    else:
+        raise AssertionError("a groove past the axis was accepted")
+    return "+500, +9000, -500, -2900 mm exact"
+
+
 @case("EXTRUDE_FACE on a curved face imprinted on a cylinder: boss outward, pocket inward, new body")
 def _():
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
@@ -3652,6 +3724,81 @@ def diagnostics_zebra_mesh():
     assert dense.get("analysis_mesh") and "analysis_mesh" not in plain
     assert len(dense["triangles"]) > 2 * len(plain["triangles"])
     return f"{len(plain['triangles'])} -> {len(dense['triangles'])} triangles"
+
+
+def flat_sheet(point, normal, half_u, half_v):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+
+    face = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(*point), gp_Dir(*normal)), -half_u, half_u, -half_v, half_v).Face()
+    return {"brep": engine.pack_shape(face), "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]}
+
+
+@case("Bridge Surface: crossing sheets trimmed and joined, ends on a short wall, no trim, tube, errors")
+def bridge_surface():
+    floor, wall = flat_sheet((0, 0, 0), (0, 0, 1), 3000, 3000), flat_sheet((0, 0, 0), (0, 1, 0), 3000, 3000)
+    guess = call({"action": "BRIDGE_SURFACE_GUESS", "surfaces": [floor, wall], "toward": [1, -1, 1]})
+    assert guess["senses"] == [True, False] and 500 < guess["width"] < 3000, guess
+    step = {"action": "BRIDGE_SURFACE", "surfaces": [floor, wall], "senses": [True, False], "width": 1000}
+    joined = call(step)
+    points = joined["vertices"]
+    leg = 1000 / math.sqrt(2)
+    assert not joined["solid"] and _loop_faces(joined["brep"]) == 3
+    assert max(y for _, y, _ in points) < 1e-3 and min(z for _, _, z in points) > -1e-3, "the far sides are cut off"
+    assert not any(y > -leg + 1 and z < 1e-3 for _, y, z in points), "the floor starts at the rail"
+    assert _loop_faces(call({**step, "trim": False})["brep"]) == 1
+    assert _loop_faces(call({**step, "shape": "CHAMFER"})["brep"]) == 3
+    short = flat_sheet((0, 0, 0), (0, 1, 0), 1000, 1000)
+    for ends in ("BOTH", "SHORT", "LONG", "NONE"):
+        ended = call({**step, "surfaces": [floor, short], "ends": ends})
+        assert _loop_faces(ended["brep"]) == 3, ends
+        # Only Short leaves the floor behind the bridge, beyond the ends of the short wall.
+        behind = max(y for _, y, z in ended["vertices"] if abs(z) < 1e-3)
+        assert (behind > 100) == (ends == "SHORT"), (ends, behind)
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    tube = next(iter(engine.shape_faces(BRepPrimAPI_MakeCylinder(
+        gp_Ax2(gp_Pnt(0, 0, -900), gp_Dir(0, 0, 1)), 800, 1800).Shape())))
+    ring = call({**step, "surfaces": [floor, {**floor, "brep": engine.pack_shape(tube)}], "senses": [True, True],
+                 "width": 500})
+    assert _loop_faces(ring["brep"]) == 3
+    for bad in ({"width": 9000}, {"surfaces": [floor, flat_sheet((0, 0, 50), (0, 0, 1), 3000, 3000)]}):
+        try:
+            call({**step, **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"no error for {list(bad)}")
+    return summary(joined)
+
+
+@case("BOOLEAN on an open half: Union, Cut and Intersection keep it open, MIRROR MERGE closes it")
+def open_half_boolean():
+    k = 100
+    source = box(40 * k, 40 * k, 20 * k)["brep"]
+    # The half's opening is the box side at x = 0.
+    side = next(number for number, face in enumerate(engine.unique_shapes(
+        engine.read_shape(source), engine.TopAbs_FACE_kind()), 1)
+        if abs(engine.outward_plane(engine.shape_cast("Face")(face))[1].X() + 1) < 1e-9)
+    half = call({"action": "REMOVE_FACE", "brep": source, "face": side})
+    assert not half["solid"]
+    low = min(x for x, _, _ in half["vertices"])
+
+    def at(x, y, z):
+        return [[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z], [0, 0, 0, 1]]
+
+    middle = [sum(point[axis] for point in half["vertices"]) / len(half["vertices"]) for axis in range(3)]
+    cylinder = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [5 * k, 60 * k]})["brep"]
+    for x, crossing in ((low + 20 * k, False), (low, True)):
+        for kind in ("FUSE", "CUT", "COMMON"):
+            result = call({"action": "BOOLEAN", "kind": kind, "operands": [
+                {"brep": half["brep"], "matrix": at(0, 0, 0)},
+                {"brep": cylinder, "matrix": at(x, middle[1], middle[2] - 30 * k)}]})
+            assert result["solid"] == (kind == "COMMON" and not crossing), (kind, crossing)
+            merged = call({"action": "MIRROR", "source": {"brep": result["brep"], "matrix": at(0, 0, 0)},
+                           "plane": "YZ", "origin": [low, 0, 0], "mode": "MERGE"})
+            assert merged["solid"], (kind, crossing)
+    return summary(merged)
 
 
 print("\n===== ENGINE RESULTS")

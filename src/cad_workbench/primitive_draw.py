@@ -253,7 +253,10 @@ class PrimitiveDraw:
 
     def snap_height(self, context, event, normal, extent, active, *, exact):
         minimum = 2 * self.radius if self.kind == "CAPSULE" else 0
-        if hit := snapping.spatial_hit(context, event, exact=exact, active=active, visible_only=True):
+        # Heights snap to vertices and edges only: the face under the pointer gives no height (the pointer is
+        # beside the body, not on it), and its hit flipped the cue between Face and Grid at every move.
+        points = active - snapping.FACE_MODES
+        if points and (hit := snapping.spatial_hit(context, event, exact=exact, active=points, visible_only=True)):
             target, label, _ = hit
             distance = (target - self.base).dot(normal)
             if abs(distance) >= max(minimum, 0.001 / self.scale):

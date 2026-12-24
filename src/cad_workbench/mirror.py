@@ -18,18 +18,20 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 from . import (HISTORY_HIDDEN_KEY, apply_solid, cad_interaction, curves, hide_history_source, history_consumers,
-               history_inputs, history_upstream, millimeters_per_unit, operation_preview, rebuild_history,
-               run_engine, show_history_source, solid_payload, viewport)
+               history_inputs, history_upstream, millimeters_per_unit, operation_preview, placement,
+               rebuild_history, run_engine, show_history_source, snapping, solid_payload, viewport)
 from . import viewport_dialog
 
 
 MIRROR_KEY = "cad_workbench_mirror"
 PLANES = ("XY", "XZ", "YZ")
+PLANE_NORMALS = {"XY": (0, 0, 1), "XZ": (0, 1, 0), "YZ": (1, 0, 0)}   # engine.MIRROR_NORMALS
 MODES = (
     ("LIVE", "Live", "A mirrored copy that follows every new step built on the original"),
     ("COPY", "Copy", "A mirrored copy of the body as it is now"),
     ("MERGE", "Merge", "Fuse the original and its mirror into one solid without a seam"),
 )
+MAGNET_PIXELS = 10   # how near the dragged plane sticks to the end of the original
 PLANE_COLOR = (.35, .62, 1.0)
 
 
@@ -43,6 +45,31 @@ def settings_of(obj):
 
 def is_live(obj):
     return obj is not None and MIRROR_KEY in obj and settings_of(obj)["mode"] == "LIVE"
+
+
+def copies_of(scene, body):
+    """Visible Live and Copy mirrors made of `body` as it is now."""
+    return [obj for obj in scene.objects if MIRROR_KEY in obj and obj.cad_workbench_operand_a == body
+            and not obj.get(HISTORY_HIDDEN_KEY) and settings_of(obj)["mode"] != "MERGE"]
+
+
+def history_label(obj):
+    step = settings_of(obj)
+    plane = "Face" if step["plane"] == "CUSTOM" else step["plane"]
+    mode = {"LIVE": " · Live", "MERGE": " · Merged"}.get(step["mode"], "")
+    return f"{obj.name} · {plane}{mode}"
+
+
+ARRAY_KEY = "cad_workbench_array"   # arrays.ARRAY_KEY (arrays imports this module's package first)
+
+
+def is_follower(obj):
+    """A body that follows the newest step of its original: a Live mirror or an array made with instances."""
+    if is_live(obj):
+        return True
+    if obj is None or ARRAY_KEY not in obj:
+        return False
+    return json.loads(obj[ARRAY_KEY]).get("instances", False)
 
 
 def mirror_request(context, source, settings, pending=None):
@@ -68,6 +95,8 @@ def consumes(step, node):
     only a tool for it (the cutter of a Cut, the tool of a Split) or `step` is another mirror's copy."""
     if MIRROR_KEY in step:
         return settings_of(step)["mode"] == "MERGE" and step.cad_workbench_operand_a == node
+    if is_follower(step):
+        return False   # an instanced array of the body is another body, not its next step
     from . import BOOLEAN_KEY, curve_cut
 
     if step.get(BOOLEAN_KEY) in {"CUT", "COMMON"} or curve_cut.CURVE_CUT_KEY in step:
@@ -90,8 +119,9 @@ def live_tip(mirror, consumers):
 
 
 def follow_live(context):
-    """Hand every Live mirror over to the newest step of its original; returns the mirrors that moved."""
-    mirrors = [obj for obj in context.scene.objects if is_live(obj)]
+    """Hand every Live mirror and instanced array over to the newest step of its original; returns those that
+    moved."""
+    mirrors = [obj for obj in context.scene.objects if is_follower(obj)]
     if not mirrors:
         return set()
     consumers = history_consumers(context.scene)
@@ -111,7 +141,11 @@ def _follow_timer():
         window = next((window for window in context.window_manager.windows if window.screen), None)
         override = {"window": window} if window is not None else {}
         with context.temp_override(**override):
-            moved = follow_live(bpy.context)
+            from . import arrays
+
+            # An edit made on a copy of an instanced array goes to the original first; the array then follows it.
+            retargeted = arrays.retarget_instance_edits(bpy.context)
+            moved = follow_live(bpy.context) | retargeted
             if moved:
                 rebuild_history(bpy.context, {}, force=moved)
                 for area in (window.screen.areas if window else ()):
@@ -129,7 +163,7 @@ def schedule_follow(*_):
 
 def on_consumed(context, obj):
     """Called when a step hides its source body (__init__.hide_history_source)."""
-    if any(MIRROR_KEY in item for item in context.scene.objects):
+    if any(MIRROR_KEY in item or ARRAY_KEY in item for item in context.scene.objects):
         schedule_follow()
 
 
@@ -180,29 +214,69 @@ def face_under_mouse(context, event, exclude=()):
     return world_plane(context, obj, point, Vector(normal).normalized())
 
 
+def plane_rectangle(corners, point, normal, axes):
+    """Corners of a rectangle on the plane, level with the body and a little larger than it. Its sides run along the
+    two `axes` nearest the plane, so it stands square to the world (or to the body) instead of on a corner."""
+    across = max(axes, key=lambda axis: axis.cross(normal).length)
+    side = (across - normal * across.dot(normal)).normalized()
+    other = normal.cross(side).normalized()
+    centre = sum(corners, Vector()) / len(corners)
+    size = max((corner - centre).length for corner in corners) * 2
+    margin = max(size * .12, 1e-4)
+    middle = centre - normal * (centre - point).dot(normal)
+    spans = []
+    for axis in (side, other):
+        reach = [(corner - centre).dot(axis) for corner in corners]
+        spans.append((axis * (min(reach) - margin), axis * (max(reach) + margin)))
+    (left, right), (bottom, top) = spans
+    return [middle + left + bottom, middle + right + bottom, middle + right + top, middle + left + top]
+
+
+def body_corners(context, operator, source):
+    """The source's bounding box corners in local space, kept while its mesh stays the same."""
+    model = viewport.geometry(context, source)
+    if model is None:
+        return None
+    kept = getattr(operator, "plane_bounds", None)
+    if kept is None or kept[0] is not model:
+        positions = model.vertices or [point for edge in model.edges for point in edge]
+        if not positions:
+            return None
+        ranges = [(min(point[axis] for point in positions), max(point[axis] for point in positions))
+                  for axis in range(3)]
+        kept = operator.plane_bounds = model, [Vector((x, y, z)) for x in ranges[0] for y in ranges[1]
+                                               for z in ranges[2]]
+    return kept[1]
+
+
 def draw_plane(operator):
-    """A translucent square on the mirror plane, sized to the source body."""
+    """A translucent rectangle on the mirror plane. It comes from the panel's own values, not from the engine's
+    preview, so it follows the plane buttons at once and stays while a preview is computed or has failed."""
     context = bpy.context
     controls = getattr(operator, "controls", None)
     if controls is None or context.area != controls.area:
         return
     source = bpy.data.objects.get(operator.source_name)
-    result = operator.preview.result if operator.preview is not None else None
-    if source is None or not result or "mirror_plane" not in result:
+    if source is None or (corners := body_corners(context, operator, source)) is None:
         return
-    bounds = cad_interaction.object_view_bounds(context, source)
-    if bounds is None:
+    custom = operator.plane == "CUSTOM"
+    normal = Vector(operator.normal) if custom else Vector(PLANE_NORMALS[operator.plane])
+    if not normal.length:
         return
-    units = millimeters_per_unit(context.scene)
-    (point, normal), offset = result["mirror_plane"], operator.distance - result["offset_handle"]["value"]
-    normal = Vector(normal)
-    point = Vector(point) / units + normal * offset / units
-    centre, size = bounds
-    centre -= normal * (centre - point).dot(normal)
-    half = size * .45
-    side = normal.orthogonal().normalized()
-    other = normal.cross(side).normalized()
-    corners = [centre + (side * a + other * b) * half for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    normal.normalize()
+    matrix = placement(source)
+    point = (Vector(operator.origin) + normal * operator.distance) / millimeters_per_unit(context.scene)
+    axes = [Vector(axis) for axis in PLANE_NORMALS.values()]
+    if custom:
+        axes = [axis for column in matrix.to_3x3().col if (axis := column.normalized()).length] or axes
+    corners = plane_rectangle([matrix @ corner for corner in corners], point, normal, axes)
+    if (view := context.region_data) is not None:
+        # A plane picked on a face lies exactly in it: lift it towards the viewer so the two do not flicker.
+        eye = view.view_matrix.inverted_safe()
+        towards = eye.translation - corners[0] if view.is_perspective else eye.to_3x3().col[2]
+        lift = normal * ((corners[2] - corners[0]).length * (.0005 if towards.dot(normal) >= 0 else -.0005))
+        corners = [corner + lift for corner in corners]
+    outline = [tuple(corners[i % 4]) for n in range(4) for i in (n, n + 1)]
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
     blend = gpu.state.blend_get()
     gpu.state.blend_set("ALPHA")
@@ -213,9 +287,11 @@ def draw_plane(operator):
         shader.uniform_float("color", (*PLANE_COLOR, .16))
         batch_for_shader(shader, "TRIS", {"pos": [tuple(p) for p in corners]},
                          indices=((0, 1, 2), (0, 2, 3))).draw(shader)
-        shader.uniform_float("color", (*PLANE_COLOR, .75))
-        batch_for_shader(shader, "LINES", {"pos": [tuple(corners[i % 4]) for n in range(4) for i in (n, n + 1)]}
-                         ).draw(shader)
+        # The outline shows faintly through bodies, so the plane can be found from any side.
+        for test, alpha in (("NONE", .25), ("LESS_EQUAL", .75)):
+            gpu.state.depth_test_set(test)
+            shader.uniform_float("color", (*PLANE_COLOR, alpha))
+            batch_for_shader(shader, "LINES", {"pos": outline}).draw(shader)
     finally:
         gpu.state.depth_mask_set(True)
         gpu.state.depth_test_set("NONE")
@@ -321,11 +397,48 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
                     context.area.tag_redraw()
                 return {"RUNNING_MODAL"}
         result = self.controls.modal(context, event)
-        if "RUNNING_MODAL" not in result:
+        if result & {"FINISHED", "CANCELLED"}:   # not PASS_THROUGH: that is only the view being turned
             self.remove_plane()
         return result
 
+    def snap_distance(self, context, event, value, ratio):
+        """The dragged plane's offset (mm), snapped: to the vertex, edge midpoint or parallel flat face under the
+        pointer, else to the nearest end of the original when the plane comes close to it, so that both halves
+        meet. Follows Blender's snapping switch: Ctrl turns it round, Shift (fine drag) and Alt drag freely.
+        `ratio` is millimetres per pixel."""
+        active = snapping.modes(context, event) & (snapping.FACE_MODES | {"VERTEX", "EDGE_MIDPOINT"})
+        normal = Vector(self.normal) if self.plane == "CUSTOM" else Vector(PLANE_NORMALS[self.plane])
+        source = bpy.data.objects.get(self.source_name)
+        if not active or event.shift or source is None or not normal.length:
+            snapping.show_axis_cue(context)
+            return value
+        normal.normalize()
+        units, origin = millimeters_per_unit(context.scene), Vector(self.origin)
+
+        def offset(point):
+            return (point * units - origin).dot(normal)
+
+        exclude = {obj for obj in (bpy.data.objects.get(self.target) if self.target else None,) if obj is not None}
+        hit = snapping.spatial_hit(context, event, exclude=exclude, active=active)
+        if hit is not None:
+            point, label, facing = hit
+            if label != "Face" or (facing is not None and abs(facing.dot(normal)) > .99999):
+                snapping.show_axis_cue(context, point, label)
+                return offset(point)
+        model = viewport.geometry(context, source)
+        matrix = placement(source)
+        points = [matrix @ point for point in model.points] if model is not None else []
+        if points:
+            ends = min(points, key=offset), max(points, key=offset)
+            nearest = min(ends, key=lambda point: abs(offset(point) - value))
+            if abs(offset(nearest) - value) <= MAGNET_PIXELS * self.controls.scale * ratio:
+                snapping.show_axis_cue(context, nearest, "Vertex")
+                return offset(nearest)
+        snapping.show_axis_cue(context)
+        return value
+
     def remove_plane(self):
+        snapping.show_axis_cue(bpy.context)
         handle = getattr(self, "plane_handle", None)
         if handle is not None:
             bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")

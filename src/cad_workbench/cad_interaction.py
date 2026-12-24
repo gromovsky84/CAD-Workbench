@@ -1311,8 +1311,17 @@ def draw_viewport():
                 shown.mode, shown.index, shown.faces = "FACE", array_face[1], (array_face[1],)
             drawables.append((matrix, geometry, shown, selected, viewport.deformation(obj)))
         if operation:
+            from . import move_topology
+
             matrix, geometry, _ = operation
-            drawables.append((matrix, geometry, SimpleNamespace(mode="BODY", index=0, edges=()), True, None))
+            shown = SimpleNamespace(mode="BODY", index=0, edges=())
+            if context.area.as_pointer() in move_topology._dragging:
+                # Moving vertices or edges: the preview keeps the vertex / edge look of the body being edited,
+                # not the orange outline of a whole selected object.
+                kind = selection.picked_kind if selection.picked_kind in {"POINT", "EDGE"} else "POINT"
+                shown = SimpleNamespace(mode=kind, index=0, edges=(), faces=(), points=(), control_profile=None,
+                                        surface_curve=False)
+            drawables.append((matrix, geometry, shown, True, None))
         if anchor is not None and (preview := viewport.get_feature_preview(anchor)) is not None:
             drawables.append((anchor.matrix_world, preview, SimpleNamespace(mode="BODY", index=0, edges=()), False, None))
 

@@ -498,7 +498,9 @@ class Geometry:
         self.triangles = result.get("triangles", ())
         self.faces = result.get("face_indices", ())
         self.surface_normals = result.get("surface_normals", ())
-        self.seam_normals = result.get("seam_normals", ())
+        # None: not computed, as Smooth G1 Seams was off (add_seam_normals fills it in for the same mesh).
+        self.seam_normals = result.get("seam_normals", () if result.get("seam_shading") else None)
+        self.mesh_source = result.get("vertices", ()), result["edges"]
         self.surface_curvatures = result.get("surface_curvatures", ())
         self.types = result.get("surface_types", ())
         self.face_edges = result.get("face_edges", ())
@@ -636,7 +638,8 @@ class Geometry:
         return total.normalized() if total.length_squared > 1e-18 else Vector((0, 0, 0))
 
     def extrusion_normal(self, face):
-        """The mean normal a curved face extrudes along, or None when the face wraps around (the engine refuses)."""
+        """The mean normal a curved face extrudes along, or None when the face wraps around: a band round a cylinder
+        or a ball extrudes along its normals (the engine's extrusion_normal / is_band)."""
         total, area = Vector((0, 0, 0)), 0.0
         for (i, j, k), index in zip(self.triangles, self.faces):
             if index == face:
@@ -644,7 +647,21 @@ class Geometry:
                 piece = (b - a).cross(c - a)
                 total += piece
                 area += piece.length
-        return total.normalized() if area and total.length > 0.15 * area else None
+        edges = [edge for edge in self.face_edges[face - 1] if 1 <= edge <= len(self.edges)]
+        band = any(edge in self.seam_edges for edge in edges) and all(len(self.edges[edge - 1]) for edge in edges)
+        return total.normalized() if area and total.length > (0.5 if band else 0.15) * area else None
+
+    def anchor_normal(self, face):
+        """The normal at the face's anchor point, for faces with no direction of their own."""
+        anchor, best = self.region_anchor(face), None
+        for (i, j, k), index in zip(self.triangles, self.faces):
+            if index == face:
+                a, b, c = self.vertices[i], self.vertices[j], self.vertices[k]
+                normal = (b - a).cross(c - a)
+                distance = (closest_point_on_tri(anchor, a, b, c) - anchor).length
+                if normal.length_squared > 1e-24 and (best is None or distance < best[0]):
+                    best = distance, normal.normalized()
+        return best[1] if best else None
 
     @staticmethod
     def whole_selected(selection, selected):
@@ -971,9 +988,33 @@ def smooth_seams_enabled():
 def set_smooth_seams(enabled):
     SMOOTH_SEAMS[0] = bool(enabled)
     for _, geometry in _cache.values():
-        geometry.surface_shading = None
-        geometry.batches = {key: value for key, value in geometry.batches.items()
-                            if key not in {"normals", "analysis"} and not (isinstance(key, tuple) and key[0] == "solid")}
+        if geometry is not None:
+            clear_shading(geometry)
+
+
+def clear_shading(geometry):
+    geometry.surface_shading = None
+    geometry.batches = {key: value for key, value in geometry.batches.items()
+                        if key not in {"normals", "analysis"} and not (isinstance(key, tuple) and key[0] == "solid")}
+
+
+def add_seam_normals(context, items):
+    """Give bodies meshed while Smooth G1 Seams was off their seam normals, on the mesh they already have."""
+    if not smooth_seams_enabled():
+        return
+    items = [(obj, model) for obj, model in items
+             if model is not None and model.seam_normals is None and model.surface_normals]
+    if not items:
+        return
+    from . import run_engine_many
+
+    results = run_engine_many(context, [
+        {"action": "SEAM_NORMALS", "brep": obj[BREP_KEY], "vertices": model.mesh_source[0],
+         "edges": model.mesh_source[1], "surface_normals": model.surface_normals} for obj, model in items])
+    for (_, model), result in zip(items, results):
+        # Shading extra only: a body whose seams fail keeps its exact normals.
+        model.seam_normals = () if isinstance(result, Exception) else result["seam_normals"]
+        clear_shading(model)
 
 
 def remember(context, obj, data, stamp=None):
@@ -996,7 +1037,7 @@ def remember(context, obj, data, stamp=None):
 
 
 def preview_request(obj):
-    from . import chamfers, direct_features, face_tools, offset_tools, surfaces
+    from . import bridge_surface, chamfers, direct_features, face_tools, offset_tools, surfaces
 
     surface_kind = surfaces.settings(obj)["kind"] if surfaces.SURFACE_FEATURE in obj else ""
     pipe = offset_tools.is_feature(obj, "PIPE")
@@ -1009,7 +1050,8 @@ def preview_request(obj):
     from . import diagnostics
 
     request = {"action": "PREVIEW", "brep": obj[BREP_KEY],
-               "loft": face_tools.SPLIT_KEY in obj or surface_kind in {"LOFT", "SEW"} or (pipe and not pipe_extent),
+               "loft": face_tools.SPLIT_KEY in obj or surface_kind in {"LOFT", "SEW"} or bridge_surface.KEY in obj
+               or (pipe and not pipe_extent),
                "pipe": pipe, "pipe_extent": pipe_extent,
                "adaptive": adaptive}
     if PREVIEW_HINTS_KEY in obj:   # a body whose history was accepted meshes as the step that made it
@@ -1046,6 +1088,8 @@ def geometry(context, obj):
     previous = _cache.get(obj.session_uid)
     if previous is not None and fresh(previous[0], key):
         _cache.move_to_end(obj.session_uid)
+        if brep:
+            add_seam_normals(context, [(obj, previous[1])])
         return previous[1]
     try:
         if brep:
@@ -1069,7 +1113,7 @@ def prefetch(context, objects):
     scale = millimeters_per_unit(context.scene)
     resolution = preview_resolution(context)
     needs = diagnostics.mesh_needs(context)
-    missing = []
+    missing, meshed = [], []
     for obj in objects:
         brep = obj.get(BREP_KEY)
         if not brep or obj.session_uid in _feature_previews:
@@ -1077,6 +1121,9 @@ def prefetch(context, objects):
         previous = _cache.get(obj.session_uid)
         if previous is None or not fresh(previous[0], (brep, scale, resolution, needs)):
             missing.append(obj)
+        else:
+            meshed.append((obj, previous[1]))
+    add_seam_normals(context, meshed)
     if len(missing) < 2:
         return
     missing = missing[:96]   # stay well inside the 128-entry cache

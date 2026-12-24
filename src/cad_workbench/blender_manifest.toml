@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "cad_workbench"
-version = "0.4.27"
+version = "0.4.39"
 name = "CAD Workbench"
 tagline = "Solid modeling and STEP exchange inside Blender"
 maintainer = "CAD Workbench contributors"

@@ -47,6 +47,21 @@ def active_anchors():
     return {editing.anchor for editing in _sessions.values()}
 
 
+def sketch_members(context, anchor):
+    return [
+        obj for obj in context.view_layer.objects
+        if curves.is_profile(obj) and not obj.get(curves.JOIN_SOURCE_KEY)
+        and obj.cad_workbench_sketch_group == anchor
+    ] if anchor else []
+
+
+def region_request(context, anchor, sources):
+    return {
+        "action": "REGIONS", "allow_empty": True,
+        "curves": [sketch_ops.flat_profile(sketch_ops.relative_profile(context, obj, anchor)) for obj in sources],
+    }
+
+
 class SketchSession:
     def __init__(self, anchor, space, selection_mode, view_projection):
         self.anchor_name = anchor.name
@@ -93,12 +108,7 @@ class SketchSession:
                 and (plane.col[2].xyz - Vector((0, 0, 1))).length < 1e-6)
 
     def members(self, context):
-        anchor = self.anchor
-        return [
-            obj for obj in context.view_layer.objects
-            if curves.is_profile(obj) and not obj.get(curves.JOIN_SOURCE_KEY)
-            and obj.cad_workbench_sketch_group == anchor
-        ] if anchor else []
+        return sketch_members(context, self.anchor)
 
     def planar_members(self, context, sources=None):
         if sources is None:
@@ -116,11 +126,7 @@ class SketchSession:
         self.error = ""
 
     def region_request(self, context, sources):
-        return {
-            "action": "REGIONS", "allow_empty": True,
-            "curves": [sketch_ops.flat_profile(sketch_ops.relative_profile(context, obj, self.anchor))
-                       for obj in self.planar_members(context, sources)],
-        }
+        return region_request(context, self.anchor, self.planar_members(context, sources))
 
     def apply_regions(self, context, result):
         self.computed = self.revision
@@ -538,8 +544,10 @@ def end(context):
 
 
 def save_regions(context, editing, result):
-    anchor = editing.anchor
-    sources = editing.planar_members(context)
+    return store_regions(context, editing.anchor, editing.planar_members(context), result)
+
+
+def store_regions(context, anchor, sources, result):
     existing = next((obj for obj in context.scene.objects if curves.REGION_KEY in obj
                      and obj.cad_workbench_operand_a == anchor), None)
     if existing is None:
@@ -551,6 +559,62 @@ def save_regions(context, editing, result):
         for curve in sources:
             existing.cad_workbench_region_sources.add().curve = curve
     return existing
+
+
+def sketch_region_used(context, anchor):
+    """The sketch's saved regions feed an extrusion or another feature."""
+    from . import history_consumers
+
+    consumers = history_consumers(context.scene)
+    return any(curves.REGION_KEY in obj and obj.cad_workbench_operand_a == anchor and consumers.get(obj)
+               for obj in context.scene.objects)
+
+
+def show_regions(context, anchor, region):
+    """Keep the fill of a visible sketch in view once the sketch is closed. The regions land in the Sketch
+    collection even when it is hidden, or stay hidden after the feature that used them is gone. Regions a feature
+    is built from stay hidden."""
+    from . import show_history_source
+
+    if (region.visible_get(viewport=context.space_data) or not anchor.visible_get(viewport=context.space_data)
+            or sketch_region_used(context, anchor)):
+        return
+    show_history_source(context, region)
+    context.view_layer.update()
+    root = context.scene.collection
+    if not region.visible_get(viewport=context.space_data) and region.name not in root.objects:
+        root.objects.link(region)
+        context.view_layer.update()
+
+
+def new_sketch(context, plane):
+    """An empty free sketch lying in `plane`, not on a body's face."""
+    anchor = bpy.data.objects.new("CAD Sketch", None)
+    anchor[SKETCH_GROUP] = True
+    anchor[PROJECTION_KEY] = "FREE"
+    anchor.empty_display_size = 0.001
+    anchor.lock_location = anchor.lock_rotation = anchor.lock_scale = (True, True, True)
+    creation_collection(context, "SKETCH").objects.link(anchor)
+    anchor.matrix_world = planar_matrix(plane)
+    context.view_layer.update()
+    return anchor
+
+
+def fill_curve(context, curve):
+    """Fill a closed flat curve while no sketch is open, as Done Sketch would. It stays in its own sketch, unless
+    that one lies in another plane or its regions already feed a feature (new ones would renumber them); then it
+    goes to a free sketch on its plane. Returns the regions object, or None when nothing is enclosed."""
+    anchor = curve.cad_workbench_sketch_group
+    if anchor is None or not coplanar(context, curve, anchor.matrix_world) or sketch_region_used(context, anchor):
+        anchor = plane_sketch(context, curve.matrix_world) or new_sketch(context, curve.matrix_world)
+        curve.cad_workbench_sketch_group = anchor
+    sources = [obj for obj in sketch_members(context, anchor) if coplanar(context, obj, anchor.matrix_world)]
+    result = run_engine(context, region_request(context, anchor, sources))
+    if result.get("empty"):
+        return None
+    region = store_regions(context, anchor, sources, result)
+    show_regions(context, anchor, region)
+    return region
 
 
 def same_plane(context, plane, other):
@@ -574,7 +638,7 @@ def switch_plane(context, plane, host=None):
         candidate for candidate in context.scene.objects
         if candidate.get(SKETCH_GROUP) and candidate is not old and candidate.get(PROJECTION_KEY) == "FREE"
         and not candidate.get(FACE_LOCK_KEY) and sketch_host(candidate) == host
-        and same_plane(context, candidate.matrix_world, plane)
+        and candidate.visible_get(viewport=context.space_data) and same_plane(context, candidate.matrix_world, plane)
     ), None)
     if editing.planar_members(context):
         try:
@@ -603,6 +667,24 @@ def switch_plane(context, plane, host=None):
     editing.computed = -1
     editing.invalidate()
     return anchor
+
+
+def plane_sketch(context, plane):
+    """An existing free sketch (not on a body's face) lying in `plane`, or None. A sketch whose regions were
+    already extruded or used by another feature is left alone: new curves there would renumber its regions.
+    So is a hidden one: it shows no regions, and its hidden curves would mix with the new ones."""
+    plane = planar_matrix(plane)
+    objects = context.scene.objects
+    regions = {obj.cad_workbench_operand_a: obj for obj in objects if curves.REGION_KEY in obj}
+    used = {obj.cad_workbench_operand_a for obj in objects if obj.cad_workbench_operand_a is not None} | {
+        obj.cad_workbench_operand_b for obj in objects if obj.cad_workbench_operand_b is not None}
+    return next((
+        candidate for candidate in objects
+        if candidate.get(SKETCH_GROUP) and not candidate.get(FACE_LOCK_KEY) and sketch_host(candidate) is None
+        and candidate.visible_get(viewport=context.space_data)
+        and same_plane(context, candidate.matrix_world, plane)
+        and (candidate not in regions or regions[candidate] not in used)
+    ), None)
 
 
 def adopt_plane(context, obj, host=None):
@@ -660,6 +742,12 @@ class CADWORKBENCH_OT_edit_sketch(bpy.types.Operator):
                 anchor = region.cad_workbench_operand_a
             elif curves.EXTRUSION_KEY in active and active.cad_workbench_operand_a:
                 anchor = active.cad_workbench_operand_a.cad_workbench_sketch_group
+        if (anchor is not None and self.automatic and anchor.get(PROJECTION_KEY) == "FREE"
+                and not anchor.get(FACE_LOCK_KEY) and sketch_host(anchor) is None
+                and sketch_region_used(context, anchor)):
+            # Drawing on after an extrusion: in the extruded sketch the new contour's fill would stay hidden with
+            # the regions the extrusion uses, and would renumber them. It starts another sketch instead.
+            anchor = active = None
         if anchor is None:
             if workplane is not None:
                 host, plane = workplane
@@ -678,6 +766,12 @@ class CADWORKBENCH_OT_edit_sketch(bpy.types.Operator):
             if any(obj.cad_workbench_sketch_group for obj in selected):
                 self.report({"ERROR"}, "Select a curve from the sketch to reopen.")
                 return {"CANCELLED"}
+            if self.automatic and workplane is None and (anchor := plane_sketch(context, plane)) is not None:
+                # Drawing again on a plane that already has a free sketch continues it: a line closing a spline
+                # drawn earlier must land in the spline's sketch, or the two never make a region together.
+                for obj in selected:
+                    obj.cad_workbench_sketch_group = anchor
+        if anchor is None:
             collection = creation_collection(context, "SKETCH")
             anchor = bpy.data.objects.new("CAD Sketch", None)
             anchor[SKETCH_GROUP] = True
@@ -757,6 +851,7 @@ class CADWORKBENCH_OT_finish_sketch(bpy.types.Operator):
                 result = editing.ensure_regions(context)
                 if result is not None:
                     region = save_regions(context, editing, result)
+                    show_regions(context, editing.anchor, region)
             except curves.ERRORS as error:
                 self.report({"WARNING"}, str(error))
         end(context)
@@ -887,12 +982,13 @@ def draw_grid_lines(frame, step, ranges, cached):
 def draw_view(context, editing):
     from . import cad_interaction, spiral
 
-    if not editing.visible(context):
-        return
-    if editing.grid_visibility is not None:
+    # A hidden sketch shows no grid or regions, but its curves have their own visibility: one drawn while the
+    # Sketch collection is hidden goes to the scene's own collection and must still show.
+    visible = editing.visible(context)
+    if visible and editing.grid_visibility is not None:
         draw_grid(context, editing)
     selection = context.window_manager.cad_workbench_selection
-    if editing.geometry is not None:
+    if visible and editing.geometry is not None:
         model = editing.geometry
         key = "sketch_regions", editing.selected
         if key not in model.batches:

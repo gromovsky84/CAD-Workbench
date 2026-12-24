@@ -15,7 +15,8 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
-from . import apply_solid, creation_collection, hide_history_source, millimeters_per_unit, rebuild_history, run_engine, show_history_source
+from . import (apply_solid, creation_collection, hide_history_source, millimeters_per_unit, placement, rebuild_history,
+               run_engine, show_history_source)
 from . import sketch_input, viewport_dialog
 
 
@@ -85,7 +86,7 @@ def profile_payload(context, obj, radius=None):
         return sketch_payload(sketch["kind"], sketch["points"], sketch["closed"],
                               start_tangent=sketch.get("start_tangent"), spline_type=sketch.get("spline_type", "FIT"),
                               spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"),
-                              corners=sketch.get("corners"))
+                              corners=sketch.get("corners"), spline_knots=sketch.get("spline_knots"))
     if len(obj.data.splines) != 1:
         raise ValueError("Use a curve object with one spline per profile.")
     spline = obj.data.splines[0]
@@ -116,7 +117,7 @@ def extrusion_request(context, source, distance, radius=None, *, axis="PROFILE")
     direction = (0, 0, 1)
     if axis in WORLD_AXES:
         try:
-            direction = source.matrix_world.to_3x3().inverted() @ WORLD_AXES[axis]
+            direction = placement(source).to_3x3().inverted() @ WORLD_AXES[axis]
         except ValueError as error:
             raise ValueError("The source curve must have nonzero scale along its axes.") from error
     return {
@@ -184,10 +185,16 @@ def bevel_segments(segments, closed, corners):
     return result
 
 
+def own_knots(knots, count, degree):
+    """Whether a sketch's stored knots still belong to `count` control points of this degree."""
+    return bool(knots) and len(knots) == count + degree + 1
+
+
 def sketch_payload(kind, points, closed, start_tangent=None, spline_type="FIT", spline_degree=None, end_tangent=None,
-                   corners=None):
+                   corners=None, spline_knots=None):
     """`start_tangent` is the direction the curve leaves its first point in, `end_tangent` the direction it
-    arrives at its last point in (both set where an open spline joins another curve smoothly)."""
+    arrives at its last point in (both set where an open spline joins another curve smoothly). `spline_knots`
+    are the knots of an open control-point spline made by Rebuild Curve (with repeats); evenly spaced otherwise."""
     coordinates = [Vector(point) for point in points]
     if closed and len(coordinates) > 2 and (coordinates[0] - coordinates[-1]).length < 1e-6:
         coordinates.pop()
@@ -205,8 +212,12 @@ def sketch_payload(kind, points, closed, start_tangent=None, spline_type="FIT", 
             knots = list(range(len(coordinates) + degree + 1))
             multiplicities = [1] * len(knots)
         else:
-            knots = list(range(count - degree + 1))
-            multiplicities = [degree + 1, *([1] * (len(knots) - 2)), degree + 1]
+            if own_knots(spline_knots, count, degree):
+                knots = sorted(set(spline_knots))
+                multiplicities = [spline_knots.count(value) for value in knots]
+            else:
+                knots = list(range(count - degree + 1))
+                multiplicities = [degree + 1, *([1] * (len(knots) - 2)), degree + 1]
             if start_tangent is not None and degree > 1:
                 length = (coordinates[1] - coordinates[0]).length
                 coordinates[1] = coordinates[0] + length * Vector(start_tangent).normalized()
@@ -270,7 +281,7 @@ def curve_endpoint_direction(link, plane, *, spatial):
     at_start = index == 0
     profile = sketch_payload(sketch["kind"], points, False, start_tangent=sketch.get("start_tangent"),
                              spline_type=sketch.get("spline_type", "FIT"), spline_degree=sketch.get("spline_degree"),
-                             end_tangent=sketch.get("end_tangent"))
+                             end_tangent=sketch.get("end_tangent"), spline_knots=sketch.get("spline_knots"))
     if profile["kind"] == "ARC":
         if (frame := arc_frame(profile["segments"][0])) is None:
             return None
@@ -644,7 +655,8 @@ def refine_control_sketch(sketch, levels):
     refined = {**sketch, "spline_type": "CONTROL"}
     for _ in range(levels):
         profile = sketch_payload("BEZIER", refined["points"], refined["closed"], refined.get("start_tangent"),
-                                 "CONTROL", refined.get("spline_degree"), refined.get("end_tangent"))
+                                 "CONTROL", refined.get("spline_degree"), refined.get("end_tangent"),
+                                 spline_knots=refined.get("spline_knots"))
         degree = profile["degree"]
         points = [Vector(point) for point in profile["poles"]]
         if refined["closed"]:
@@ -666,6 +678,8 @@ def refine_control_sketch(sketch, levels):
                             for i in range(span - degree + 1, span + 1)]
                 points = [*points[:span - degree + 1], *inserted, *points[span:]]
                 knots.insert(span + 1, middle)
+            if own_knots(refined.get("spline_knots"), len(profile["poles"]), degree):
+                refined["spline_knots"] = knots
             last = str(len(refined["points"]) - 1)
             if last in refined.get("joints", {}):
                 joints = refined["joints"].copy()
@@ -682,6 +696,8 @@ def control_spline_path(profile):
     knots = spline_knots(profile)
     points = []
     for span in range(degree, len(poles)):
+        if knots[span + 1] <= knots[span]:   # a repeated knot
+            continue
         for index in range(13):
             parameter = knots[span] + (knots[span + 1] - knots[span]) * index / 12
             values = poles[span - degree:span + 1]
@@ -694,7 +710,8 @@ def control_spline_path(profile):
     return points
 
 
-def sketch_path(points, kind, closed, tangent, spline_type="FIT", spline_degree=None, end_tangent=None, corners=None):
+def sketch_path(points, kind, closed, tangent, spline_type="FIT", spline_degree=None, end_tangent=None, corners=None,
+                spline_knots=None):
     drawn = []
     if kind == "CIRCLE" and len(points) == 2:
         center = Vector(points[0])
@@ -714,7 +731,8 @@ def sketch_path(points, kind, closed, tangent, spline_type="FIT", spline_degree=
         if kind in {"CIRCLE", "ARC"}:
             kind = "POLY"
         profile = sketch_payload(kind, points, closed, start_tangent=tangent, spline_type=spline_type,
-                                 spline_degree=spline_degree, end_tangent=end_tangent, corners=corners)
+                                 spline_degree=spline_degree, end_tangent=end_tangent, corners=corners,
+                                 spline_knots=spline_knots)
         if profile["kind"] == "BSPLINE":
             return control_spline_path(profile)
         for segment in profile["segments"]:
@@ -734,10 +752,11 @@ def sketch_path(points, kind, closed, tangent, spline_type="FIT", spline_degree=
 
 
 def sketch_display(context, points, kind, matrix, marker=None, closed=False, marker_message="On curve", guide=None,
-                   tangent=None, spline_type="FIT", spline_degree=None, end_tangent=None):
+                   tangent=None, spline_type="FIT", spline_degree=None, end_tangent=None, spline_knots=None):
     global _sketch_display
     scale = millimeters_per_unit(context.scene)
-    drawn = sketch_path(points, kind, closed, tangent, spline_type, spline_degree, end_tangent)
+    drawn = sketch_path(points, kind, closed, tangent, spline_type, spline_degree, end_tangent,
+                        spline_knots=spline_knots)
     _sketch_display = (
         [matrix @ (point / scale) for point in drawn],
         [matrix @ (Vector(point) / scale) for point in points],
@@ -753,7 +772,8 @@ def series_display(context, drafts):
     _series_display[:] = []
     for matrix, sketch in drafts:
         drawn = sketch_path(sketch["points"], "BEZIER", sketch["closed"], sketch.get("start_tangent"),
-                            sketch.get("spline_type", "FIT"), sketch.get("spline_degree"), sketch.get("end_tangent"))
+                            sketch.get("spline_type", "FIT"), sketch.get("spline_degree"), sketch.get("end_tangent"),
+                            spline_knots=sketch.get("spline_knots"))
         _series_display.append(([matrix @ (point / scale) for point in drawn],
                                 [matrix @ (Vector(point) / scale) for point in sketch["points"]],
                                 sketch.get("spline_type") == "CONTROL", sketch["closed"]))
@@ -1613,7 +1633,8 @@ class CADWORKBENCH_OT_spline_type(viewport_dialog.ViewportDialog, bpy.types.Oper
         sketch = self.result_sketch(draft)
         sketch_display(context, sketch["points"], "BEZIER", draft.matrix, closed=sketch["closed"],
                        tangent=sketch.get("start_tangent"), spline_type=self.spline_type,
-                       spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"))
+                       spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"),
+                       spline_knots=sketch.get("spline_knots"))
         series_display(context, [(other.matrix, self.result_sketch(other)) for other in draft.others])
         cad_ui.set_active_tool(context, "Spline Type")
         return True
@@ -1690,6 +1711,11 @@ def shift_joints(sketch, start, step, removed=None):
     return sketch
 
 
+def pole_station(knots, index, degree):
+    """The parameter a control point pulls on most: the mean of the knots inside its reach."""
+    return sum(knots[index + 1:index + degree + 1]) / degree
+
+
 def insert_sketch_point(sketch, index):
     """A new point halfway between point `index` and the next one (the first one on a closed sketch)."""
     points = sketch["points"]
@@ -1701,13 +1727,26 @@ def insert_sketch_point(sketch, index):
     middle = [(a + b) / 2 for a, b in zip(points[index], points[following])]
     sketch = shift_joints(sketch, index + 1, 1)
     sketch["points"] = [*points[:index + 1], middle, *points[index + 1:]]
+    degree = min(sketch.get("spline_degree") or 3, len(points) - 1)
+    if own_knots(knots := sketch.get("spline_knots"), len(points), degree):
+        # The new control point brings a knot of its own, in the middle of the knot span it sits in.
+        station = (pole_station(knots, index, degree) + pole_station(knots, following, degree)) / 2
+        span = min(bisect_right(knots, station), len(knots) - degree - 1)
+        sketch["spline_knots"] = [*knots[:span], (knots[span - 1] + knots[span]) / 2, *knots[span:]]
     return sketch
 
 
 def remove_sketch_point(sketch, index):
     if len(sketch["points"]) <= sketch_point_count_limit(sketch):
         raise ValueError("The curve needs at least " + ("three points." if sketch["closed"] else "two points."))
+    count = len(sketch["points"])
+    degree = min(sketch.get("spline_degree") or 3, count - 1)
     sketch = shift_joints(sketch, index, -1, removed=index)
+    if own_knots(knots := sketch.get("spline_knots"), count, degree) and count > degree + 1:
+        # The control point takes the inner knot nearest to it along.
+        station = pole_station(knots, index, degree)
+        nearest = min(range(degree + 1, count), key=lambda position: abs(knots[position] - station))
+        sketch["spline_knots"] = [*knots[:nearest], *knots[nearest + 1:]]
     sketch["points"] = [point for position, point in enumerate(sketch["points"]) if position != index]
     if index == 0:
         sketch.pop("start_tangent", None)
@@ -2011,7 +2050,8 @@ class CADWORKBENCH_OT_sketch_point(viewport_dialog.ViewportDialog, bpy.types.Ope
             return False
         sketch_display(context, self.edited(sketch), sketch["kind"], obj.matrix_world, closed=sketch["closed"],
                        tangent=sketch.get("start_tangent"), spline_type=sketch.get("spline_type", "FIT"),
-                       spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"))
+                       spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"),
+                       spline_knots=sketch.get("spline_knots"))
         return True
 
     def cancel(self, context):
@@ -2115,31 +2155,51 @@ class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def join_sources(context):
+    """The selected curves for Join Curves, or () when the selection holds anything else or fewer than two.
+    Fills and sketch planes picked along with the curves (box select, select all) do not count."""
+    from . import sketch_editor
+
+    objects = [obj for obj in getattr(context, "selected_objects", ())
+               if REGION_KEY not in obj and not obj.get(sketch_editor.SKETCH_GROUP)]
+    return tuple(objects) if len(objects) > 1 and all(map(is_profile, objects)) else ()
+
+
 class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
     bl_idname = "cad_workbench.join_curves"
     bl_label = "Join Curves"
-    bl_description = "Connect open curves with matching endpoints into a single CAD profile"
+    bl_description = ("Connect open curves with matching endpoints into a single CAD profile (J). "
+                      "A closed flat contour is filled at once")
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
         from . import cad_interaction
 
-        objects = getattr(context, "selected_objects", ())
-        return (context.mode == "OBJECT" and cad_interaction.in_workspace(context)
-                and len(objects) > 1 and all(is_profile(obj) for obj in objects))
+        return context.mode == "OBJECT" and cad_interaction.in_workspace(context) and bool(join_sources(context))
 
     def execute(self, context):
         from . import cad_interaction, sketch_editor, sketch_ops, viewport
 
-        sources = list(context.selected_objects)
+        sources = join_sources(context)
         reference = context.active_object if context.active_object in sources else sources[0]
         context.view_layer.update()
+        scale = millimeters_per_unit(context.scene)
         try:
-            wire = run_engine(context, {"action": "JOIN_CURVES", "curves": [
-                sketch_ops.relative_profile(context, obj, reference) for obj in sources
-            ]})
-            world, wire, moved = centered_wire(context, reference.matrix_world, wire)
+            profiles = [sketch_ops.relative_profile(context, obj, reference) for obj in sources]
+            if all(sketch_editor.coplanar(context, obj, reference.matrix_world) for obj in sources):
+                profiles = [sketch_ops.flat_profile(item) for item in profiles]
+            joined = run_engine(context, {
+                "action": "JOIN_CURVES", "curves": profiles,
+                "reach": max(abs(value) for obj in sources for value in obj.matrix_world.translation) * scale,
+            })
+            wire = {key: joined[key] for key in ("kind", "closed", "brep")}
+            world = reference.matrix_world.copy()
+            if joined["frame"] is not None:   # a closed contour in another plane than the reference curve's
+                rows = joined["frame"]
+                world = world @ Matrix([[*row[:3], row[3] / scale] for row in rows] + [[0.0, 0.0, 0.0, 1.0]])
+            world, wire, moved = centered_wire(context, world, wire)
+            moved = moved or joined["frame"] is not None
             model = run_engine(context, {"action": "WIRE_PREVIEW", "profile": wire})
         except ERRORS as error:
             self.report({"ERROR"}, str(error))
@@ -2164,7 +2224,8 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
             obj.matrix_world = reference.matrix_world
         obj[TRIMMED_KEY] = json.dumps(wire)
         group = reference.cad_workbench_sketch_group
-        if all(source.cad_workbench_sketch_group == group for source in sources):
+        # A curve that leaves the sketch's plane must stay out of it: its regions could not be computed.
+        if joined["flat"] and all(source.cad_workbench_sketch_group == group for source in sources):
             obj.cad_workbench_sketch_group = group
         for source in sources:
             obj.cad_workbench_region_sources.add().curve = source
@@ -2173,11 +2234,32 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
             hide_history_source(context, source)
         cad_interaction.clear_selection(context)
         select_curve(context, obj)
+        context.view_layer.update()
         viewport.remember(context, obj, model, viewport_stamp(obj))
+        if wire["closed"] and joined["flat"]:
+            self.fill(context, obj)
+        elif wire["closed"]:
+            self.report({"INFO"}, "The joined contour is not flat, so it has no fill. Use Patch (F) to cover it.")
         sketch_editor.invalidate(context)
         if context.area is not None:
             context.area.tag_redraw()
         return {"FINISHED"}
+
+    def fill(self, context, obj):
+        from . import cad_interaction, sketch_editor
+
+        editing = sketch_editor.session(context)
+        anchor = editing.anchor if editing is not None else None
+        if anchor is not None and sketch_editor.coplanar(context, obj, anchor.matrix_world):
+            obj.cad_workbench_sketch_group = anchor   # the open sketch fills its closed contours by itself
+            return
+        try:
+            region = sketch_editor.fill_curve(context, obj)
+        except ERRORS as error:
+            self.report({"WARNING"}, f"Joined, but not filled: {error}")
+            return
+        if editing is None and region is not None and region.visible_get(viewport=context.space_data):
+            cad_interaction.select_body(context, region)
 
 
 def edge_copy_sources(context):
@@ -2428,6 +2510,8 @@ class CADWORKBENCH_OT_rebuild_points(viewport_dialog.ViewportDialog, bpy.types.O
                   "spline_type": self.point_type}
         if self.point_type == "CONTROL":
             sketch["spline_degree"] = result["degree"]
+            if "knots" in result:
+                sketch["spline_knots"] = result["knots"]
         return sketch
 
     def check(self, context):
@@ -2447,7 +2531,8 @@ class CADWORKBENCH_OT_rebuild_points(viewport_dialog.ViewportDialog, bpy.types.O
         self.dialog_error = ""
         sketch = self.result_sketch(result)
         sketch_display(context, sketch["points"], "BEZIER", obj.matrix_world, closed=sketch["closed"],
-                       spline_type=self.point_type, spline_degree=sketch.get("spline_degree"))
+                       spline_type=self.point_type, spline_degree=sketch.get("spline_degree"),
+                       spline_knots=sketch.get("spline_knots"))
         cad_ui.set_active_tool(context, self.bl_label)
         return True
 
@@ -2722,7 +2807,8 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
                 sketch_display(context, original, "CIRCLE" if self.circle else self.sketch["kind"], self.matrix,
                                closed=not self.circle and self.sketch["closed"],
                                spline_type=self.sketch.get("spline_type", "FIT") if self.sketch else "FIT",
-                               spline_degree=self.sketch.get("spline_degree") if self.sketch else None)
+                               spline_degree=self.sketch.get("spline_degree") if self.sketch else None,
+                               spline_knots=self.sketch.get("spline_knots") if self.sketch else None)
                 self.show_prompt()
             elif confirm:
                 self.cancel(context)
@@ -2738,7 +2824,8 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
                 sketch_display(context, self.moved_points(point), self.sketch["kind"], self.matrix,
                                marker=point if snapped else None, closed=self.sketch["closed"], marker_message=snapped,
                                tangent=self.sketch.get("start_tangent"), spline_type=self.sketch.get("spline_type", "FIT"),
-                               spline_degree=self.sketch.get("spline_degree"), end_tangent=self.sketch.get("end_tangent"))
+                               spline_degree=self.sketch.get("spline_degree"), end_tangent=self.sketch.get("end_tangent"),
+                               spline_knots=self.sketch.get("spline_knots"))
             return {"RUNNING_MODAL"}
         self.cancel(context)
         if (Vector(point) - self.original).length < 1e-6:
@@ -2786,7 +2873,7 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
             if preview:
                 spline = sketch if kind == "BEZIER" else {}
                 drawn = sketch_path(points, kind, closed, tangent, spline.get("spline_type", "FIT"), spline.get("spline_degree"),
-                                    spline.get("end_tangent"))
+                                    spline.get("end_tangent"), spline_knots=spline.get("spline_knots"))
                 _point_move_preview.append((
                     [matrix @ (p / self.scale) for p in drawn],
                     [matrix @ (Vector(p) / self.scale) for p in points],
@@ -2921,7 +3008,7 @@ class CADWORKBENCH_OT_scale_curve_points(bpy.types.Operator):
                 points, kind, closed = sketch["points"], sketch["kind"], sketch["closed"]
                 mode = sketch.get("spline_type", "FIT")
                 line = sketch_path(points, kind, closed, sketch.get("start_tangent"), mode, sketch.get("spline_degree"),
-                                   sketch.get("end_tangent"))
+                                   sketch.get("end_tangent"), spline_knots=sketch.get("spline_knots"))
                 previews[obj.session_uid] = ([matrix @ (point / self.units) for point in line],
                                              [matrix @ (Vector(point) / self.units) for point in points],
                                              indices, mode == "CONTROL", closed)

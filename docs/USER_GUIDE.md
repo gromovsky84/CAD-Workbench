@@ -1,134 +1,149 @@
-# CAD Workbench 0.4.27: руководство пользователя
+# CAD Workbench 0.4.39: User Guide
 
-Аддон для твердотельного и поверхностного моделирования внутри Blender на ядре Open CASCADE (OCCT). Ориентир по удобству работы: Plasticity. Все размеры задаются в миллиметрах.
+🇷🇺 [Русская версия](USER_GUIDE.ru.md)
 
-## 1. Установка
+An add-on for solid and surface modeling inside Blender, built on the Open CASCADE (OCCT) kernel. Its workflow takes cues from Plasticity. All dimensions are in millimeters.
 
-**Требования:** Windows x64, **Blender 5.3** (другие версии сейчас не проверяются), установленный **Microsoft Visual C++ Redistributable 2015–2022 (x64)**. Без него ядро OCCT не запустится. Скачать: https://aka.ms/vs/17/release/vc_redist.x64.exe
+## 1. Installation
 
-1. **Удалите старую версию.** В Blender: **Edit → Preferences → Add-ons**, найдите **CAD Workbench**, меню ▾ → **Uninstall**. Перезапустите Blender (иначе процесс ядра старой версии может остаться в памяти).
-2. **Edit → Preferences → Get Extensions**, меню ▾ справа сверху → **Install from Disk**, выберите ZIP целиком (распаковывать не нужно). Python и OCCT уже внутри архива, сеть не нужна.
-3. Проверка: **CAD → Settings → проверка движка** должна показать, что ядро работает.
-4. Перед началом работы задайте нужный масштаб единиц сцены.
+**Requirements:** Windows x64, **Blender 5.3** (other versions are not currently checked) and the **Microsoft Visual C++ Redistributable 2015–2022 (x64)**. The OCCT kernel does not start without it. Download: https://aka.ms/vs/17/release/vc_redist.x64.exe
 
-## 2. Интерфейс
+1. **Remove the old version.** In Blender, open **Edit → Preferences → Add-ons**, find **CAD Workbench**, then choose ▾ → **Uninstall**. Restart Blender (otherwise the old version's kernel process may stay in memory).
+2. Open **Edit → Preferences → Get Extensions**, then ▾ at the top right → **Install from Disk**, and select the whole ZIP (do not unpack it). Python and OCCT are bundled; no internet connection is needed.
+3. To check the installation, press **Check CAD Engine** in the **CAD → Settings** tab. It should report the kernel (OCP) version.
+4. Set the unit scale of your scene before you start.
 
-- Кнопка **CAD** в заголовке 3D Viewport включает рабочее пространство CAD (голубая рамка). Повторное нажатие возвращает назад.
-- **Нижняя панель:** меню **Primitives**, **Curves**, **Modify**, **Select**, **STEP**, **Display**.
-- **Слева вверху:** режимы выбора **Auto (0)**, **Вершины (1)**, **Рёбра (2)**, **Грани (3)**, **Тела (4)** и вид **Solid / Transparent / Wireframe**.
-- **ПКМ** во вьюпорте открывает меню команд для текущего выделения.
-- **Правая панель → вкладка CAD:** **History** (история тела), **Settings** (движок, качество предпросмотра, цвета панелей, сетка), **Diagnostics** (анализ поверхностей, см. раздел 10).
-- **NumPad .** кадрирует выбранный CAD-объект. **Ctrl+Z** отменяет.
-- Новые тела попадают в коллекцию **CAD Primitives**, кривые и области в **CAD Sketches** (её можно скрыть глазом в Outliner).
+## 2. Interface
 
-Общее правило диалогов: **Enter / ПКМ / OK** применяют, **Esc** отменяет, **F9** открывает параметры последней операции.
+- The **CAD** button in the 3D Viewport header turns on the CAD workspace (blue frame). Press it again to go back.
+- **Bottom bar:** the **Primitives**, **Curves**, **Modify**, **Select**, **STEP** and **Display** menus. Commands are grouped under headings: **Create** and **Edit** in **Curves**; three columns in **Modify** (**Edges & Faces** and **Solid**; **Surfaces** and **Curves**; **Transform**, **Boolean** and **Array**); **Selection Mode** and **Select Related** in **Select**.
+- **Top left:** the selection modes **Auto (0)**, **Vertices (1)**, **Edges (2)**, **Surfaces (3)** and **Objects (4)**, and the **Solid / Transparent / Wireframe** views.
+- **Right-click** in the viewport opens a menu of commands for the current selection.
+- **Right sidebar → CAD tab:** **History** (the steps of a body), **Settings** (engine, preview quality, panel colors, grid) and **Diagnostics** (surface analysis, see section 10).
+- **NumPad .** frames the selected CAD object. **Ctrl+Z** undoes.
+- New bodies go to the **CAD Primitives** collection, curves and regions to **CAD Sketches** (hide it with the eye icon in the Outliner).
 
-## 3. Выбор
+In all panels, **Enter / right-click / OK** apply and **Esc** or **Cancel** cancels. Change the settings of a finished operation in **History**.
 
-| Действие | Как |
+## 3. Selection
+
+| Action | How |
 |---|---|
-| Добавить/снять ребро или грань | **Shift + ЛКМ** |
-| Цепочка рёбер, контур выреза, край поверхности | **Alt + ЛКМ** (с **Shift** добавить) |
-| Всё тело | двойной щелчок в режиме **Auto** |
-| Похожие грани/рёбра | **Select → Similar Faces / Parallel Faces / Same Surface Type / Similar Edges** |
-| Контур выбранных граней | **Select → Face Boundary Edges** |
-| Те же рёбра на других одинаковых вырезах | **Select → Repeat Cutout Edges** |
+| Add or remove an edge or face | **Shift + left-click** |
+| Edge chain, cutout outline, surface border | **Alt + left-click** (add **Shift** to extend the selection) |
+| Whole body | double-click in **Auto** mode |
+| Similar faces or edges | **Select → Similar Faces / Parallel Faces / Same Surface Type / Similar Edges** |
+| Outline of the selected faces | **Select → Face Boundary Edges** |
+| The same edges on other matching cutouts | **Select → Repeat Cutout Edges** |
 
-Щелчок по пустому месту закрывает параметры шага History и отменяет неподтверждённый предпросмотр.
+Clicking empty space closes the settings of a History step and discards a preview that was not applied.
 
-## 4. Примитивы (Primitives)
+## 4. Primitives
 
-- **Box:** ЛКМ в первом углу, тянуть основание, отпустить, задать высоту мышью, щелчок или **Enter**. **Box from Center** строит от центра, **Place Box** ставит бокс заданного размера одним щелчком.
-- **Cylinder:** тянуть от центра (радиус), затем высота. **Sphere:** тянуть от центра до радиуса.
-- Привязки задаются в правой панели CAD под **Views**: кнопка **Snapping** (магнит целиком) и переключатели **Grid**, **Vertex**, **Edge**, **Middle**, **Face**. Выключенная привязка не срабатывает совсем. Щелчок по грани ориентирует основание по её нормали (**Align to Surface**). **Alt** временно отключает привязку.
-- Размеры потом меняются в **F9** или в **History**.
+- **Box:** press the left button at the first corner, drag out the base, release, set the height with the mouse, then click or press **Enter**. **Triangle** (a triangular prism) works the same way.
+- **Cylinder:** drag from the center (radius), then set the height. **Sphere:** drag from the center to the radius. **Capsule:** drag the radius from the bottom point, then set the height.
+- Snapping is set in the CAD sidebar under **Views**: the **Snapping** button (the whole magnet) and the **Grid**, **Vertex**, **Edge**, **Middle** and **Face** switches. A snap that is off never triggers. Clicking a face aligns the base to its normal (**Align to Surface**). **Alt** turns snapping off temporarily.
+- While you set the height, it snaps to vertices and edges of other bodies and to the grid, but not to the faces under the pointer.
+- A panel with dimensions and position opens as soon as the primitive is drawn. Later, change them in **History**.
 
-## 5. Эскизы и кривые (Curves)
+## 5. Sketches and curves (Curves)
 
-- **Edit Sketch** открывает рабочую плоскость; **Top / Front / Right** (или **NumPad 7 / 1 / 3**) задают плоскость через 3D-курсор. **Sketch on Face** рисует на выделенной плоской грани (эскиз следует за телом). **Done Sketch** или щелчок по пустому месту завершают.
-- Инструменты: **Line, Rectangle, Circle, Arc, Tangent Arc, Spline, Polyline, Bézier, Spiral**. **C** замыкает контур, **Enter** завершает открытую кривую.
-- **Серия сплайнов:** **Shift+Enter** или **Shift+ПКМ** завершает сплайн и сразу начинает следующий. Обычный **Enter** или **ПКМ** в конце открывает одну панель **Spline Type** для всей серии, **Cancel** отменяет всю серию.
-- **Circle** и **Rectangle**, начатые на грани тела, получают свой эскиз на этой грани: круг сразу заливается, тянется синей стрелкой и по умолчанию присоединяется к телу. В пустом месте фигура снова ложится на пол.
-- **Spiral:** ось, **Radius**, **Turns**, **End Radius** и **Taper Turns** (конусность); ручки длины и радиуса тянутся во вьюпорте. **Edit Spiral** правит готовую.
-- **Trim (T):** щелчками удаляет участки до ближайших пересечений. **Join Curves** склеивает кривые с общими концами, **Split Curve** делит кривую, **Spline Type** меняет тип сплайна.
-- **Bevel Corner (Ctrl+B):** скругление (**Fillet**) или фаска (**Chamfer**) выбранных углов ломаной/прямоугольника.
-- **Bridge Curve:** плавный мост между двумя кривыми или рёбрами. На концах переключатель **G0/G1/G2**, **Tension**, **Position**, **Flip**, **Points** (свободные точки посередине). Мост пересчитывается при правке исходных кривых.
-- **Offset Curve:** параллельная кривая (**Distance**, знак меняет сторону); на плоской грани делает вставку, может идти и вдоль поверхности тела.
-- **Точный ввод:** после первой точки наберите число (длина отрезка), **Tab** переходит к следующему полю (угол, высота, радиус) и фиксирует набранное, **Enter** ставит точку. Выражения вроде `25+5` или `100/3` работают. Подсказки направления (горизонталь, вертикаль, продолжение, перпендикуляр, параллель, выравнивание по концам кривых); **Shift** даёт шаг 15°, **Alt** отключает подсказки. **Esc** сначала сбрасывает ввод, затем отменяет инструмент.
-- **Rebuild Curve:** перестраивает любую CAD-кривую в редактируемый сплайн по **Fit Points** или **Control Points**, число точек задаётся в **Point Count**.
-- **Edges to Curves:** копирует выбранные рёбра или контуры граней тела в независимые кривые (их можно вытягивать и использовать в Loft). Тело не меняется.
-- **Center Origin:** переносит origin выбранных кривых в центр их границ; новые кривые получают его сразу.
-- **Правка точек:** режим **1**, тянуть точку или **G** (+ **X/Y/Z**). **S** масштабирует несколько точек.
-- **Create Regions** заполняет замкнутые области пересекающихся кривых. **E** (Extrude) выдавливает область или кривую: замкнутый профиль даёт тело, открытый даёт поверхность. Зелёную стрелку можно тянуть мышью.
+- **Edit Sketch** opens a work plane; **Top / Front / Right** (or **NumPad 7 / 1 / 3**) set the plane through the 3D cursor. **Sketch on Face** draws on the selected flat face (the sketch follows the body). **Done Sketch** or a click on empty space finishes the sketch.
+- Tools: **Line, Polyline, Rectangle, Circle, Arc, Spline, Tangent Arc, Spiral**. **C** closes the contour, **Enter** finishes an open curve.
+- **Spline series:** **Shift+Enter** or **Shift+right-click** finishes a spline and starts the next one at once. A plain **Enter** or **right-click** at the end opens one **Spline Type** panel for the whole series; **Cancel** discards the whole series.
+- A **Circle** or **Rectangle** started on a body's face gets its own sketch on that face: a circle is filled at once, can be pulled with the blue arrow and joins the body by default. In empty space the shape lies on the floor again.
+- **Spiral:** axis, **Radius**, **Turns**, **End Radius** and **Taper Turns** (taper); drag the length and radius handles in the viewport. **Edit Spiral** edits a finished one.
+- **Trim (T):** click to remove pieces up to the nearest intersections. **Split Curve** divides a curve, **Spline Type** changes the type of a spline.
+- **Join Curves (J):** joins the selected curves with matching ends into one. A closed flat contour is filled at once and can be extruded with **E**. A contour that is not flat has no fill; cover it with **Patch (F)**.
+- **Bevel Corner (Ctrl+B):** rounds (**Fillet**) or chamfers (**Chamfer**) the selected corners of a polyline or rectangle.
+- **Bridge Curve:** a smooth bridge between two curves or edges. Each end has a **G0/G1/G2** switch, **Tension**, **Position** and **Flip**; **Points** adds free points in the middle. The bridge is recomputed when its source curves change.
+- **Offset Curve:** a parallel curve (**Distance**; the sign picks the side). On a flat face it makes an inset, and it can also run along a body's surface.
+- **Exact input:** after the first point, type a number (segment length); **Tab** locks it and moves to the next field (angle, height, radius); **Enter** places the point. Expressions such as `25+5` or `100/3` work. Direction hints cover horizontal, vertical, extension, perpendicular, parallel and alignment with curve ends; **Shift** gives 15° steps, **Alt** turns the hints off. **Esc** clears the typed value first, then cancels the tool.
+- **Rebuild Curve:** rebuilds any CAD curve as an editable spline through **Fit Points** or with **Control Points**. **Point Count** sets their number and the result is shown at once. For a chain of lines and rounds in **Control Points** mode, use at least 4 points plus 2 for each joint (line, round, line: 8 or more), so that the spline follows it without waves.
+- **Edges to Curves:** copies the selected edges or face outlines of a body as independent curves (you can extrude them or use them in Loft). The body does not change.
+- **Center Origin:** moves the origin of the selected curves to the center of their bounds; new curves get it there from the start.
+- **Editing points:** in mode **1**, drag a point or press **G** (+ **X/Y/Z**). **S** scales several points.
+- Closed regions of a sketch, including those between crossing curves, are filled automatically. To fill existing curves outside a sketch, select them (they must lie in one plane) and press **Edit Sketch**, then **Done Sketch**.
+- **E** (Extrude) extrudes a region or curve: a closed profile gives a solid, an open one a surface. The green arrow can be dragged with the mouse.
 
-## 6. Правка тел (Modify, колонка «грани и рёбра»)
+## 6. Editing bodies (Modify: Edges & Faces, Solid)
 
-- **Fillet Edge / Chamfer Edge:** выберите рёбра и тяните стрелку ребра наружу (скругление) или внутрь (фаска), либо вызовите из меню. В панели:
-  - профиль **Round** (радиус), **Conic** и **G2** (отступ + **Tension**), **Chordal** (ширина хорды), **Variable** (начальный и конечный радиус);
-  - переключатель **Fillet | Chamfer** без закрытия панели;
-  - **Clamp Size**: если размер не строится, подбирается максимально возможный;
-  - **Overdrive**: как в Plasticity, скругление строится на продолженных гранях и срезает всё, что под него попадает. Там, где два выбранных ребра сходятся в углу, скругления встречаются по биссектрисе угла.
-  Выбрав поверхность готового скругления, можно изменить его стрелкой (**Resize Fillet**); **0 мм** возвращает ребро. Если потянуть стрелку при открытой панели, панель остаётся и принимает новый размер после отпускания.
-- **Push Face:** тянуть стрелку плоской грани; стрелка стоит на сдвинутой грани, повторное перетаскивание продолжает ту же панель. На боковой грани цилиндра стрелка (или **Change Diameter**) меняет диаметр.
-- **Extrude Face (E):** вытягивает плоскую грань в отдельное тело. Для нескольких граней (**Extrude Region**) режим переключается клавишей **R**: **Separate**, **Normals** (общие стенки, каждая грань по своей нормали) и **Direction** (один блок). Есть **Taper (°)** и **Inset (mm)**, а оранжевая стрелка на грани задаёт ей свою длину.
-- **Split Face:** два щелчка у противоположных кромок грани делят её на две. Режим переключается клавишей **P**: **Surface** (линия по самой поверхности), **View** (проекция с камеры), **Section** (плоскость).
-- **Loop Split (Ctrl+R):** как Loop Cut в Blender: петля идёт через грань под курсором и дальше по кольцу четырёхсторонних граней. Колесо или **PgUp/PgDn** меняют число разрезов, **Ctrl** ставит позицию шагом 5 %, **Tab** переключает **Loop** и **Selected Faces**. Позицию и число разрезов можно изменить в **History**.
-- **Move Edges / Vertices:** двигает выбранные рёбра или вершины тела, соседние грани перестраиваются по новой границе. Вершины тянутся стрелками X/Y/Z или мышью; для рёбер нажмите **G**, затем **X/Y/Z** или число. Сдвиг, после которого тело стало бы некорректным, не выполняется, причина видна в заголовке окна.
-- **Shell:** делает тело полым. Выберите открытые грани (без них тело станет замкнутым и полым внутри), задайте **Thickness** стрелкой или числом: отрицательная толщина растёт внутрь, положительная наружу.
-- **Cut by Curve:** разрезает тело по выделенной линии или кривой.
-- **Cut / Split Body:** режет тело или поверхность кривой, плоскостью, поверхностью или другим телом. **Split Body** даёт отдельные куски, **Cut in Body** оставляет одно тело с новыми рёбрами, **Extend Tool** продлевает поверхность-инструмент, **Swap Body and Tool** меняет роли.
-- **Remove Face (Shift+X):** удаляет грань (или несколько выбранных граней), оставляя открытый край.
-- **Edit Surface:** сетка управляющих точек четырёхсторонней грани. Точки тянутся мышью или **G**, выделение рамкой/Shift, **A** все. **Refit** перестраивает грань (**Spans**, **Degree**, **Continuity Free/G0/G1/G2**, **Flatness**).
+- **Fillet Edge / Chamfer Edge:** select edges and drag the edge arrow outward (fillet) or inward (chamfer), or use the menu. The panel has:
+  - the profiles **Round** (radius), **Conic** and **G2** (setback + **Tension**), **Chordal** (chord width) and **Variable** (start and end radius);
+  - a **Fillet | Chamfer** switch that keeps the panel open;
+  - **Clamp Size**: if a size cannot be built, the largest possible one is found;
+  - **Overdrive**: as in Plasticity, the fillet is built on the extended faces and cuts away whatever it runs into. Where two selected edges meet in a corner, the fillets meet along the bisector of the angle.
 
-## 7. Поверхности (Modify, средняя колонка)
+  Select the surface of a finished fillet to resize it with the arrow (**Resize Fillet**); **0 mm** brings the edge back. Dragging the arrow while the panel is open keeps the panel and gives it the new size on release.
+- **Push Face:** drag the arrow of a solid's face. The arrow stays on the moved face, and dragging it again continues in the same panel. You can also push curved faces (along their normals) and several faces at once. Rounds next to the face are rebuilt with the same radius. If a distance cannot be built, the body stays as it was. On the side of a separate cylinder the arrow (or **Change Diameter**) changes the diameter.
+- **Extrude Face (E):** extrudes a face. **J** or the buttons in the panel choose the result: **New Body** (a separate body) or **Same Body** (part of the body it starts from; dragged inward, it cuts a pocket). It works on solids and on open surfaces; a solid starts with **Same Body**. You can change the choice later in **History**, as long as no later step uses the original body. A face that closes on itself (a band round a cylinder, the wall of a hole) extrudes along its normals: a ring outward, a groove inward. If the result cannot be built, the panel shows the reason.
+- With several faces (**Extrude Region**), **R** switches the mode: **Separate**, **Normals** (shared walls, each face along its own normal) and **Direction** (one block). There are also **Taper (°)** and **Inset (mm)**, and the orange arrow on a face gives that face its own length.
+- **Split Face:** two clicks near opposite edges of a face divide it in two. **P** switches the mode: **Surface** (a line along the surface itself), **View** (projected from the camera) and **Section** (a plane).
+- **Loop Split (Ctrl+R):** like Loop Cut in Blender, the loop crosses the face under the pointer and runs on around the ring of four-sided faces. Near the middle of the edges the loop snaps to it (marked **Edge Midpoint**, or **Evenly Spaced** with several cuts). The wheel or **PgUp/PgDn** change the number of cuts, **Ctrl** moves in 5 % steps without snapping to the middle, **Tab** switches between **Loop** and **Selected Faces**. Position and number of cuts can be changed in **History**.
+- **Remove Cut (X** or **Delete):** removes the selected cut edges (**Split Face**, **Loop Split**): the two parts of one surface become one face again and the body keeps its shape. An edge between different surfaces or an open border cannot be removed this way.
+- **Move Edges / Vertices:** moves the selected edges or vertices of a body, and the neighboring faces are rebuilt to the new border. Drag vertices with the X/Y/Z arrows or the mouse; for edges press **G**, then **X/Y/Z** or a number. **Ctrl** snaps to geometry, and along an axis it lines up with a vertex, including one of the same body. A move that would make the body invalid is not applied; the reason is shown in the header.
+- **Shell:** hollows a body. Select the faces to leave open (with none, the body stays closed and becomes hollow inside) and set **Thickness** with the arrow or a number: negative grows inward, positive outward.
+- **Cut / Split Body:** cuts a body or surface with a curve, plane, surface or another body. **Split Body** gives separate pieces, **Cut in Body** keeps one body with new edges, **Extend Tool** extends a cutting surface, **Swap Body and Tool** swaps the roles.
+- **Remove Face (Shift+X):** removes a face (or several selected ones) and leaves an open border.
+- **Edit Surface:** the control point net of a four-sided face. Drag points with the mouse or **G**; select with a box or **Shift**, **A** selects all. **Refit** rebuilds the face (**Spans**, **Degree**, **Continuity Free/G0/G1/G2**, **Flatness**). **OK**, **Enter** or **right-click** apply, **Cancel** or **Esc** cancels.
 
-- **Loft (Shift+L):** поверхность или тело по 2+ сечениям (кривые, области, открытые края тел). **Order**, **Ruled**, стыки **G0/G1/G2** с **Tension** на краях тел. Поперечные кривые автоматически становятся направляющими; **Shift+щелчок** по кривой добавляет/убирает её, пока панель открыта.
-  - Сечением может быть край тела (**Whole Side** или **Picked Edges**); на краю значок **G0/G1/G2** и **Tension**.
-  - Сечением может быть край тела из нескольких рёбер (**Whole Side** берёт всю сторону). Стороны двух тел, продолжающие друг друга (например, край Loft и край Loft, построенного от него), становятся одним сечением, в том числе с **G1/G2**.
-  - **Seam Smoothing** (градусы, по умолчанию 1) сглаживает касательную на швах между гранями такого края, чтобы на поверхности не было складок; 0 даёт точное касание.
-  - Кривые, по которым построены Loft и Patch, рисуются тонкой тёмно-синей линией поверх рёбер.
-- **Revolve:** вращение профиля. **Angle**, **Axis From** (мировая ось или выбранная линия), **Axis Origin**, **Close to Axis** (замкнуть открытый профиль на ось и получить тело).
-- **Patch (F):** заполняет замкнутый контур из кривых и/или рёбер тел, **G1/G2** + **Tension** на рёбрах. **Shift+щелчок** по кривой добавляет направляющую. **Quad Sided** для двух противоположных кромок с режимами **Boundary**: Natural / Normal / Next / Adjacent.
-- **Sew Surfaces (J):** сшивает поверхности по общим кромкам; замкнутая оболочка становится телом.
-- **Thicken:** придаёт открытой поверхности толщину (**Thickness**, знак задаёт сторону).
-- **Pipe:** протягивает круглый, многоугольный (**Sides**) или свой профиль вдоль кривой: **Radius**, **Rotation**, закрутка по длине, ограничение радиуса, чтобы витки не пересекались.
+## 7. Surfaces (Modify: Surfaces)
 
-## 8. Операции с телами (Modify, правая колонка)
+- **Loft (Shift+L):** a surface or solid through two or more sections (curves, regions, open borders of bodies). **Order**, **Ruled**, and **G0/G1/G2** joints with **Tension** on body borders. Curves running across the sections become guides automatically; **Shift+click** on a curve adds or removes it while the panel is open.
+  - A section can be a body border (**Whole Side** or **Picked Edges**), with a **G0/G1/G2** badge and **Tension** on it.
+  - The border may consist of several edges (**Whole Side** takes the whole side). Sides of two bodies that continue each other (for example, the border of a Loft and of another Loft built from it) become one section, also with **G1/G2**.
+  - **Seam Smoothing** (degrees, 1 by default) smooths the tangent at the seams between the faces of such a border, so that the surface has no creases; 0 gives exact tangency.
+  - The curves that a Loft or Patch is built from are drawn as a thin dark blue line over the edges.
+- **Revolve:** revolves a profile. **Angle**, **Axis From** (a world axis or a selected line), **Axis Origin**, **Close to Axis** (closes an open profile to the axis to make a solid).
+- **Patch (F):** fills a closed contour of curves and/or body edges, with **G1/G2** + **Tension** on edges. **Shift+click** on a curve adds a guide. **Quad Sided** works on two opposite borders, with the **Boundary** modes Natural / Normal / Next / Adjacent.
+- **Sew Surfaces (J):** sews surfaces along matching borders; a closed shell becomes a solid. If curves are selected, **J** joins them instead (**Join Curves**).
+- **Bridge Surface:** a smooth transition between two open surfaces that cross or stand apart. Select both as whole bodies (the second with **Shift**) and run the command.
+  - **Width** sets the distance between the two contact lines, **Tension** how sharply the bridge turns (1 is close to a round fillet).
+  - **Sense 1 / Sense 2** choose the side of each surface the bridge is on; it starts with the sides facing you.
+  - **G2** continues the curvature of both surfaces, **Chamfer** joins them with a straight chamfer.
+  - **Trim Walls** sets where the bridge ends when the surfaces differ in length: **Both** (runs smoothly from the border of one to the border of the other), **Short** (ends with the shorter one), **Long** (goes on to the end of the longer one), **None** (goes past the ends of both).
+  - **Trim Surfaces** cuts both surfaces off behind the bridge and sews everything into one body; without it they stay whole and the bridge is a separate body.
+  - Reopen the settings with **History → Bridge Settings**. Editing a source surface recomputes the bridge. Closed solids are not supported.
+- **Thicken:** gives an open surface thickness (**Thickness**; the sign picks the side).
+- **Pipe:** sweeps a round, polygonal (**Sides**) or custom profile along a curve: **Radius**, **Rotation**, twist along the length, and a radius limit that keeps the turns from intersecting.
 
-- **Union / Cut / Intersection:** выделите два тела. Для **Cut** из **Base** вычитается **Cutter**; **Swap Bodies** меняет их местами. Результат виден до **OK**.
-- **Mirror:** зеркальная копия по **XY / XZ / YZ** через 3D-курсор или по плоской грани, со сдвигом **Offset**. Режимы: **Live** (копия следует за каждым шагом оригинала), **Copy** (копия текущей формы) и **Merge** (одно тело без шва). **Apply Mirror** превращает Live или Copy в Merge.
-- **Align by Surface:** выравнивает тело по выбранной грани.
-- **Move CAD (G)** с **X/Y/Z** и привязкой к вершинам/рёбрам/граням; **Duplicate CAD (Shift+D)**.
-- **Массивы:**
-  - **Array Along Curve:** объект, затем Shift кривая. **Copies**, **Align X to Path**.
-  - **Array on Surface:** объект, затем Shift тело-цель, щёлкнуть по грани. Копии **U/V**, **Margin**, **Normal Offset**, **Align Z to Surface Normal**.
-  - **Radial Array:** щелчок задаёт центр. **Copies**, **Axis**, **Radius** (0 = текущее расстояние), **Angle**.
-  - **Rectangular Array:** копии и **Distance 1/2** в двух направлениях.
+## 8. Body operations (Modify: Transform, Boolean, Array)
+
+- **Union / Cut / Intersection:** select two bodies. **Cut** subtracts the **Cutter** from the **Base**; **Swap Bodies** swaps them. The result is shown before you press **OK**. One or both bodies may be open (half of a mirrored part, a body after **Remove Face**) if their openings are flat: the body stays open where it was. Close a curved opening with **Patch** first.
+- **Mirror:** a mirrored copy across **XY / XZ / YZ** through the 3D cursor or across a flat face (click one while the panel is open), with an **Offset**. A translucent rectangle shows the plane. While you drag its arrow, the plane snaps to vertices, edge midpoints and parallel flat faces, and sticks to the end of the original so that the halves meet without a gap; **Ctrl** turns snapping on or off, **Shift** and **Alt** move freely. Modes: **Live** (the copy follows every step of the original), **Copy** (a copy of the current shape) and **Merge** (one body without a seam; two open halves that meet on the plane become a solid). **Apply Mirror** turns a Live or Copy mirror into Merge. Live and Copy mirrors are listed at the top of the original's **History**, where **Mirror Settings** and **Apply Mirror** can be opened.
+- **Align by Surface:** aligns a body to the selected face.
+- **Move CAD (G)** with **X/Y/Z** and snapping to vertices, edges and faces; **Duplicate CAD (Shift+D)**.
+- **Arrays:**
+  - **Array Along Curve:** select the object, then the curve with Shift. **Copies**, **Align X to Path**.
+  - **Array on Surface:** select the object, then the target body with Shift, and click a face. **U/V** copies, **Margin**, **Normal Offset**, **Align Z to Surface Normal**.
+  - **Radial Array:** a click sets the center. It snaps to vertices, edges and the middle of a face (**Face Center**); the copied object itself does not get in the way. **Copies**, **Axis**, **Radius** (0 = current distance), angle (total or step), **Rotate Copies**. To place copies on a surface, select the object, click a face of another body, then run the command: the panel then offers **Free / On Surface**.
+  - **Rectangular Array:** number of copies (**Count 1/2**), direction and length in two directions; **Total** sets the full length, **Spacing** the step. Stretch the array with the arrows in the viewport; **Shift** slows the drag.
+  - **Make Instances** (all arrays): the original stays a body of its own and the copies follow all its later edits. A **Push Face**, **Fillet** or **Chamfer** made on a copy moves to the original and appears on every copy.
 
 ## 9. History
 
-- Выберите шаг: параметры открываются под списком, геометрия шага подсвечивается. Измените значения, **Apply** пересчитывает зависимые шаги. Если шаг стал невозможен, остаётся прежняя геометрия.
-- У примитива можно менять размеры и положение: **X/Y/Z**, гизмо, **Position in Viewport**.
-- Значок корзины удаляет шаг (вместе с зависимыми, их число показывается).
-- **Accept History** «запекает» тело: форма остаётся, история и связи удаляются (отменяется **Ctrl+Z**).
+- Select a step: its settings open below the list, and the faces it made or changed are highlighted on the finished body (where they can be determined). Change the values; **Apply** recomputes the dependent steps. If a step becomes impossible, the previous geometry stays.
+- A primitive's dimensions and position can be changed with **X/Y/Z**, the gizmo or **Position in Viewport**.
+- The trash icon deletes a step (together with its dependent steps; their number is shown).
+- **Accept History** bakes the body: the shape stays, history and links are removed (**Ctrl+Z** undoes it).
 
-## 10. Отображение и качество
+## 10. Display and quality
 
-- **Diagnostics** (вкладка правой панели) анализирует точные поверхности CAD-тел: **Zebra** (полосы отражения: излом показывает G0, резкий поворот G1, плавный переход G2), **Curvature** (**Mean**, **Gaussian**, **Min**, **Max**, **Auto Range** или **Radius (mm)**) и **Draft** (уклон граней относительно направления извлечения **X/Y/Z**: зелёный достаточный, жёлтый малый, красный обратный). Чтобы увидеть настоящие стыки, выключите **Smooth G1 Seams**.
-- **Settings → Preview: Low / Medium / High / Custom.** В Custom: **Small Rounds (Angle)** для мелких скруглений и отверстий, **Large Rounds (Chord, mm)** для крупных. При перетаскивании стрелок превью на ступень грубее, точное после отпускания.
-- CAD-тела следуют затенению **Solid** во вьюпорте: **Studio**, **Flat**, выбранный **MatCap** (с бликовым слоем, как у Blender) и галочка **Cavity**.
-- **Display:** **Show CAD Edges** (чёрные линии на гранях), **Show Engine Mesh** (треугольники ядра).
-- **Settings → Workplane Grid:** **Fixed Step** и **Snap Step (mm)** (он же шаг изменения радиуса скругления). **Auto Collections** отключает автоматическую раскладку по коллекциям.
+- **Diagnostics** (a tab in the sidebar) analyzes the exact surfaces of CAD bodies: **Zebra** (reflection stripes: a break shows G0, a sharp turn G1, a smooth flow G2), **Curvature** (**Mean**, **Gaussian**, **Min**, **Max**, **Auto Range** or **Radius (mm)**) and **Draft** (the tilt of faces against the **X/Y/Z** pull direction: green is enough, yellow is too little, red is reversed). Turn **Smooth G1 Seams** off to see the real joints.
+- **Settings → Preview: Low / Medium / High / Custom.** Custom has **Small Rounds (Angle)** for small fillets and holes and **Large Rounds (Chord, mm)** for large ones. While you drag an arrow, the preview is one level coarser; the exact one comes on release.
+- CAD bodies follow the viewport's **Solid** shading: **Studio**, **Flat**, the chosen **MatCap** (with its specular layer, as in Blender) and the **Cavity** checkbox.
+- **Display:** **Show CAD Edges** (black lines on the faces), **Show Hidden Curves** (sketch curves show faintly through bodies), **Smooth G1 Seams** (blends the shading across smooth joints; off by default, and it slows the preview on bodies with many rounds), **Show Engine Mesh** (the kernel's triangles).
+- **Settings → Workplane Grid:** **Fixed Step** and **Snap Step (mm)** (also the step for changing a fillet radius). **Auto Collections** turns the automatic sorting into collections on or off.
 
-## 11. Обмен и меши
+## 11. Exchange and meshes
 
-- **STEP → Import STEP / Export STEP.** STEP хранит итоговую точную геометрию без истории. В .blend сохраняются и геометрия, и история.
-- **Create Mesh Copy:** обычный меш Blender для рендера и правки. Качество **Coarse / Standard / Fine / Custom** (**Curve Tolerance**, **Angle Tolerance**).
-- **Upgrade Legacy CAD Bodies** переводит старые проекты на CAD-тела.
+- **STEP → Import STEP / Export STEP.** STEP stores the final exact geometry without history. The .blend file keeps both geometry and history.
+- **Create Mesh Copy:** a regular Blender mesh for rendering and editing. Quality **Coarse / Standard / Fine / Custom** (**Curve Tolerance**, **Angle Tolerance**).
+- **Upgrade Legacy CAD Bodies** converts old projects to CAD bodies.
 
-## 12. Если что-то не так
+## 12. Troubleshooting
 
-- Ядро не стартует: проверьте VC++ Redistributable x64 и **Settings → проверка движка**, перезапустите Blender.
-- Скругление не строится: включите **Clamp Size** или попробуйте **Overdrive**.
-- Тормозит вьюпорт: **Preview → Low** или увеличьте **Large Rounds (Chord)** в Custom.
-- Подробные описания каждой функции есть в `src/cad_workbench/README.md`.
+- The kernel does not start: check the VC++ Redistributable x64 and **Settings → Check CAD Engine**, then restart Blender.
+- A fillet cannot be built: turn on **Clamp Size** or try **Overdrive**.
+- The viewport is slow: set **Preview → Low** or increase **Large Rounds (Chord)** in Custom.
+- Detailed notes on every feature (in Russian) are in [`src/cad_workbench/README.md`](../src/cad_workbench/README.md).

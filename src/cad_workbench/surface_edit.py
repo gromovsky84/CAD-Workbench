@@ -186,7 +186,7 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
         if not self.vertex and viewport_dialog.available(context):
             # Refit settings stay beside the net; clicks off the panel keep picking control points.
             self.viewport_panel = viewport_dialog.DialogPanel(context, self, "Edit Surface", passive=True,
-                                                              draw_method="draw_panel")
+                                                              draw_method="draw_panel", on_confirm=self.apply_edit)
         if self.vertex:
             self.begin_drag(self.selected, cad_move.pointer_position(context, event), latched=not self.drag_vertex)
         context.window_manager.modal_handler_add(self)

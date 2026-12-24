@@ -8,7 +8,8 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 from mathutils import Vector
 
-from . import BREP_KEY, apply_solid, cad_matrix, hide_history_source, millimeters_per_unit, operands, rebuild_history, run_engine, solid_payload
+from . import (BREP_KEY, apply_solid, cad_matrix, hide_history_source, millimeters_per_unit, operands, rebuild_history,
+               run_engine, show_history_source, solid_payload)
 from .curves import is_profile, profile_payload
 from . import operation_preview, viewport
 from . import viewport_dialog
@@ -28,6 +29,11 @@ ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 SURFACE_DEFAULTS = {"margin_u": 0.0, "margin_v": 0.0, "normal_offset": 0.0}
 SURFACE_LABELS = {"face": "Face Select", "columns": "Copies Across Face (U)", "rows": "Copies Along Face (V)"}
 _target_faces = {}
+_handle_draws = set()
+HANDLE_REACH = 20            # pixels around a stretch arrow that grab it
+HANDLE_GAP = 26              # pixels between the last copy and its stretch arrow
+HANDLE_AXES = (("columns", "direction_u", "distance_u", (1, .45, .40, 1)),
+               ("rows", "direction_v", "distance_v", (.55, .85, .40, 1)))
 
 
 def nice_rate(rate):
@@ -38,6 +44,62 @@ def nice_rate(rate):
         return .01
     power = 10 ** floor(log10(rate))
     return next(step * power for step in (5, 2, 1) if step * power <= rate)
+
+
+def is_instanced(obj):
+    """An array made with Make Instances: its copies follow every new step built on the original, which stays
+    a visible body of its own (like a Live Mirror)."""
+    return obj is not None and ARRAY_KEY in obj and json.loads(obj[ARRAY_KEY]).get("instances", False)
+
+
+def map_to_original(context, array, source, settings):
+    """Face and edge numbers of a step picked on an instanced array, renumbered for its original. Every copy is
+    the original moved, so its faces and edges come in the same order, copy after copy. None when the counts do
+    not line up (the step then stays an edit of the copies alone)."""
+    copies, original = viewport.geometry(context, array), viewport.geometry(context, source)
+    if copies is None or original is None:
+        return None
+    faces, edges = len(original.types), len(original.edges)
+    if not faces or not edges or len(copies.types) % faces or len(copies.edges) % edges \
+            or len(copies.types) // faces != len(copies.edges) // edges:
+        return None
+    mapped = dict(settings)
+    for key, count in (("face", faces), ("edge", edges)):
+        if isinstance(mapped.get(key), int) and mapped[key] > 0:
+            mapped[key] = (mapped[key] - 1) % count + 1
+        if isinstance(mapped.get(key + "s"), list):
+            mapped[key + "s"] = list(dict.fromkeys((index - 1) % count + 1 for index in mapped[key + "s"]))
+    return mapped
+
+
+def retarget_instance_edits(context):
+    """Push Face, Fillet or Chamfer made on a copy of an instanced array moves to the original, so every copy
+    gets it: the step is renumbered and rebuilt on the original, and the array follows it. Returns the steps
+    that moved (to rebuild)."""
+    from . import chamfers, direct_features, history_consumers
+
+    consumers = history_consumers(context.scene)
+    moved = set()
+    for array in [obj for obj in context.scene.objects if is_instanced(obj)]:
+        source = array.cad_workbench_operand_a
+        if source is None:
+            continue
+        for step in list(consumers.get(array, ())):
+            key = next((key for key in (direct_features.FEATURE_KEY, chamfers.CHAMFER_KEY) if key in step), None)
+            if key is None or step.cad_workbench_operand_a != array:
+                continue
+            mapped = map_to_original(context, array, source, json.loads(step[key]))
+            if mapped is None:
+                continue
+            step[key] = json.dumps(mapped)
+            step.cad_workbench_operand_a = source
+            step.parent = source
+            step.matrix_parent_inverse.identity()
+            step.matrix_basis.identity()
+            show_history_source(context, array)
+            hide_history_source(context, source)
+            moved.add(step)
+    return moved
 
 
 def array_settings(obj):
@@ -78,10 +140,25 @@ def selected_inputs(context, kind):
     return source, target
 
 
+def picked_face(context):
+    """(body, face number) of the CAD face picked in the viewport, or (None, 0)."""
+    selection = context.window_manager.cad_workbench_selection
+    if has_geometry(selection.body) and selection.single_face:
+        return selection.body, selection.face_indices[0]
+    return None, 0
+
+
 def spatial_inputs(context, kind):
     if context.mode != "OBJECT":
         return None, None
     selected = context.selected_objects
+    if kind == "RADIAL":
+        # A face picked on another body is the surface to put the copies on, whether that body is selected as an
+        # object or only has the face picked on it (selecting the copy, then clicking a face, leaves it so).
+        body, _ = picked_face(context)
+        sources = [obj for obj in selected if obj != body and has_geometry(obj)]
+        if body is not None and len(sources) == 1:
+            return sources[0], body
     if len(selected) == 1 and has_geometry(selected[0]):
         return selected[0], None
     if kind == "RADIAL":
@@ -110,7 +187,7 @@ def array_request(context, source, target, settings, pending=None, changed_profi
         }
     elif settings["kind"] == "SURFACE" or settings.get("placement") == "SURFACE":
         if not has_geometry(target):
-            raise ValueError("The array target CAD face is missing.")
+            raise ValueError("On Surface needs a face: select the copy, then click a face of the other CAD body.")
         target_payload = geometry_payload(target)
     else:
         target_payload = None
@@ -151,6 +228,9 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
     direction_v: FloatVectorProperty(name="Direction 2", size=3, default=(0, 1, 0))
     distance_u: FloatProperty(name="Distance 1 (mm)", default=100)
     distance_v: FloatProperty(name="Distance 2 (mm)", default=100)
+    instances: BoolProperty(name="Make Instances", default=False,
+                            description="Keep the original as a body of its own; the copies follow every later "
+                                        "edit made to it (Push Face, Fillet, Boolean...)")
     target: StringProperty(options={"HIDDEN"})
 
     @classmethod
@@ -167,23 +247,186 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                 setattr(self, key, value)
         inputs = spatial_inputs if self.kind in SPATIAL_ARRAYS else selected_inputs
         self.source_object, self.target_object = operands(obj) if obj is not None else inputs(context, self.kind)
-        if obj is None and self.kind == "RADIAL" and not self.is_property_set("center"):
+        if obj is None and self.kind == "RADIAL" and not self.properties.is_property_set("center"):
             self.center = context.scene.cursor.location * millimeters_per_unit(context.scene)
-        if obj is None and self.kind == "RADIAL" and not self.is_property_set("placement") and self.target_object:
+        if obj is None and self.kind == "RADIAL" and not self.properties.is_property_set("placement") and self.target_object:
             self.placement = "SURFACE"
         if self.source_object is None:
             self.report({"INFO"}, "Select a copy source and an active target.")
             return {"CANCELLED"}
+        self.stretch = self.stretch_hover = None
         if operation_preview.available(context):
             self.preview = operation_preview.OperationPreview(
                 context, replace=(obj,) if obj is not None else (), matrix=obj.matrix_world if obj is not None else None,
             )
             self.check(context)
-        return (viewport_dialog.start(self, context, dict((key, label) for key, label, _ in ARRAY_TYPES)[self.kind])
-                or context.window_manager.invoke_props_dialog(self, title=dict((key, label) for key, label, _ in ARRAY_TYPES)[self.kind]))
+        title = dict((key, label) for key, label, _ in ARRAY_TYPES)[self.kind]
+        started = viewport_dialog.start(self, context, title)
+        if started and self.kind == "RECTANGULAR":
+            self.handle_area, self.handle_region = context.area, context.region
+            self.handle_draw = bpy.types.SpaceView3D.draw_handler_add(self.draw_handles, (), "WINDOW", "POST_PIXEL")
+            _handle_draws.add(self.handle_draw)
+        return started or context.window_manager.invoke_props_dialog(self, title=title)
+
+    # ----- stretch arrows (Rectangular): drag the array out along each direction in the viewport -----
+    def stretch_handles(self, context):
+        """(axis index, pixel, screen direction, millimetres per pixel) for each stretch arrow on screen. An arrow
+        sits past the last copy along its direction, so it moves with the array while it is dragged."""
+        from bpy_extras.view3d_utils import location_3d_to_region_2d
+        from . import cad_move
+
+        source, region, view = self.source_object, self.handle_region, context.region_data
+        if source is None or view is None:
+            return []
+        units = millimeters_per_unit(context.scene)
+        model = viewport.geometry(context, source)
+        bounds = model.bounds if model is not None and model.bounds else ((0, 0),) * 3
+        rotation = source.matrix_world.to_3x3()
+        center = source.matrix_world @ Vector([(low + high) / 2 for low, high in bounds])
+        handles = []
+        for index, (count, direction, distance, _) in enumerate(HANDLE_AXES):
+            axis = Vector(getattr(self, direction))
+            if axis.length < 1e-9:
+                continue
+            axis.normalize()
+            copies = getattr(self, count)
+            value = getattr(self, distance)
+            span = 0.0 if copies < 2 else value if self.distribution == "TOTAL" else value * (copies - 1)
+            local = rotation.inverted_safe() @ axis
+            half = sum(abs(component) * (high - low) / 2 for component, (low, high) in zip(local, bounds))
+            tip = center + axis * (span / units + half)
+            pixel = location_3d_to_region_2d(region, view, tip)
+            if pixel is None:
+                continue
+            vector, step = cad_move.body_axis_projection(region, view, tip, axis)
+            amount = vector.length if vector is not None else 0.0
+            if amount < .15:
+                continue   # the direction points at the viewer: nothing to drag along on screen
+            screen = vector.normalized()
+            base = location_3d_to_region_2d(region, view, center)
+            handles.append((index, pixel + screen * HANDLE_GAP * self.handle_scale(context), screen,
+                            step * units / amount, base, span))
+        return handles
+
+    def handle_scale(self, context):
+        return max(1.0, context.preferences.system.ui_scale) * getattr(context.scene, "cad_workbench_panel_scale", 1.0)
+
+    def handle_at(self, context, mouse):
+        reach = HANDLE_REACH * self.handle_scale(context)
+        near = [((mouse - handle[1]).length, handle) for handle in self.stretch_handles(context)]
+        near = [item for item in near if item[0] <= reach]
+        return min(near, key=lambda item: item[0])[1] if near else None
+
+    def draw_handles(self):
+        context = bpy.context
+        if context.area != self.handle_area or context.region != self.handle_region:
+            return
+        import gpu
+        from . import cad_ui
+        from .offset_interaction import draw_double_arrow
+
+        fill = gpu.shader.from_builtin("UNIFORM_COLOR")
+        previous = gpu.state.blend_get()
+        gpu.state.blend_set("ALPHA")
+        try:
+            import blf
+            from gpu_extras.batch import batch_for_shader
+
+            scale = self.handle_scale(context)
+            active = self.stretch[0] if self.stretch else self.stretch_hover
+            for index, pixel, screen, _, base, span in self.stretch_handles(context):
+                lit = index == active
+                color = (1, .82, .41, 1) if lit else HANDLE_AXES[index][3]
+                if base is not None:
+                    # Guide line from the source through the copies to the arrow, like Plasticity's array axis.
+                    # A thin quad rather than a wide line: line width is not supported on every GPU backend.
+                    side = Vector((-screen.y, screen.x)) * (1.0 if lit else .6) * scale
+                    quad = [base + side, base - side, pixel - side, base + side, pixel - side, pixel + side]
+                    fill.bind()
+                    fill.uniform_float("color", (*color[:3], .9 if lit else .55))
+                    batch_for_shader(fill, "TRIS", {"pos": [tuple(point) for point in quad]}).draw(fill)
+                draw_double_arrow(fill, pixel, screen, scale, color)
+                if lit:
+                    text = f"{span:.2f} mm"
+                    blf.size(0, 12 * scale)
+                    width, height = blf.dimensions(0, text)
+                    x, y = pixel.x + 16 * scale, pixel.y + 12 * scale
+                    cad_ui.rounded_rect(fill, x - 5 * scale, y - 5 * scale, width + 10 * scale, height + 10 * scale,
+                                        4 * scale, cad_ui.ui_color("background", .9))
+                    blf.position(0, x, y, 0)
+                    blf.color(0, 1, 1, 1, 1)
+                    blf.draw(0, text)
+        finally:
+            gpu.state.blend_set(previous)
+
+    def remove_handles(self):
+        callback = getattr(self, "handle_draw", None)
+        if callback is not None and callback in _handle_draws:
+            bpy.types.SpaceView3D.draw_handler_remove(callback, "WINDOW")
+            _handle_draws.discard(callback)
+            self.handle_area.tag_redraw()
+        self.handle_draw = None
+
+    def modal(self, context, event):
+        if getattr(self, "handle_draw", None) is not None and self.viewport_panel is not None:
+            if (result := self.stretch_modal(context, event)) is not None:
+                return result
+        return viewport_dialog.forward(self, context, event) or {"CANCELLED"}
+
+    def stretch_modal(self, context, event):
+        """Drag a stretch arrow; returns None to leave the event to the panel."""
+        from . import cad_move, cad_ui, snapping
+
+        if context.area != self.handle_area or context.region != self.handle_region or context.region_data is None:
+            return None
+        mouse = cad_move.pointer_position(context, event)
+        if self.stretch is not None:
+            if event.type == "MOUSEMOVE":
+                index, start, screen, ratio, span = self.stretch
+                moved = cad_move.pointer_position(context, snapping.fine_event(self, event, self.stretch))
+                count, _, distance, _ = HANDLE_AXES[index]
+                length = span + (moved - start).dot(screen) * ratio
+                copies = getattr(self, count)
+                value = length if self.distribution == "TOTAL" else length / max(1, copies - 1)
+                setattr(self, distance, round(value, 3))
+                self.check(context)
+                self.handle_area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+                self.stretch = None
+                self.handle_area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
+                self.stretch = None   # the panel then cancels or accepts the whole array
+            return None
+        if event.type == "MOUSEMOVE":
+            handle = self.handle_at(context, mouse)
+            hover = handle[0] if handle is not None else None
+            if hover != self.stretch_hover:
+                self.stretch_hover = hover
+                self.handle_area.tag_redraw()
+            return None
+        if event.type == "LEFTMOUSE" and event.value == "PRESS":
+            if cad_ui.inside_box(mouse, self.viewport_panel.layout(context)[0]):
+                return None
+            handle = self.handle_at(context, mouse)
+            if handle is None:
+                return None
+            index, _, screen, ratio, *_ = handle
+            count, _, distance, _ = HANDLE_AXES[index]
+            if getattr(self, count) < 2:
+                setattr(self, count, 2)   # stretching a single copy makes the second one
+            copies = getattr(self, count)
+            value = getattr(self, distance)
+            span = value if self.distribution == "TOTAL" else value * (copies - 1)
+            self.stretch = index, mouse, screen, ratio, span
+            self.check(context)
+            self.handle_area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        return None
 
     def settings(self):
-        settings = {"kind": self.kind, "align": self.align}
+        settings = {"kind": self.kind, "align": self.align, "instances": self.instances}
         if self.kind == "CURVE":
             settings["count"] = self.count
         elif self.kind == "SURFACE":
@@ -225,6 +468,7 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
         return {"normal_offset": nice_rate(size * .001)}
 
     def cancel(self, context):
+        self.remove_handles()
         if preview := getattr(self, "preview", None):
             show_face(preview.area)
             preview.close()
@@ -244,7 +488,8 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
             self.layout.prop(self, "normal_offset")
             self.layout.prop(self, "align", text="Align Z to Surface Normal")
         elif self.kind == "RADIAL":
-            self.layout.prop(self, "placement", expand=True)
+            if getattr(self, "target_object", None) is not None:
+                self.layout.prop(self, "placement", expand=True)
             if self.placement == "SURFACE":
                 self.layout.prop(self, "face")
             else:
@@ -264,6 +509,7 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                     self.layout.prop(self, direction)
                     label = "Total Length" if self.distribution == "TOTAL" else "Step"
                     self.layout.prop(self, distance, text=f"{label} {index} (mm)")
+        self.layout.prop(self, "instances")
         if (preview := getattr(self, "preview", None)) and preview.error:
             self.layout.label(text=preview.error, icon="ERROR")
 
@@ -286,10 +532,14 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                 obj = apply_solid(context, name, result)
                 obj.cad_workbench_operand_a = source
                 obj.cad_workbench_operand_b = target
-                if self.kind in SPATIAL_ARRAYS:
+                if self.kind in SPATIAL_ARRAYS and not self.instances:
                     hide_history_source(context, source)
             else:
+                was_instanced = is_instanced(obj)
                 rebuild_history(context, {obj: result})
+                if self.kind in SPATIAL_ARRAYS and was_instanced != self.instances:
+                    # The original is one of the bodies with instances, a consumed History step without them.
+                    (show_history_source if self.instances else hide_history_source)(context, source)
             obj[ARRAY_KEY] = json.dumps(settings)
         except ERRORS as error:
             self.report({"ERROR"}, str(error))
@@ -375,7 +625,7 @@ class CADWORKBENCH_OT_pick_radial_center(bpy.types.Operator):
         from . import primitive_draw
 
         self.area, self.scene = context.area, context.scene
-        _, self.target = spatial_inputs(context, "RADIAL")
+        self.source, self.target = spatial_inputs(context, "RADIAL")
         self.on_surface = self.target is not None
         self.plane = primitive_draw.workplane(context)
         self.update_header()
@@ -413,25 +663,34 @@ class CADWORKBENCH_OT_pick_radial_center(bpy.types.Operator):
         if not accept and event.type != "MOUSEMOVE":
             return {"PASS_THROUGH"}
         scale = millimeters_per_unit(context.scene)
-        face, point = 1, None
+        face, point, label = 1, None, "Array Center"
+        pixel = Vector((event.mouse_x - context.region.x, event.mouse_y - context.region.y))
         if self.on_surface:
             model = viewport.geometry(context, self.target)
-            pixel = (event.mouse_x - context.region.x, event.mouse_y - context.region.y)
             if model is not None:
                 clamp = cad_interaction.pick_clamp(context, [(self.target, model)])
                 ray = viewport.mouse_ray(context.region, context.region_data, pixel, clamp=clamp)
                 hit = viewport.ray_cast(self.target, model, *ray)
                 if hit:
                     face, point = hit[-1], self.target.matrix_world @ hit[2]
+                    if (center := face_center_snap(context, self.target, model, face, pixel)) is not None:
+                        point, label = center, "Face Center"
                 show_face(self.area, self.target, face if point is not None else 0)
         else:
-            hit = snapping.spatial_hit(context, event, exact=accept, visible_only=True,
+            # The copied object itself is never the center: its own corners and faces sat under the pointer.
+            exclude = (self.source,) if self.source is not None else ()
+            hit = snapping.spatial_hit(context, event, exact=accept, visible_only=True, exclude=exclude,
                                        active=snapping.GEOMETRY_MODES | {"FACE"})
-            if hit:
+            if hit and hit[1] != "Face":
+                point, label = hit[0], f"Array Center · {hit[1]}"
+            elif (snapped := body_face_center(context, pixel, exclude)) is not None:
+                point, label = snapped, "Face Center"
+            elif hit:
                 point = hit[0]
             elif (raw := curves.plane_point(context, event, self.plane)) is not None:
                 point = self.plane @ (Vector(raw) / scale)
-        snapping.show_axis_cue(context, point, "Array Center")
+        snapping.show_axis_cue(context, point, label)
+        self.area.tag_redraw()   # the cue only moves when the view redraws
         if accept and event.type != "LEFTMOUSE":
             point = context.scene.cursor.location
         if not accept or point is None:
@@ -440,6 +699,44 @@ class CADWORKBENCH_OT_pick_radial_center(bpy.types.Operator):
         result = bpy.ops.cad_workbench.array("INVOKE_DEFAULT", kind="RADIAL", center=point * scale,
                                              placement="SURFACE" if self.on_surface else "FREE", face=face)
         return {"FINISHED"} if "RUNNING_MODAL" in result else result
+
+
+FACE_CENTER_REACH = 18   # pixels: the pointer this close to a face's middle takes the middle
+
+
+def face_center_snap(context, obj, model, face, pixel):
+    """The middle of `face` (world space) when the pointer is near it on screen, else None."""
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+
+    anchor = model.region_anchor(face)
+    if anchor is None:
+        return None
+    world = obj.matrix_world @ anchor
+    screen = location_3d_to_region_2d(context.region, context.region_data, world)
+    reach = FACE_CENTER_REACH * max(1.0, context.preferences.system.ui_scale)
+    return world if screen is not None and (screen - pixel).length <= reach else None
+
+
+def body_face_center(context, pixel, exclude):
+    """Face-middle snap on the nearest visible CAD body under the pointer."""
+    from . import cad_interaction
+
+    nearest = None
+    for obj in context.visible_objects:
+        if obj in exclude or not cad_interaction.is_body(obj):
+            continue
+        model = viewport.geometry(context, obj)
+        if model is None:
+            continue
+        clamp = cad_interaction.pick_clamp(context, [(obj, model)])
+        ray = viewport.mouse_ray(context.region, context.region_data, pixel, clamp=clamp)
+        hit = viewport.ray_cast(obj, model, *ray)
+        if hit and (nearest is None or hit[0] < nearest[0]):
+            nearest = hit[0], obj, model, hit[-1]
+    if nearest is None:
+        return None
+    _, obj, model, face = nearest
+    return face_center_snap(context, obj, model, face, pixel)
 
 
 def draw_tools(layout, context):
@@ -466,5 +763,8 @@ def register():
 
 def unregister():
     _target_faces.clear()
+    for callback in _handle_draws:
+        bpy.types.SpaceView3D.draw_handler_remove(callback, "WINDOW")
+    _handle_draws.clear()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

@@ -2,7 +2,7 @@
 
 A hybrid CAD add-on for Blender built on **Open CASCADE (OCCT)**: direct modeling (drag edges and faces, fillets, push/pull) combined with a parametric **History** you can edit at any time. Exact B-rep geometry, STEP import/export, live previews. UX inspired by Plasticity.
 
-> 🇷🇺 Гибридный CAD-аддон для Blender на ядре Open CASCADE: прямое моделирование и параметрическая история. Руководство на русском: [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+> 🇷🇺 Гибридный CAD-аддон для Blender на ядре Open CASCADE: прямое моделирование и параметрическая история. Руководство на русском: [docs/USER_GUIDE.ru.md](docs/USER_GUIDE.ru.md).
 
 ## Features
 
@@ -31,7 +31,7 @@ A hybrid CAD add-on for Blender built on **Open CASCADE (OCCT)**: direct modelin
 
 ## Documentation
 
-- User guide (Russian): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- User guide: [English](docs/USER_GUIDE.md), [Russian](docs/USER_GUIDE.ru.md)
 - Detailed feature notes: [src/cad_workbench/README.md](src/cad_workbench/README.md)
 
 ## Building from source

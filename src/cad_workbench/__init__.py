@@ -63,7 +63,7 @@ PRIMITIVE_ICONS = {
     "CAPSULE": "META_CAPSULE", "TRIANGLE": "MESH_CONE",
 }
 BOOLEANS = (
-    ("FUSE", "Union", "Combine both selected solids"),
+    ("FUSE", "Union", "Combine both selected bodies"),
     ("CUT", "Cut", "Subtract the cutter from the base solid"),
     ("COMMON", "Intersection", "Keep the common solid volume"),
 )
@@ -84,6 +84,8 @@ def resolution_fields(linear, angular):
     fields = {"deflection": linear, "angular_deflection": float(angular)}
     if isinstance(angular, CustomAngle):
         fields["preview_custom"] = True
+    if viewport.smooth_seams_enabled():
+        fields["smooth_seams"] = True   # slow on bodies with many rounds, so only while the display uses it
     return fields
 
 
@@ -259,10 +261,25 @@ def millimeters_per_unit(scene):
     return scene.unit_settings.scale_length * 1000.0
 
 
+def placement(obj):
+    """The object's world matrix from its own transform and its parents'. Blender leaves matrix_world as it
+    was for an object hidden with hide_viewport (a History source): moved while hidden, it kept the old
+    placement, and a fused ball was sent to the engine at the origin instead of where it stands."""
+    chain, item = [], obj
+    while item is not None:
+        chain.append(item)
+        item = item.parent
+    if not any(item.hide_viewport for item in chain):
+        return obj.matrix_world
+    if obj.parent is None:
+        return obj.matrix_basis
+    return placement(obj.parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
+
+
 def cad_matrix(context, obj, *, matrix=None):
     scale = millimeters_per_unit(context.scene)
     if matrix is None:
-        matrix = obj.matrix_world
+        matrix = placement(obj)
     return [
         [matrix[row][column] * (scale if column == 3 else 1.0)
          for column in range(4)]
@@ -274,10 +291,9 @@ def solid_payload(context, obj, brep=None):
     return {"brep": obj[BREP_KEY] if brep is None else brep, "matrix": cad_matrix(context, obj)}
 
 
-def selected_solids(context):
-    return [
-        obj for obj in context.selected_objects if obj.get(BREP_KEY) and not obj.get(SURFACE_KEY)
-    ]
+def boolean_bodies(context):
+    """Selected bodies a Boolean can take: solids and open bodies (the engine closes flat openings for it)."""
+    return [obj for obj in context.selected_objects if obj.get(BREP_KEY) and curves.REGION_KEY not in obj]
 
 
 def selected_for_export(context):
@@ -494,7 +510,7 @@ def history_inputs(obj):
         return operands(obj)
     if offset_tools.KEY in obj:
         return operands(obj) if obj.cad_workbench_operand_b else (obj.cad_workbench_operand_a,)
-    if bridge.KEY in obj:
+    if bridge.KEY in obj or bridge_surface.KEY in obj:
         return operands(obj)
     if any(key in obj for key in (chamfers.CHAMFER_KEY, direct_features.FEATURE_KEY, face_tools.SPLIT_KEY,
                                   face_tools.REMOVE_FACE_KEY, mirror.MIRROR_KEY, surface_edit.KEY,
@@ -752,6 +768,8 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                     with engine_pool.immediate():   # changes the curve in place: not replayable
                         bridge.rebuild(context, obj, pending, shift)
                     changed_profiles[obj] = None
+                elif bridge_surface.KEY in obj:
+                    pending[obj] = bridge_surface.build(context, obj, pending)
                 elif mirror.MIRROR_KEY in obj:
                     pending[obj] = mirror.build_mirror(context, inputs[0], json.loads(obj[mirror.MIRROR_KEY]), pending)
                 elif move_topology.KEY in obj:
@@ -765,11 +783,6 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                 else:
                     if any(source is None or not source.get(BREP_KEY) for source in inputs):
                         raise ValueError("Missing source solid.")
-                    if any(
-                        not pending[source]["solid"] if source in pending else source.get(SURFACE_KEY)
-                        for source in inputs
-                    ):
-                        raise ValueError("A source became an open surface. Close the profile.")
                     pending[obj] = build_boolean(context, obj[BOOLEAN_KEY], *inputs, pending=pending,
                                                  cut_phase=obj.get(CUT_PHASE_KEY, 0.0))
             except engine_pool.Deferred:
@@ -856,7 +869,7 @@ def update_primitive(context, obj, dimensions, position=None):
                                        centered=bool(obj.get(BOX_CENTER_KEY)))
     context.view_layer.update()
     scale = millimeters_per_unit(context.scene)
-    previous_position = obj.matrix_world.translation.copy()
+    previous_position = placement(obj).translation.copy()   # a hidden source's matrix_world is stale
     delta = (Vector(position) - previous_position * scale) / scale if position is not None else Vector((0, 0, 0))
     if delta.length * scale <= 1e-4:
         if pending:
@@ -865,12 +878,12 @@ def update_primitive(context, obj, dimensions, position=None):
         old_location = obj.location.copy()
         local_delta = delta
         if obj.parent is not None:
-            parent = obj.parent.matrix_world @ obj.matrix_parent_inverse
+            parent = placement(obj.parent) @ obj.matrix_parent_inverse
             local_delta = parent.to_3x3().inverted() @ delta
         obj.location += local_delta
         try:
             context.view_layer.update()
-            actual_shift = (obj.matrix_world.translation - previous_position) * scale
+            actual_shift = (placement(obj).translation - previous_position) * scale
             rebuild_history(context, pending, moved=(obj, *obj.children_recursive), shift=list(actual_shift))
         except Exception:
             obj.location = old_location
@@ -1040,7 +1053,7 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
             if obj is None or not obj.get(PRIMITIVE_KEY):
                 return {"CANCELLED"}
             self.kind = obj[PRIMITIVE_KEY]
-            self.position = obj.matrix_world.translation * millimeters_per_unit(context.scene)
+            self.position = placement(obj).translation * millimeters_per_unit(context.scene)
             for field, value in zip(PRIMITIVE_FIELDS[self.kind], obj[DIMENSIONS_KEY]):
                 setattr(self, field, value)
             self.target = obj.name
@@ -1221,12 +1234,12 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
         return (
             context.mode == "OBJECT"
             and len(context.selected_objects) == 2
-            and len(selected_solids(context)) == 2
+            and len(boolean_bodies(context)) == 2
             and context.active_object in context.selected_objects
         )
 
     def ordered_bodies(self, context):
-        bodies = selected_solids(context)
+        bodies = boolean_bodies(context)
         active = context.active_object
         if len(bodies) != 2 or active not in bodies:
             return ()
@@ -1266,7 +1279,7 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
         try:
             bodies = self.ordered_bodies(context)
             if not bodies:
-                raise ValueError("Select two CAD solids to run the Boolean operation.")
+                raise ValueError("Select two CAD bodies to run the Boolean operation.")
             request = boolean_request(context, self.kind, *bodies, check_cut_overlap=True)
             preview = getattr(self, "preview", None)
             result = (preview.take(request, wait=True) if preview is not None else None) or run_engine(context, request)
@@ -1429,7 +1442,11 @@ class CADWORKBENCH_PT_history(bpy.types.Panel):
         if obj is None:
             self.layout.label(text="Create or select a CAD body.")
             return
-        draw_history(self.layout.box().column(align=True), context, obj, set())
+        column = self.layout.box().column(align=True)
+        for copy in mirror.copies_of(context.scene, obj):
+            # A Live or Copy mirror is a body of its own, but belongs on top of its original's steps too.
+            history_ui.choose(context, column.row(align=True), copy, mirror.history_label(copy), "MOD_MIRROR")
+        draw_history(column, context, obj, set())
         if history_inputs(obj) and curves.REGION_KEY not in obj:
             self.layout.operator("cad_workbench.history_accept", icon="CHECKMARK").target = obj.name
         history_ui.draw_settings(context, self.layout)
@@ -1518,16 +1535,17 @@ def draw_history(layout, context, obj, seen, depth=0):
         for source in sketch_ops.region_sources(obj):
             draw_history(layout, context, source, seen, depth + 1)
     elif surface_edit.KEY in obj:
-        choose(context, row, obj, obj.name, "SURFACE_DATA")
+        choose(context, row, obj, obj.name, "MESH_GRID")
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
+    elif bridge_surface.KEY in obj:
+        choose(context, row, obj, obj.name, "SMOOTHCURVE")
+        for source in operands(obj):
+            draw_history(layout, context, source, seen, depth + 1)
     elif move_topology.KEY in obj:
         choose(context, row, obj, obj.name, "VERTEXSEL" if not move_topology.settings_of(obj).get("edges") else "EDGESEL")
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
     elif mirror.MIRROR_KEY in obj:
-        step = mirror.settings_of(obj)
-        plane = "Face" if step["plane"] == "CUSTOM" else step["plane"]
-        mode = {"LIVE": " · Live", "MERGE": " · Merged"}.get(step["mode"], "")
-        choose(context, row, obj, f"{obj.name} · {plane}{mode}", "MOD_MIRROR")
+        choose(context, row, obj, mirror.history_label(obj), "MOD_MIRROR")
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
     elif curves.FACE_EXTRUSION_KEY in obj:
         choose(context, row, obj, obj.name, "FACESEL")
@@ -1598,7 +1616,7 @@ from . import cad_feedback, cad_ui, curve_cut, direct_features, face_tools, mirr
 from . import primitive_draw, cad_move, surface_edit, history_ui, operation_preview, snap_state
 from . import offset_tools, revolve, spiral
 from . import move_topology
-from . import bridge
+from . import bridge, bridge_surface
 from . import diagnostics
 
 
@@ -1681,6 +1699,7 @@ def register():
     spiral.register()
     offset_tools.register()
     bridge.register()
+    bridge_surface.register()
     history_ui.register()
     sketch_extrusion.register()
     cad_ui.register()
@@ -1697,6 +1716,7 @@ def unregister():
     cad_ui.unregister()
     sketch_extrusion.unregister()
     history_ui.unregister()
+    bridge_surface.unregister()
     bridge.unregister()
     offset_tools.unregister()
     spiral.unregister()

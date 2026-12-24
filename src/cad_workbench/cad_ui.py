@@ -14,7 +14,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from . import ADDON_ID, BOOLEANS, PRIMITIVES, PRIMITIVE_ICONS, WORKSPACE_KEY, release_engine, warm_engine
-from . import arrays, bridge, cad_interaction, curve_cut, curves, direct_features, face_tools, sketch_editor, surface_edit, surfaces
+from . import arrays, bridge, bridge_surface, cad_interaction, curve_cut, curves, direct_features, face_tools, sketch_editor, surface_edit, surfaces
 from . import snap_state
 
 
@@ -86,6 +86,7 @@ class MenuCommand:
     icon: str = "NONE"
     properties: dict = field(default_factory=dict)
     enabled: bool = True
+    heading: bool = False   # a section title row (no operator), drawn as a label
 
     def action(self):
         namespace, name = self.operator.split(".")
@@ -100,6 +101,9 @@ def draw_native_menu(layout, commands):
     for command in commands:
         if command is None:
             layout.separator()
+            continue
+        if command.heading:
+            layout.label(text=command.label)
             continue
         row = layout.row()
         row.enabled = command.enabled
@@ -128,20 +132,26 @@ class CADWORKBENCH_MT_primitives(bpy.types.Menu):
         draw_native_menu(self.layout, self.commands(context))
 
 
+def menu_heading(label):
+    """A section title in a CAD menu: not clickable, skipped by quick actions."""
+    return MenuCommand(label, "", enabled=False, heading=True)
+
+
 class CADWORKBENCH_MT_curves(bpy.types.Menu):
     bl_label = "Curves"
 
     @staticmethod
     def commands(context):
-        commands = [MenuCommand(label, "cad_workbench.curve", icon, {"kind": kind, "single": single})
-                    for kind, label, icon, single in CURVE_BUTTONS]
+        commands = [menu_heading("Create")]
+        commands.extend(MenuCommand(label, "cad_workbench.curve", icon, {"kind": kind, "single": single})
+                        for kind, label, icon, single in CURVE_BUTTONS)
         commands.append(tangent_arc_command())
         commands.append(MenuCommand("Spiral", "cad_workbench.spiral", "FORCE_VORTEX"))
         active = context.active_object
         if active is not None and curves.SPIRAL_KEY in active and curves.TRIMMED_KEY not in active:
             commands.append(MenuCommand("Edit Spiral", "cad_workbench.spiral", "FORCE_VORTEX", {"target": active.name}))
-        commands.extend((None, MenuCommand("Trim (T)", "cad_workbench.trim_curve", "SCULPTMODE_HLT")))
-        commands.append(MenuCommand("Join Curves", "cad_workbench.join_curves", "AUTOMERGE_ON"))
+        commands.extend((None, menu_heading("Edit"), MenuCommand("Trim (T)", "cad_workbench.trim_curve", "SCULPTMODE_HLT")))
+        commands.append(MenuCommand("Join Curves (J)", "cad_workbench.join_curves", "AUTOMERGE_ON"))
         commands.append(MenuCommand("Edges to Curves", "cad_workbench.edges_to_curves", "OUTLINER_OB_CURVE",
                                     enabled=bool(curves.edge_copy_sources(context))))
         commands.append(MenuCommand("Bridge Curve", "cad_workbench.bridge_curve", "IPO_BEZIER",
@@ -164,7 +174,6 @@ class CADWORKBENCH_MT_curves(bpy.types.Menu):
         if sketch_editor.selected_workplane(context):
             commands.append(MenuCommand("Sketch on Face", "cad_workbench.edit_sketch", "FACESEL", {"on_face": True}))
         commands.append(MenuCommand("Edit Sketch", "cad_workbench.edit_sketch", "CURVE_BEZCURVE"))
-        commands.append(MenuCommand("Create Regions", "cad_workbench.regions", "FACESEL"))
         obj = context.active_object
         if obj is not None and curves.REGION_KEY in obj:
             commands.append(MenuCommand("Extrude Region", "cad_workbench.extrude_region", "EMPTY_ARROWS"))
@@ -200,7 +209,7 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
                                       properties={"kind": "FILLET", "edit_selected": True})
         planar = face_tools.selected_face(context, multiple=True)
         commands.extend((
-            MenuCommand("Chamfer Edge", "cad_workbench.chamfer", "MOD_SOLIDIFY", enabled=current == "FILLET"),
+            MenuCommand("Chamfer Edge", "cad_workbench.chamfer", "SHARPCURVE", enabled=current == "FILLET"),
             MenuCommand("Move Edges / Vertices (G)", "cad_workbench.move_topology", "EDGESEL",
                         enabled=bpy.ops.cad_workbench.move_topology.poll()),
             MenuCommand("Extrude Face (E)", "cad_workbench.drag_extrusion", "EMPTY_ARROWS",
@@ -213,11 +222,13 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
                         enabled=curve_cut.selection(context) is not None),
             MenuCommand("Remove Face (Shift+X)", "cad_workbench.remove_face", "TRASH",
                         enabled=face_tools.CADWORKBENCH_OT_remove_face.poll(context)),
-            MenuCommand("Shell", "cad_workbench.shell", "MOD_SOLIDIFY", enabled=bpy.ops.cad_workbench.shell.poll()),
+            MenuCommand("Shell", "cad_workbench.shell", "MOD_WIREFRAME", enabled=bpy.ops.cad_workbench.shell.poll()),
             MenuCommand("Edges to Curves", "cad_workbench.edges_to_curves", "OUTLINER_OB_CURVE",
                         enabled=bool(curves.edge_copy_sources(context))),
-            MenuCommand("Edit Surface", "cad_workbench.edit_surface", "SURFACE_DATA",
+            MenuCommand("Edit Surface", "cad_workbench.edit_surface", "MESH_GRID",
                         enabled=surface_edit.selected_face(context) is not None),
+            MenuCommand("Remove Cut (X)", "cad_workbench.remove_cut", "X",
+                        enabled=face_tools.CADWORKBENCH_OT_remove_cut.poll(context)),
         ))
         return commands
 
@@ -236,6 +247,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
             MenuCommand("Offset Curve", "cad_workbench.offset_curve", "MOD_OFFSET"),
             MenuCommand("Thicken", "cad_workbench.thicken", "MOD_SOLIDIFY"),
             MenuCommand("Pipe", "cad_workbench.pipe", "MOD_SKIN", enabled=bpy.ops.cad_workbench.pipe.poll()),
+            MenuCommand("Bridge Surface", "cad_workbench.bridge_surface", "SMOOTHCURVE",
+                        enabled=bridge_surface.available(context)),
         ]
 
     @staticmethod
@@ -258,14 +271,29 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
 
     @staticmethod
     def column_groups(context):
-        """Faces and edges | curves and surfaces | whole bodies, side by side in the dock popup."""
-        return [CADWORKBENCH_MT_modify.topology_commands(context), CADWORKBENCH_MT_modify.surface_commands(context),
-                CADWORKBENCH_MT_modify.body_commands(context)]
+        """Three columns of titled groups, side by side in the dock popup: edges and faces, then solid tools |
+        surfaces, then curves | transform, booleans, arrays. The command lists keep their own order for the
+        context menu, so the groups pick from them by position."""
+        topology = CADWORKBENCH_MT_modify.topology_commands(context)
+        surface = CADWORKBENCH_MT_modify.surface_commands(context)
+        body = CADWORKBENCH_MT_modify.body_commands(context)
+        # topology: Fillet, Push, Chamfer, Move, Extrude, Split Face, Loop Split, Cut / Split Body, Remove Face,
+        # Shell, Edges to Curves, Edit Surface, Remove Cut. surface: Loft, Revolve, Patch, Sew, Offset Curve, Thicken, Pipe,
+        # Bridge Surface.
+        # body: Mirror, Align, Union, Cut, Intersection, separator, four arrays.
+        return [
+            [menu_heading("Edges & Faces"), *topology[:7], topology[8], topology[12],
+             menu_heading("Solid"), topology[9], topology[7]],
+            [menu_heading("Surfaces"), *surface[:4], surface[7], topology[11], surface[5], surface[6],
+             menu_heading("Curves"), surface[4], topology[10]],
+            [menu_heading("Transform"), *body[:2], menu_heading("Boolean"), *body[2:5],
+             menu_heading("Array"), *body[6:]],
+        ]
 
     @staticmethod
     def commands(context):
         first, second, third = CADWORKBENCH_MT_modify.column_groups(context)
-        return [*first, None, *second, None, *third]
+        return [*first, *second, *third]
 
     def draw(self, context):
         draw_native_menu(self.layout, self.commands(context))
@@ -278,9 +306,12 @@ class CADWORKBENCH_MT_select(bpy.types.Menu):
     def commands(context):
         selection = context.window_manager.cad_workbench_selection
         is_active = selection.body == context.active_object and cad_interaction.is_body(selection.body)
-        commands = [MenuCommand(label, "cad_workbench.selection_mode", cad_interaction.MODE_ICONS.get(mode, "NONE"),
-                                {"mode": mode}) for mode, label, _ in cad_interaction.MODES]
+        commands = [menu_heading("Selection Mode")]
+        commands += [MenuCommand(label, "cad_workbench.selection_mode",
+                                 cad_interaction.MODE_ICONS.get(mode, "RESTRICT_SELECT_OFF"), {"mode": mode})
+                     for mode, label, _ in cad_interaction.MODES]
         commands.append(None)
+        commands.append(menu_heading("Select Related"))
         for mode, label, _ in cad_interaction.GROUP_SELECTION_MODES:
             edge = mode in cad_interaction.EDGE_GROUP_MODES
             reference = selection.edge_indices if edge else selection.face_indices
@@ -403,7 +434,7 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
         obj = context.active_object
         if curves.is_profile(obj) or (obj and curves.REGION_KEY in obj):
             commands = [command for command in CADWORKBENCH_MT_curves.commands(context)
-                        if command and command.operator != "cad_workbench.curve"]
+                        if command and not command.heading and command.operator != "cad_workbench.curve"]
             if curves.is_profile(obj) and curves.CIRCLE_KEY in obj:
                 commands.insert(0, MenuCommand("Circle Radius", "cad_workbench.curve", "CURVE_BEZCIRCLE",
                                                {"kind": "CIRCLE", "target": obj.name}))
@@ -655,9 +686,19 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         operation = self.operation
         if active_tool_label(context) == "Trim":
             return {"CANCELLED"}
+        if operation == "SEW" and curves.join_sources(context):
+            # J joins whatever is selected: curves into one contour, surfaces into one body.
+            if menu_is_open(context):
+                bpy.ops.cad_workbench.close_dock()
+            try:
+                outcome = bpy.ops.cad_workbench.join_curves("EXEC_DEFAULT", True)
+            except RuntimeError as error:
+                self.report({"WARNING"}, str(error))
+                return {"CANCELLED"}
+            return {"CANCELLED"} if "CANCELLED" in outcome else {"FINISHED"}
         if operation != "TRIM" and not surfaces.available(context, operation):
             info = {"LOFT": surfaces.LOFT_SELECTION, "PATCH": surfaces.PATCH_SELECTION}.get(
-                operation, "Select at least two open CAD bodies whose boundary edges meet, then press J.")
+                operation, "Select at least two curves with matching ends, or two open CAD bodies whose edges meet, then press J.")
             self.report({"INFO"}, info)
             return {"CANCELLED"}
         if menu_is_open(context):
@@ -710,11 +751,30 @@ def sheet_point(u, v):
     return x, 2.5 + 11 * v + 2 * sin(pi * (2 * u - 0.5)) * (1 - 0.4 * v)
 
 
+def control_net():
+    """Edit Surface: a face divided by a U/V net, with a control point on each inner crossing."""
+    low, high, radius = 4.9, 11.1, 1.7
+    lines = [((0.5, 0.5), (15.5, 0.5), (15.5, 15.5), (0.5, 15.5), (0.5, 0.5))]
+    for at in (low, high):
+        # The net's lines stop at the points, which stay open circles.
+        for start, end in ((0.5, low - radius), (low + radius, high - radius), (high + radius, 15.5)):
+            lines += [((at, start), (at, end)), ((start, at), (end, at))]
+    return (*lines, *(arc_path(u, v, radius, radius) for u in (low, high) for v in (low, high)))
+
+
 def surface_dots(dot=0.06):
     """Array on Surface: the bent sheet's outline and dots lying on it along its curve."""
     outline = (*(sheet_point(step / 12, 0) for step in range(13)), *(sheet_point(1 - step / 12, 1) for step in range(13)))
     return ((*outline, outline[0]),
             *((sheet_point(u - dot, v), sheet_point(u + dot, v)) for v in (0.33, 0.67) for u in (0.25, 0.5, 0.75)))
+
+
+def mirror_wings():
+    """Mirror: a butterfly, its two wings either side of a dashed axis."""
+    wing = ((9.9, 12.2), *arc_path(13, 11.9, 2.4, 2.4, 0.75 * pi, -0.25 * pi), (12.1, 7.6),
+            *arc_path(12, 4.3, 2.4, 2.4, 0.25 * pi, -pi))
+    return (wing, tuple((16 - x, y) for x, y in wing),
+            *(((8, y), (8, y + 2)) for y in (0.5, 4.8, 9.2, 13.5)))
 
 
 TRIM_GLYPH = (
@@ -731,8 +791,7 @@ COMMAND_GLYPHS = {
     "AUTOMERGE_ON": (((1, 4), (6, 4), (6, 12), (1, 12), (1, 4)),
                     ((15, 4), (10, 4), (10, 12), (15, 12), (15, 4)), ((6, 8), (10, 8))),
     "TRASH": (((2, 12), (14, 12)), ((4, 12), (5, 2), (11, 2), (12, 12)), ((6, 12), (6, 15), (10, 15), (10, 12))),
-    "MOD_MIRROR": (((8, 1), (8, 15)), ((6, 4), (1, 4), (6, 12), (6, 4)),
-                   ((10, 4), (15, 4), (10, 12), (10, 4))),
+    "MOD_MIRROR": mirror_wings(),
     "MESH_CUBE": DOCK_ICONS[CADWORKBENCH_MT_primitives],
     "MESH_CYLINDER": (arc_path(8, 12, 6, 3), arc_path(8, 4, 6, 3, pi, 2 * pi),
                       ((2, 12), (2, 4)), ((14, 12), (14, 4))),
@@ -758,7 +817,18 @@ COMMAND_GLYPHS = {
     "CHECKMARK": (((2, 8), (6, 3), (14, 13)),),
     "CHECKBOX_DEHLT": (((2, 2), (14, 2), (14, 14), (2, 14), (2, 2)),),
     "CHECKBOX_HLT": (((2, 2), (14, 2), (14, 14), (2, 14), (2, 2)), ((4, 8), (7, 5), (12, 11))),
-    "FACESEL": (((2, 2), (12, 2), (14, 5), (14, 14), (4, 14), (2, 11), (2, 2)), ((2, 11), (12, 11), (12, 2))),
+    # Selection modes, like Blender's: a box with the picked part marked (a corner, an edge, the front face,
+    # the whole box), and a pointer for Auto.
+    "FACESEL": (((2, 2), (12, 2), (14, 5), (14, 14), (4, 14), (2, 11), (2, 2)), ((2, 11), (12, 11), (12, 2)),
+                ((4, 5), (6, 3)), ((4, 8), (9, 3)), ((5, 10), (10, 5)), ((8, 10), (10, 8))),
+    "VERTEXSEL": (((2, 2), (12, 2), (14, 5), (14, 14), (4, 14), (2, 11), (2, 2)), ((2, 11), (12, 11), (12, 2)),
+                  ((0.5, 9.5), (3.5, 9.5), (3.5, 12.5), (0.5, 12.5), (0.5, 9.5))),
+    "EDGESEL": (((2, 2), (12, 2), (14, 5), (14, 14), (4, 14), (2, 11), (2, 2)), ((2, 11), (12, 11), (12, 2)),
+                ((2, 10), (12, 10)), ((2, 12), (12, 12))),
+    "OBJECT_DATAMODE": (((2, 2), (12, 2), (14, 5), (14, 14), (4, 14), (2, 11), (2, 2)), ((2, 11), (12, 11), (12, 2)),
+                        ((4, 5), (6, 3)), ((4, 8), (9, 3)), ((5, 10), (10, 5)), ((8, 10), (10, 8)),
+                        ((5, 12.5), (11, 12.5)), ((13, 7), (13, 12))),
+    "RESTRICT_SELECT_OFF": (((4, 15), (4, 3), (7, 6), (9.5, 1), (11.5, 2), (9, 7), (13, 7), (4, 15)),),
     "EMPTY_ARROWS": (((8, 2), (8, 14)), ((4, 10), (8, 14), (12, 10)), ((2, 2), (14, 2))),
     # Split Curve: a curve with a new point (square) on it and the point's handle line.
     "HANDLE_ALIGNED": (((1, 3), (3.5, 5.2), (6.5, 7.2)), ((9.5, 8.8), (12.5, 10.8), (15, 13)),
@@ -769,20 +839,40 @@ COMMAND_GLYPHS = {
                    tuple((5 * (1 - s) ** 3 + 27 * (1 - s) ** 2 * s + 21 * (1 - s) * s * s + 11 * s ** 3,
                           3 * (1 - s) ** 3 + 9 * (1 - s) ** 2 * s + 39 * (1 - s) * s * s + 13 * s ** 3)
                          for s in (step / 12 for step in range(13)))),
+    # Bridge Surface: a wall and a floor (thick, with end marks) joined by a round.
+    "SMOOTHCURVE": (((3, 15), (3, 9)), ((1.5, 9), (4.5, 9)), ((9, 3), (15, 3)), ((9, 1.5), (9, 4.5)),
+                    arc_path(9, 9, 6, 6, pi, 1.5 * pi)),
     "MOD_BEVEL": (((2, 1), (2, 8), (3, 11), (5, 13), (8, 14), (15, 14)),),
-    "MOD_SOLIDIFY": (((2, 1), (2, 8), (8, 14), (15, 14)),),
+    # Chamfer Edge: a corner cut off straight.
+    "SHARPCURVE": (((2, 1), (2, 8), (8, 14), (15, 14)),),
+    # Thicken: a curved sheet with its offset copy and the closed ends between them.
+    "MOD_SOLIDIFY": (tuple((x, 6 + 2.5 * sin(pi * (x - 1) / 7)) for x in range(1, 16)),
+                     tuple((x, 10 + 2.5 * sin(pi * (x - 1) / 7)) for x in range(1, 16)),
+                     ((1, 6), (1, 10)), ((15, 6), (15, 10))),
+    # Shell: a hollowed body, open at the top, its wall all round.
+    "MOD_WIREFRAME": (((2, 14), (2, 2), (14, 2), (14, 14), (11, 14), (11, 5), (5, 5), (5, 14), (2, 14)),),
     "SELECT_EXTEND": (arc_path(6, 8, 4.5, 5.5), arc_path(10, 8, 4.5, 5.5)),
-    "SELECT_SUBTRACT": (arc_path(6, 8, 4.5, 5.5), ((8.5, 8), (15, 8))),
+    # Boolean Cut: a ball with a quarter cut out of it.
+    "SELECT_SUBTRACT": (arc_path(8, 8, 6.5, 6.5, pi / 2, 2 * pi), ((14.5, 8), (8, 8), (8, 14.5))),
     "SELECT_INTERSECT": (arc_path(4, 8, 7, 6, -pi / 4, pi / 4),
                          arc_path(12, 8, 7, 6, 3 * pi / 4, 5 * pi / 4)),
     "CURVES": (((2, 3), (5, 8), (10, 8), (14, 13)), ((1, 1), (3, 1)), ((8, 6), (10, 6)), ((13, 15), (15, 15))),
     "MOD_ARRAY": (((2, 2), (5, 2)), ((10, 2), (13, 2)), ((2, 8), (5, 8)), ((10, 8), (13, 8)),
                   ((2, 14), (5, 14)), ((10, 14), (13, 14))),
     "MESH_CIRCLE": radial_dots(),          # Radial Array
+    "MESH_GRID": control_net(),            # Edit Surface
     "SURFACE_NSURFACE": surface_dots(),    # Array on Surface
     "FILE_REFRESH": (arc_path(8, 8, 6, 6, 0, 1.8 * pi), ((12, 1), (14, 5), (10, 5))),
     "IMPORT": (((8, 15), (8, 5)), ((4, 9), (8, 5), (12, 9)), ((2, 6), (2, 2), (14, 2), (14, 6))),
     "EXPORT": (((8, 5), (8, 15)), ((4, 11), (8, 15), (12, 11)), ((2, 6), (2, 2), (14, 2), (14, 6))),
+    # Edges to Curves: a body corner and the curve copied off its edge.
+    "OUTLINER_OB_CURVE": (((2, 2), (2, 9), (8, 9)), ((2, 9), (5, 12)),
+                          ((7, 3), (10, 4), (12, 7), (13, 11), (15, 14))),
+    # Center Origin: a box with its centre marked.
+    "PIVOT_BOUNDBOX": (((2, 2), (14, 2), (14, 14), (2, 14), (2, 2)), ((8, 5), (8, 11)), ((5, 8), (11, 8))),
+    # Rebuild Curve: a curve through evenly spaced points.
+    "MOD_CURVE": (((1, 4), (5, 10), (10, 11), (15, 6)), ((1, 3), (1, 5)), ((5, 9), (5, 11)), ((10, 10), (10, 12)),
+                  ((15, 5), (15, 7))),
 }
 
 
@@ -948,7 +1038,7 @@ def run_menu_command(context, command):
                                 "cad_workbench.join_curves", "cad_workbench.edges_to_curves", "cad_workbench.rebuild_points", "cad_workbench.center_curve_origin", "cad_workbench.spline_type", "cad_workbench.scale_curve_points",
                                 "cad_workbench.revolve", "cad_workbench.spiral", "cad_workbench.extrude_curve",
                                 "cad_workbench.offset_curve", "cad_workbench.thicken", "cad_workbench.shell", "cad_workbench.pipe",
-                                "cad_workbench.bridge_curve"}
+                                "cad_workbench.bridge_curve", "cad_workbench.bridge_surface"}
     command.action()("INVOKE_DEFAULT", undo, **command.properties)
 
 
@@ -1181,6 +1271,12 @@ def draw_menu_popup(popup, hovered, shader, lines, scale, color_text, color_icon
             draw_dock_lines(lines, (((x + 4 * scale, y + height / 2),
                                      (x + width - 4 * scale, y + height / 2)),),
                             0, 0, 1, (0.56, 0.66, 0.78, 0.24))
+            continue
+        if command.heading:
+            blf.size(0, min(10 * scale, height * 0.5))
+            blf.color(0, 0.56, 0.70, 0.86, 1)
+            blf.position(0, x + 9 * scale, y + height / 2 - 3.5 * scale, 0)
+            blf.draw(0, command.label.upper())
             continue
         enabled = command.available()
         if enabled and index == hovered:
@@ -1457,6 +1553,8 @@ def register():
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.scale_curve_points", "S", "PRESS", head=True))
             for key in ("X", "DEL"):
                 object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.delete_objects", key, "PRESS", head=True))
+                # Ahead of Delete: with CAD edges picked, X / Delete removes those cuts, never the whole body.
+                object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.remove_cut", key, "PRESS", head=True))
             view_shortcuts.append(keymap.keymap_items.new(
                 "cad_workbench.select_curve_points_box", "B", "PRESS", head=True,
             ))

@@ -9,7 +9,7 @@ from bpy.props import BoolProperty, EnumProperty, StringProperty
 from mathutils import Vector
 
 from . import (BREP_KEY, SURFACE_KEY, apply_solid, cad_matrix, hide_history_source, millimeters_per_unit,
-               rebuild_history, run_engine)
+               placement, rebuild_history, run_engine)
 from . import cad_interaction, curves, sketch_editor, sketch_ops
 from . import viewport_dialog
 
@@ -73,7 +73,7 @@ def settings(obj):
 
 def tool_request(context, body, cutter, config, pending=None):
     """The non-curve tool in the body's own coordinates (millimetres), as SPLIT_BODY takes it."""
-    relative = body.matrix_world.inverted_safe() @ cutter.matrix_world
+    relative = placement(body).inverted_safe() @ placement(cutter)
     kind = tool_kind(cutter)
     if kind == "PLANE":
         scale = millimeters_per_unit(context.scene)

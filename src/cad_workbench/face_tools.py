@@ -96,6 +96,37 @@ class CADWORKBENCH_OT_remove_face(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CADWORKBENCH_OT_remove_cut(bpy.types.Operator):
+    bl_idname = "cad_workbench.remove_cut"
+    bl_label = "Remove Cut"
+    bl_description = ("Remove the selected cut edges: the two faces of one surface on either side become one face "
+                      "again and the body keeps its shape")
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != "OBJECT" or sketch_editor.session(context) is not None:
+            return False
+        obj = context.active_object
+        selection = context.window_manager.cad_workbench_selection
+        return (cad_interaction.is_body(obj) and obj.select_get() and selection.body == obj
+                and bool(selection.edge_indices) and not selection.other_edges)
+
+    def execute(self, context):
+        source = context.active_object
+        edges = context.window_manager.cad_workbench_selection.edge_indices
+        settings = {"dissolve": True, "edge": edges[0]}
+        if len(edges) > 1:
+            settings["edges"] = list(edges[1:])
+        try:
+            result = build_remove(context, source, settings)
+        except curves.ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        add_face_result(context, source, "CAD Remove Cut", result, REMOVE_FACE_KEY, settings)
+        return {"FINISHED"}
+
+
 def cut_line(context):
     if (points := _cut_lines.get(context.area.as_pointer())) is None:
         return None
@@ -540,6 +571,8 @@ LOOP_MODES = (
 LOOP_COLOR = (0.99, 0.72, 0.29, 1.0)
 LOOP_HIDDEN_ALPHA = 0.3
 LOOP_STEP = 0.05   # Ctrl: position in 5 % steps
+LOOP_SNAP_PIXELS = 12   # the loop snaps to the middle of the edges within this distance of the pointer
+LOOP_SNAP_SHARE = 0.15  # but on a face that is small on screen, within this share of its width
 LOOP_MAX_CUTS = 64
 _loop_lines = {}   # area pointer -> polylines (world points) of the loop being placed
 
@@ -551,6 +584,16 @@ def loop_fractions(position, cuts):
     spacing = 1 / (cuts + 1)
     offset = min(max(position - 0.5, -0.8 * spacing), 0.8 * spacing)
     return [spacing * (number + 1) + offset for number in range(cuts)]
+
+
+def snaps_to_middle(fractions, signed, reach):
+    """Whether the pointer is close enough to the loop through the middle of the edges to snap to it.
+    `signed` holds the pointer's screen distance to the loop at each of `fractions` (None: not on screen)."""
+    middle = next((gap for fraction, gap in zip(fractions, signed) if abs(fraction - 0.5) < 1e-6), None)
+    if middle is None:
+        return False
+    known = [gap for gap in signed if gap is not None]
+    return abs(middle) <= min(reach, LOOP_SNAP_SHARE * (max(known) - min(known)))
 
 
 def loop_request(brep, settings):
@@ -683,6 +726,7 @@ class CADWORKBENCH_OT_loop_split(bpy.types.Operator):
         self.handoff = None
         self.fraction = 0.5
         self.snap = False
+        self.middle = False        # snapped to the middle of the edges
         self.pixel = None
         self.timer = context.window_manager.event_timer_add(0.03, window=context.window)
         self.draw_handle = bpy.types.SpaceView3D.draw_handler_add(draw_loop_lines, (), "WINDOW", "POST_PIXEL")
@@ -712,7 +756,7 @@ class CADWORKBENCH_OT_loop_split(bpy.types.Operator):
             mode = "Selected Faces" if self.mode == "SELECTED" else "Loop"
             text = (f"Loop Split ({mode}) · Hover a face near the edge to cross · Click to place · "
                     f"Shift-click: pick faces · Wheel: cuts ({self.cuts}) · Tab: Loop / Selected · "
-                    "Ctrl: 5% steps · Esc")
+                    "Snaps to edge midpoints · Ctrl: 5% steps · Esc")
         try:
             self.area.header_text_set(f"{text}  —  {message}" if message else text)
         except ReferenceError:
@@ -740,6 +784,7 @@ class CADWORKBENCH_OT_loop_split(bpy.types.Operator):
         except ReferenceError:
             pass
         if context.area == self.area:
+            snapping.show_axis_cue(context)
             cad_ui.set_active_tool(context)
 
     def cancel(self, context):
@@ -781,6 +826,8 @@ class CADWORKBENCH_OT_loop_split(bpy.types.Operator):
         area = self.area.as_pointer()
         if not isinstance(preview, dict):
             _loop_lines.pop(area, None)
+            self.middle = False
+            snapping.show_axis_cue(context)
             if isinstance(preview, str):
                 message = preview
             elif self.hover is not None or self.placed:
@@ -801,8 +848,24 @@ class CADWORKBENCH_OT_loop_split(bpy.types.Operator):
         lines = [[Vector(point) / scale for point in line]
                  for fraction in fractions for line in blended_lines(preview, fraction)]
         _loop_lines[area] = obj, viewport.geometry(context, obj), lines
+        self.show_middle(context, obj, preview, scale)
         self.prompt(context)
         self.area.tag_redraw()
+
+    def show_middle(self, context, obj, preview, scale):
+        """Mark the snapped edge midpoint: the hovered face's one nearest the pointer."""
+        point = None
+        if self.middle and not self.placed and self.pixel is not None and self.hover is not None:
+            row = min(range(len(preview["rows"])), key=lambda index: abs(preview["fractions"][index] - 0.5))
+            lines = preview["rows"][row]
+            faces = (preview.get("row_faces") or [[]] * (row + 1))[row]
+            lines = [line for line, number in zip(lines, faces) if number == self.hover[1]] or lines
+            ends = [obj.matrix_world @ (Vector(end) / scale) for line in lines for end in (line[0], line[-1])]
+            shown = [((pixel - self.pixel).length, index) for index, end in enumerate(ends)
+                     if (pixel := location_3d_to_region_2d(context.region, context.region_data, end)) is not None]
+            if shown:
+                point = ends[min(shown)[1]]
+        snapping.show_axis_cue(context, point, "Edge Midpoint" if self.cuts == 1 else "Evenly Spaced")
 
     def fraction_at(self, context, obj, preview, pixel, scale):
         """The fraction whose loop passes through the pointer. On the hovered face the rows' lines lie side by
@@ -827,6 +890,10 @@ class CADWORKBENCH_OT_loop_split(bpy.types.Operator):
                         best = distance if side >= 0 else -distance
             signed.append(best)
         fractions = preview["fractions"]
+        reach = LOOP_SNAP_PIXELS * max(1, context.preferences.system.ui_scale)
+        self.middle = not self.snap and snaps_to_middle(fractions, signed, reach)
+        if self.middle:
+            return 0.5
         fraction = None
         crossings = [(abs(one) + abs(two), index) for index, (one, two) in enumerate(pairwise(signed))
                      if one is not None and two is not None and (one >= 0) != (two >= 0)]
@@ -1030,11 +1097,13 @@ def register():
     bpy.utils.register_class(CADWORKBENCH_OT_loop_split)
     bpy.utils.register_class(CADWORKBENCH_OT_split_face)
     bpy.utils.register_class(CADWORKBENCH_OT_remove_face)
+    bpy.utils.register_class(CADWORKBENCH_OT_remove_cut)
 
 
 def unregister():
     _cut_lines.clear()
     _loop_lines.clear()
+    bpy.utils.unregister_class(CADWORKBENCH_OT_remove_cut)
     bpy.utils.unregister_class(CADWORKBENCH_OT_remove_face)
     bpy.utils.unregister_class(CADWORKBENCH_OT_split_face)
     bpy.utils.unregister_class(CADWORKBENCH_OT_loop_split)

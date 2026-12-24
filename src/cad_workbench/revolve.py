@@ -7,7 +7,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, StringProperty
 from mathutils import Vector
 
-from . import apply_solid, cad_interaction, curves, millimeters_per_unit, operation_preview, rebuild_history, run_engine
+from . import apply_solid, cad_interaction, curves, millimeters_per_unit, operation_preview, placement, rebuild_history, run_engine
 from . import viewport_dialog
 
 
@@ -40,7 +40,7 @@ def revolve_request(context, source, settings, axis_curve=None, overrides=None):
         points = line_points(context, axis_curve, overrides)
         if points is None or axis_curve == source:
             raise ValueError("Select a second, straight curve for the rotation axis.")
-        origin, end = (curves.point_in_frame(point, axis_curve.matrix_world, source.matrix_world,
+        origin, end = (curves.point_in_frame(point, placement(axis_curve), placement(source),
                                              millimeters_per_unit(context.scene)) for point in points)
         direction = Vector(end) - Vector(origin)
     return {
