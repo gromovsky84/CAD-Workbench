@@ -1,4 +1,4 @@
-# CAD Workbench 0.4.39: User Guide
+# CAD Workbench 0.4.47: User Guide
 
 🇷🇺 [Русская версия](USER_GUIDE.ru.md)
 
@@ -17,7 +17,7 @@ An add-on for solid and surface modeling inside Blender, built on the Open CASCA
 
 - The **CAD** button in the 3D Viewport header turns on the CAD workspace (blue frame). Press it again to go back.
 - **Bottom bar:** the **Primitives**, **Curves**, **Modify**, **Select**, **STEP** and **Display** menus. Commands are grouped under headings: **Create** and **Edit** in **Curves**; three columns in **Modify** (**Edges & Faces** and **Solid**; **Surfaces** and **Curves**; **Transform**, **Boolean** and **Array**); **Selection Mode** and **Select Related** in **Select**.
-- **Top left:** the selection modes **Auto (0)**, **Vertices (1)**, **Edges (2)**, **Surfaces (3)** and **Objects (4)**, and the **Solid / Transparent / Wireframe** views.
+- **Top left:** the selection modes **Auto** (the **`` ` ``** key, left of **1**), **Vertices (1)**, **Edges (2)**, **Surfaces (3)** and **Objects (4)**, and the **Solid / Transparent / Wireframe** views.
 - **Right-click** in the viewport opens a menu of commands for the current selection.
 - **Right sidebar → CAD tab:** **History** (the steps of a body), **Settings** (engine, preview quality, panel colors, grid) and **Diagnostics** (surface analysis, see section 10).
 - **NumPad .** frames the selected CAD object. **Ctrl+Z** undoes.
@@ -32,9 +32,17 @@ In all panels, **Enter / right-click / OK** apply and **Esc** or **Cancel** canc
 | Add or remove an edge or face | **Shift + left-click** |
 | Edge chain, cutout outline, surface border | **Alt + left-click** (add **Shift** to extend the selection) |
 | Whole body | double-click in **Auto** mode |
+| Several elements at once | drag a box with the left button, or press **B** |
 | Similar faces or edges | **Select → Similar Faces / Parallel Faces / Same Surface Type / Similar Edges** |
 | Outline of the selected faces | **Select → Face Boundary Edges** |
 | The same edges on other matching cutouts | **Select → Repeat Cutout Edges** |
+
+**Box selection** follows the current mode: vertices or sketch points, edges, faces or objects. In **Auto** it takes the edges of bodies, or whole curves if there are no bodies in the box.
+
+- Dragged left to right (blue), the box takes only what lies wholly inside it; right to left (green), also what it touches. **Shift** adds, **Ctrl** removes.
+- A body that lies wholly in the box also gives its edges, faces and vertices at the back. Otherwise hidden elements are taken only in **Transparent** and **Wireframe**.
+- Faces and vertices are selected on one body at a time. Smooth joints between faces are skipped, since there is nothing to fillet there.
+- While the **Fillet** or **Chamfer** panel is open, the box changes the set of edges it works on.
 
 Clicking empty space closes the settings of a History step and discards a preview that was not applied.
 
@@ -43,6 +51,7 @@ Clicking empty space closes the settings of a History step and discards a previe
 - **Box:** press the left button at the first corner, drag out the base, release, set the height with the mouse, then click or press **Enter**. **Triangle** (a triangular prism) works the same way.
 - **Cylinder:** drag from the center (radius), then set the height. **Sphere:** drag from the center to the radius. **Capsule:** drag the radius from the bottom point, then set the height.
 - Snapping is set in the CAD sidebar under **Views**: the **Snapping** button (the whole magnet) and the **Grid**, **Vertex**, **Edge**, **Middle** and **Face** switches. A snap that is off never triggers. Clicking a face aligns the base to its normal (**Align to Surface**). **Alt** turns snapping off temporarily.
+- Blender's **3D cursor** also snaps to CAD bodies and curves: use the **Cursor** tool or **Shift + right-click** in any tool. It takes vertices, edge midpoints, centers of circles and holes, edges, face centers and faces, whatever the **Snapping** button says. Hold the button to drag it; **Alt** places it freely, **Esc** puts it back.
 - While you set the height, it snaps to vertices and edges of other bodies and to the grid, but not to the faces under the pointer.
 - A panel with dimensions and position opens as soon as the primitive is drawn. Later, change them in **History**.
 
@@ -50,21 +59,24 @@ Clicking empty space closes the settings of a History step and discards a previe
 
 - **Edit Sketch** opens a work plane; **Top / Front / Right** (or **NumPad 7 / 1 / 3**) set the plane through the 3D cursor. **Sketch on Face** draws on the selected flat face (the sketch follows the body). **Done Sketch** or a click on empty space finishes the sketch.
 - Tools: **Line, Polyline, Rectangle, Circle, Arc, Spline, Tangent Arc, Spiral**. **C** closes the contour, **Enter** finishes an open curve.
+- **Arc:** choose the mode in the panel. **3 Points:** the two ends, then the bend. **Center:** the center, the start (it sets the radius), then the end; the arc follows the mouse round the circle, and **F** takes the other side.
+- **Tangent Arc:** two clicks. If a point is on the end of a curve or on a corner of a contour, the arc is tangent there, and at both ends when that is possible. With no curve at either point it becomes a three-point arc. **T** switches between **Arc** (3 Points) and **Tangent Arc** before the second point.
 - **Spline series:** **Shift+Enter** or **Shift+right-click** finishes a spline and starts the next one at once. A plain **Enter** or **right-click** at the end opens one **Spline Type** panel for the whole series; **Cancel** discards the whole series.
 - A **Circle** or **Rectangle** started on a body's face gets its own sketch on that face: a circle is filled at once, can be pulled with the blue arrow and joins the body by default. In empty space the shape lies on the floor again.
 - **Spiral:** axis, **Radius**, **Turns**, **End Radius** and **Taper Turns** (taper); drag the length and radius handles in the viewport. **Edit Spiral** edits a finished one.
-- **Trim (T):** click to remove pieces up to the nearest intersections. **Split Curve** divides a curve, **Spline Type** changes the type of a spline.
+- **Trim (T):** click to remove pieces up to the nearest intersections. **Split Curve** divides a curve, **Spline Type** changes the type of a spline. The points of a trimmed, joined or copied curve can still be moved if it consists only of straight segments, one arc or one spline. For a contour of lines and arcs use **Rebuild Curve**.
 - **Join Curves (J):** joins the selected curves with matching ends into one. A closed flat contour is filled at once and can be extruded with **E**. A contour that is not flat has no fill; cover it with **Patch (F)**.
+- **Close Curve (F):** closes an open curve. Select its two ends with **Shift**, or the whole curve. A polyline gets a straight side; a spline continues smoothly, so its shape near the ends changes a little. The ends of two different curves, of an arc or of a joined curve are connected with a separate straight line. A closed flat contour is filled at once. With no open curve selected, **F** starts **Patch**.
 - **Bevel Corner (Ctrl+B):** rounds (**Fillet**) or chamfers (**Chamfer**) the selected corners of a polyline or rectangle.
 - **Bridge Curve:** a smooth bridge between two curves or edges. Each end has a **G0/G1/G2** switch, **Tension**, **Position** and **Flip**; **Points** adds free points in the middle. The bridge is recomputed when its source curves change.
 - **Offset Curve:** a parallel curve (**Distance**; the sign picks the side). On a flat face it makes an inset, and it can also run along a body's surface.
 - **Exact input:** after the first point, type a number (segment length); **Tab** locks it and moves to the next field (angle, height, radius); **Enter** places the point. Expressions such as `25+5` or `100/3` work. Direction hints cover horizontal, vertical, extension, perpendicular, parallel and alignment with curve ends; **Shift** gives 15° steps, **Alt** turns the hints off. **Esc** clears the typed value first, then cancels the tool.
 - **Rebuild Curve:** rebuilds any CAD curve as an editable spline through **Fit Points** or with **Control Points**. **Point Count** sets their number and the result is shown at once. For a chain of lines and rounds in **Control Points** mode, use at least 4 points plus 2 for each joint (line, round, line: 8 or more), so that the spline follows it without waves.
 - **Edges to Curves:** copies the selected edges or face outlines of a body as independent curves (you can extrude them or use them in Loft). The body does not change.
-- **Center Origin:** moves the origin of the selected curves to the center of their bounds; new curves get it there from the start.
-- **Editing points:** in mode **1**, drag a point or press **G** (+ **X/Y/Z**). **S** scales several points.
+- **Center Origin** (also in **Modify**)**:** moves the origin of the selected curves and bodies to the center of their bounds; the objects stay where they are. Primitives, objects that other operations are built from, and steps made on another body (such as a fillet) are skipped. New curves, Loft, Patch, Sew Surfaces, Bridge Surface, Boolean results, arrays, mirrors and imported STEP bodies get a centered origin from the start.
+- **Editing points:** in mode **1**, drag a point or press **G** (+ **X/Y/Z**). **S** scales several points. With **Grid** on, points land on the visible grid: the sketch's own, or Blender's grid in an orthographic Top, Front or Right view. A move along an axis also ends on a grid line, even if the point was off the grid before.
 - Closed regions of a sketch, including those between crossing curves, are filled automatically. To fill existing curves outside a sketch, select them (they must lie in one plane) and press **Edit Sketch**, then **Done Sketch**.
-- **E** (Extrude) extrudes a region or curve: a closed profile gives a solid, an open one a surface. The green arrow can be dragged with the mouse.
+- **E** (Extrude) extrudes a region or curve: a closed profile gives a solid, an open one a surface. The green arrow can be dragged with the mouse. **Symmetric** and **Second Side (mm)** extrude to both sides (see **Extrude Face**).
 
 ## 6. Editing bodies (Modify: Edges & Faces, Solid)
 
@@ -72,11 +84,14 @@ Clicking empty space closes the settings of a History step and discards a previe
   - the profiles **Round** (radius), **Conic** and **G2** (setback + **Tension**), **Chordal** (chord width) and **Variable** (start and end radius);
   - a **Fillet | Chamfer** switch that keeps the panel open;
   - **Clamp Size**: if a size cannot be built, the largest possible one is found;
-  - **Overdrive**: as in Plasticity, the fillet is built on the extended faces and cuts away whatever it runs into. Where two selected edges meet in a corner, the fillets meet along the bisector of the angle.
+  - **Overdrive**: as in Plasticity, the fillet is built on the extended faces and cuts away whatever it runs into. Where two selected edges meet in a corner, the fillets meet along the bisector of the angle. Large rounds that overlap meet in an edge, and a corner of three selected edges between flat faces is closed with a ball of the same radius.
+
+  You can select all the edges of a body at once: smooth joints are skipped.
 
   Select the surface of a finished fillet to resize it with the arrow (**Resize Fillet**); **0 mm** brings the edge back. Dragging the arrow while the panel is open keeps the panel and gives it the new size on release.
 - **Push Face:** drag the arrow of a solid's face. The arrow stays on the moved face, and dragging it again continues in the same panel. You can also push curved faces (along their normals) and several faces at once. Rounds next to the face are rebuilt with the same radius. If a distance cannot be built, the body stays as it was. On the side of a separate cylinder the arrow (or **Change Diameter**) changes the diameter.
 - **Extrude Face (E):** extrudes a face. **J** or the buttons in the panel choose the result: **New Body** (a separate body) or **Same Body** (part of the body it starts from; dragged inward, it cuts a pocket). It works on solids and on open surfaces; a solid starts with **Same Body**. You can change the choice later in **History**, as long as no later step uses the original body. A face that closes on itself (a band round a cylinder, the wall of a hole) extrudes along its normals: a ring outward, a groove inward. If the result cannot be built, the panel shows the reason.
+  - **Two sides:** **Tab** while extruding turns on **Symmetric** (the same distance both ways); **Tab** again returns to one side. For a different length, enter **Second Side (mm)** in the panel. Both work for faces, sketch regions and curves and can be changed in **History**. **Same Body** on an open surface extrudes one way only.
 - With several faces (**Extrude Region**), **R** switches the mode: **Separate**, **Normals** (shared walls, each face along its own normal) and **Direction** (one block). There are also **Taper (°)** and **Inset (mm)**, and the orange arrow on a face gives that face its own length.
 - **Split Face:** two clicks near opposite edges of a face divide it in two. **P** switches the mode: **Surface** (a line along the surface itself), **View** (projected from the camera) and **Section** (a plane).
 - **Loop Split (Ctrl+R):** like Loop Cut in Blender, the loop crosses the face under the pointer and runs on around the ring of four-sided faces. Near the middle of the edges the loop snaps to it (marked **Edge Midpoint**, or **Evenly Spaced** with several cuts). The wheel or **PgUp/PgDn** change the number of cuts, **Ctrl** moves in 5 % steps without snapping to the middle, **Tab** switches between **Loop** and **Selected Faces**. Position and number of cuts can be changed in **History**.
@@ -109,14 +124,14 @@ Clicking empty space closes the settings of a History step and discards a previe
 
 ## 8. Body operations (Modify: Transform, Boolean, Array)
 
-- **Union / Cut / Intersection:** select two bodies. **Cut** subtracts the **Cutter** from the **Base**; **Swap Bodies** swaps them. The result is shown before you press **OK**. One or both bodies may be open (half of a mirrored part, a body after **Remove Face**) if their openings are flat: the body stays open where it was. Close a curved opening with **Patch** first.
-- **Mirror:** a mirrored copy across **XY / XZ / YZ** through the 3D cursor or across a flat face (click one while the panel is open), with an **Offset**. A translucent rectangle shows the plane. While you drag its arrow, the plane snaps to vertices, edge midpoints and parallel flat faces, and sticks to the end of the original so that the halves meet without a gap; **Ctrl** turns snapping on or off, **Shift** and **Alt** move freely. Modes: **Live** (the copy follows every step of the original), **Copy** (a copy of the current shape) and **Merge** (one body without a seam; two open halves that meet on the plane become a solid). **Apply Mirror** turns a Live or Copy mirror into Merge. Live and Copy mirrors are listed at the top of the original's **History**, where **Mirror Settings** and **Apply Mirror** can be opened.
+- **Union / Cut / Intersection:** select two or more bodies, the main one last (with **Shift**). **Union** joins them all, **Cut** subtracts all the others from the main body, **Intersection** keeps the parts of the main body that lie in at least one of the others. It is one step in **History**. With two bodies, **Swap Bodies** swaps them; with more, **Base Body** picks the main one for Cut and Intersection (1 is the active body). The result is shown before you press **OK**. Faces of different bodies in one plane or on one cylinder merge without a line; lines made with **Split Face** or **Loop Split** stay. Bodies may be open (half of a mirrored part, a body after **Remove Face**) if their openings are flat: the body stays open where it was. Close a curved opening with **Patch** first.
+- **Mirror:** a mirrored copy across **XY / XZ / YZ** through the 3D cursor or across a flat face (click one while the panel is open), with an **Offset**. A translucent rectangle shows the plane. While you drag its arrow, the plane snaps to vertices, edge midpoints and parallel flat faces, and sticks to the end of the original so that the halves meet without a gap; **Ctrl** turns snapping on or off, **Shift** and **Alt** move freely. Modes: **Live** (the copy follows every step of the original and shows its previews and moves before **OK**), **Copy** (a copy of the current shape) and **Merge** (one body without a seam; two open halves that meet on the plane become a solid). **Apply Mirror** turns a Live or Copy mirror into Merge. Live and Copy mirrors are listed at the top of the original's **History**, where **Mirror Settings** and **Apply Mirror** can be opened.
 - **Align by Surface:** aligns a body to the selected face.
 - **Move CAD (G)** with **X/Y/Z** and snapping to vertices, edges and faces; **Duplicate CAD (Shift+D)**.
 - **Arrays:**
   - **Array Along Curve:** select the object, then the curve with Shift. **Copies**, **Align X to Path**.
   - **Array on Surface:** select the object, then the target body with Shift, and click a face. **U/V** copies, **Margin**, **Normal Offset**, **Align Z to Surface Normal**.
-  - **Radial Array:** a click sets the center. It snaps to vertices, edges and the middle of a face (**Face Center**); the copied object itself does not get in the way. **Copies**, **Axis**, **Radius** (0 = current distance), angle (total or step), **Rotate Copies**. To place copies on a surface, select the object, click a face of another body, then run the command: the panel then offers **Free / On Surface**.
+  - **Radial Array:** a click sets the center. It snaps to vertices, edges and their midpoints, centers of circles and holes (**Circle Center**), the middle of a face (**Face Center**) and, in empty space and on flat faces, to the grid. **Alt** turns the grid off, **Enter** takes the 3D cursor. The copied object itself does not get in the way. **Copies**, **Axis**, **Radius** (0 = current distance), angle (total or step), **Rotate Copies**. To place copies on a surface, select the object, click a face of another body, then run the command: the panel then offers **Free / On Surface**.
   - **Rectangular Array:** number of copies (**Count 1/2**), direction and length in two directions; **Total** sets the full length, **Spacing** the step. Stretch the array with the arrows in the viewport; **Shift** slows the drag.
   - **Make Instances** (all arrays): the original stays a body of its own and the copies follow all its later edits. A **Push Face**, **Fillet** or **Chamfer** made on a copy moves to the original and appears on every copy.
 
@@ -129,10 +144,11 @@ Clicking empty space closes the settings of a History step and discards a previe
 
 ## 10. Display and quality
 
-- **Diagnostics** (a tab in the sidebar) analyzes the exact surfaces of CAD bodies: **Zebra** (reflection stripes: a break shows G0, a sharp turn G1, a smooth flow G2), **Curvature** (**Mean**, **Gaussian**, **Min**, **Max**, **Auto Range** or **Radius (mm)**) and **Draft** (the tilt of faces against the **X/Y/Z** pull direction: green is enough, yellow is too little, red is reversed). Turn **Smooth G1 Seams** off to see the real joints.
+- **Z** opens a pie menu with the header's display buttons: **Wireframe**, **Solid**, **Transparent** and **Show CAD Edges**, plus the **Studio** / **MatCap** lighting switch (**MatCap** uses the one chosen last; pick another in Blender's **Viewport Shading → Lighting**). Outside the CAD workspace and in Edit Mode, **Z** opens Blender's own menu. While you move or rotate, **Z** is still the axis.
+- **Diagnostics** (a tab in the sidebar) analyzes the exact surfaces of CAD bodies: **Zebra** (reflection stripes: a break shows G0, a sharp turn G1, a smooth flow G2), **Curvature** (**Mean**, **Gaussian**, **Min**, **Max**, **Auto Range** or **Radius (mm)**) and **Draft** (the tilt of faces against the **X/Y/Z** pull direction: green is enough, yellow is too little, red is reversed).
 - **Settings → Preview: Low / Medium / High / Custom.** Custom has **Small Rounds (Angle)** for small fillets and holes and **Large Rounds (Chord, mm)** for large ones. While you drag an arrow, the preview is one level coarser; the exact one comes on release.
 - CAD bodies follow the viewport's **Solid** shading: **Studio**, **Flat**, the chosen **MatCap** (with its specular layer, as in Blender) and the **Cavity** checkbox.
-- **Display:** **Show CAD Edges** (black lines on the faces), **Show Hidden Curves** (sketch curves show faintly through bodies), **Smooth G1 Seams** (blends the shading across smooth joints; off by default, and it slows the preview on bodies with many rounds), **Show Engine Mesh** (the kernel's triangles).
+- **Display:** **Show CAD Edges** (black lines on the faces), **Show Hidden Curves** (sketch curves show faintly through bodies), **Show Engine Mesh** (the kernel's triangles).
 - **Settings → Workplane Grid:** **Fixed Step** and **Snap Step (mm)** (also the step for changing a fillet radius). **Auto Collections** turns the automatic sorting into collections on or off.
 
 ## 11. Exchange and meshes

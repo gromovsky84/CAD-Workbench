@@ -83,16 +83,28 @@ def snap_modes(context, event):
     return objects, grid
 
 
-def plane_point(context, event, frame, *, exact, project=False):
+def show_grid(context, plane):
+    """Show the snapping grid of `plane` in place of Blender's floor; returns its frame and step."""
     area_id = context.area.as_pointer()
+    frame, step = snapping.sketch_grid(context, plane)
+    if area_id not in _placement_grids:
+        _placement_grids[area_id] = PlacementGrid(context.space_data.overlay)
+    _placement_grids[area_id].show(frame, step)
+    return frame, step
+
+
+def grid_point(frame, step, world):
+    """The grid node nearest to `world`."""
+    local = frame.inverted_safe() @ world
+    return frame @ Vector((round(local.x / step) * step, round(local.y / step) * step, 0))
+
+
+def plane_point(context, event, frame, *, exact, project=False):
     object_modes, grid = snap_modes(context, event)
     if grid:
-        grid_frame, step = snapping.sketch_grid(context, frame)
-        if area_id not in _placement_grids:
-            _placement_grids[area_id] = PlacementGrid(context.space_data.overlay)
-        _placement_grids[area_id].show(grid_frame, step)
+        grid_frame, step = show_grid(context, frame)
     else:
-        clear_grid(area_id)
+        clear_grid(context.area.as_pointer())
     if hit := snapping.spatial_hit(context, event, exact=exact, active=object_modes, visible_only=True,
                                     curved_face=not project):
         point, label, normal = hit[:3]
@@ -108,9 +120,7 @@ def plane_point(context, event, frame, *, exact, project=False):
         return None
     world = frame @ (Vector(point) / millimeters_per_unit(context.scene))
     if grid:
-        coordinates = grid_frame.inverted_safe() @ world
-        cells = round(coordinates.x / step), round(coordinates.y / step)
-        world = grid_frame @ Vector((cells[0] * step, cells[1] * step, 0))
+        world = grid_point(grid_frame, step, world)
         snapping.show_axis_cue(context, world, "Grid")
     else:
         snapping.show_axis_cue(context)

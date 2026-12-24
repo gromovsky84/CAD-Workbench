@@ -30,6 +30,9 @@ MODES = (
     ("FACE", "Surfaces", "Select an entire CAD face"),
     ("BODY", "Objects", "Select the whole CAD object"),
 )
+# Auto sits on ` (Ё on a Russian keyboard), next to 1. Blender reports the physical key, so the layout does not matter.
+MODE_KEYS = {"AUTO": "ACCENT_GRAVE", "POINT": "ONE", "EDGE": "TWO", "FACE": "THREE", "BODY": "FOUR"}
+MODE_KEY_LABELS = {"AUTO": "` / Ё", "POINT": "1", "EDGE": "2", "FACE": "3", "BODY": "4"}
 MODE_ICONS = {"POINT": "VERTEXSEL", "EDGE": "EDGESEL", "FACE": "FACESEL", "BODY": "OBJECT_DATAMODE"}
 GROUP_SELECTION_MODES = (
     ("SIMILAR_FACES", "Similar Faces", "Select faces with similar shape and size on this CAD body"),
@@ -48,6 +51,7 @@ _body_clicks = {}
 _addon_keymaps = []
 _curve_cycles = {}
 _hidden_tool_gizmos = set()
+_box_before = None
 SMART_GIZMO_INTERVAL = 0.15
 
 
@@ -118,6 +122,17 @@ def sketch_point_under(context, cursor):
         return None
     _, index, obj = min(choices, key=lambda choice: (round(choice[0], 2), choice[2] != context.active_object))
     return obj, index
+
+
+def wire_point_under(context, cursor):
+    """The nearest trimmed, joined or copied curve with a point under the cursor, or None."""
+    choices = [
+        (candidate[0], obj) for obj in visible_cad_objects(context)
+        if not obj.hide_select and curves.TRIMMED_KEY in obj
+        and (data := viewport.geometry(context, obj)) is not None
+        and (candidate := viewport.pick_wire(context, obj, data, cursor, "POINT")) is not None
+    ]
+    return min(choices, key=lambda choice: choice[0])[1] if choices else None
 
 
 def clear_selection(context):
@@ -356,13 +371,14 @@ def solid_vertex_under(context, objects, cursor, clamp):
     if best is None:
         return None
     _, obj, index, world, pixel = best
-    origin, ray = viewport.mouse_ray(region, view, pixel, clamp=clamp)
+    return None if vertex_hidden(context, objects, world, pixel, clamp) else (obj, index)
+
+
+def vertex_hidden(context, objects, world, pixel, clamp):
+    origin, ray = viewport.mouse_ray(context.region, context.region_data, pixel, clamp=clamp)
     depth = (world - origin).length
-    for other, data in objects:
-        hit = viewport.ray_cast(other, data, origin, ray)
-        if hit is not None and hit[0] < depth * 0.998:
-            return None
-    return obj, index
+    return any(hit is not None and hit[0] < depth * 0.998
+               for hit in (viewport.ray_cast(other, data, origin, ray) for other, data in objects))
 
 
 def pick_body_vertex(context, selection, obj, index, extend, previous=()):
@@ -420,19 +436,10 @@ def curve_under_cursor(context, objects, cursor, mode):
     return None if best is None else (best[4], best[1], best[2], best[3])
 
 
-def nearest_visible_edge(context, objects, cursor, mode, clamp):
-    from . import surfaces
-
+def edge_visibility(context, objects, clamp):
+    """(tolerance(obj), visible(candidate)): whether a point of an edge, given as (distance, edge number, local
+    point, tangent, pixel, body), is not hidden behind a surface. In X-Ray and wireframe every edge is visible."""
     scale = max(1, context.preferences.system.ui_scale)
-    limit = (9 if mode == "AUTO" else 12) * scale
-    candidates = [
-        (d, index, point, axis, pixel, obj)
-        for obj, data in objects
-        for d, index, point, axis, pixel in viewport.nearby_edges(context, obj, data, cursor, limit)
-    ]
-    candidates.sort(key=lambda item: item[0])
-    if not candidates:
-        return None
     through = wireframe_view(context) or transparent_view(context)
     models = dict(objects)
     deflection = preview_resolution(context)[0] / millimeters_per_unit(context.scene)
@@ -464,6 +471,24 @@ def nearest_visible_edge(context, objects, cursor, mode, clamp):
             return False
         return True
 
+    return tolerance, visible
+
+
+def nearest_visible_edge(context, objects, cursor, mode, clamp):
+    from . import surfaces
+
+    scale = max(1, context.preferences.system.ui_scale)
+    limit = (9 if mode == "AUTO" else 12) * scale
+    candidates = [
+        (d, index, point, axis, pixel, obj)
+        for obj, data in objects
+        for d, index, point, axis, pixel in viewport.nearby_edges(context, obj, data, cursor, limit)
+    ]
+    candidates.sort(key=lambda item: item[0])
+    if not candidates:
+        return None
+    through = wireframe_view(context) or transparent_view(context)
+    tolerance, visible = edge_visibility(context, objects, clamp)
     best = next((candidate for candidate in candidates if visible(candidate)), None)
     if best is None:
         return None
@@ -509,7 +534,7 @@ class CADWORKBENCH_OT_selection_mode(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         return next(
-            (f"{label} ({key})\n{help_text}" for key, (mode, label, help_text) in enumerate(MODES)
+            (f"{label} ({MODE_KEY_LABELS[mode]})\n{help_text}" for mode, label, help_text in MODES
              if mode == properties.mode),
             cls.bl_label,
         )
@@ -598,32 +623,96 @@ class CADWORKBENCH_OT_select_group(bpy.types.Operator):
             context.window_manager.cad_workbench_face.object_name = ""
 
 
+def selection_snapshot(context):
+    """What is picked now: a box with Shift or Ctrl starts from it, not from what the press on the way changed."""
+    selection = context.window_manager.cad_workbench_selection
+    body, kind = selection.body, selection.picked_kind if selection.index else ""
+    objects = list(context.selected_objects)
+    points = selection.points_by_curve
+    if kind == "POINT" and body is not None and not points:
+        points = {str(body.session_uid): (selection.index,)}
+    return SimpleNamespace(body=body if body in objects else None, kind=kind, objects=objects,
+                           edges=selection.edges_by_body, faces=selection.face_indices, points=points)
+
+
+def box_owner(hits, enclosed, active):
+    """The body a box means when only one can be picked on: one wholly in the box, then the active one, then the
+    one with the most hits. Sketch regions come last."""
+    return max(hits, key=lambda obj: (curves.REGION_KEY not in obj, obj in enclosed, obj == active, len(hits[obj])))
+
+
+def pick_edge_groups(context, groups, owner):
+    """Select the edges {body: numbers}, with the arrow of Fillet and the like on the owner's lowest one."""
+    selection = context.window_manager.cad_workbench_selection
+    clear_selection(context)
+    for obj in context.selected_objects:
+        if obj not in groups:
+            obj.select_set(False)
+    for obj in groups:
+        obj.select_set(True)
+    context.view_layer.objects.active = owner
+    retain_edge_groups(context, selection, {str(obj.session_uid): sorted(edges) for obj, edges in groups.items()
+                                            if obj != owner})
+    edges = sorted(groups[owner])
+    model = viewport.geometry(context, owner)
+    line = model.edges[edges[0] - 1]
+    middle = (len(line) - 1) // 2
+    selection.body, selection.index, selection.kind = owner, edges[0], "EDGE"
+    selection.point, selection.axis = model.edge_position(edges[0], (line[middle] + line[middle + 1]) / 2)
+    selection.edge_set = json.dumps(edges) if len(edges) > 1 else ""
+
+
+def pick_faces(context, obj, faces):
+    selection = context.window_manager.cad_workbench_selection
+    model = viewport.geometry(context, obj)
+    faces = sorted(faces)
+    point = model.region_anchor(faces[0])
+    if point is None:
+        return
+    select_face(context, selection, obj, faces[0], point, model.face_normal(faces[0]), False)
+    if len(faces) > 1:
+        selection.face_set = json.dumps(faces)
+        context.window_manager.cad_workbench_face.object_name = ""
+
+
 class CADWORKBENCH_OT_select_curve_points_box(bpy.types.Operator):
+    """Box selection in the current selection mode. Dragged left to right it takes what lies wholly inside the
+    box, right to left also what it touches."""
     bl_idname = "cad_workbench.select_curve_points_box"
-    bl_label = "Box Select Curve Points"
+    bl_label = "Box Select"
     bl_options = {"INTERNAL", "BLOCKING"}
     toolbar: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+    # Started by a press of the CAD Select tool: a box only once the mouse is dragged, else nothing.
+    pending: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+    handle = None
 
     @classmethod
     def poll(cls, context):
         return (context.mode == "OBJECT" and in_workspace(context) and context.region_data is not None
-                and point_mode(context))
+                and (point_mode(context) or sketch_editor.session(context) is None))
 
     def invoke(self, context, event):
+        global _box_before
         if self.toolbar:
             tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
-            if tool is None or tool.idname != "builtin.select_box":
+            if tool is None or tool.idname not in {"builtin.select_box", CADWORKBENCH_WST_face.bl_idname}:
                 return {"PASS_THROUGH"}
+        self.before, _box_before = _box_before or selection_snapshot(context), None
         self.area, self.region = context.area, context.region
         self.current = (event.mouse_x - self.region.x, event.mouse_y - self.region.y)
         self.start = ((event.mouse_prev_press_x - self.region.x, event.mouse_prev_press_y - self.region.y)
-                      if self.toolbar else None)
+                      if self.toolbar else self.current if self.pending else None)
         self.extend, self.subtract = event.shift, event.ctrl
-        self.handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_box, (), "WINDOW", "POST_PIXEL")
-        self.area.header_text_set("Box Select Curve Points · Shift adds · Ctrl subtracts")
+        if not self.pending:
+            self.show()
         context.window_manager.modal_handler_add(self)
-        self.area.tag_redraw()
         return {"RUNNING_MODAL"}
+
+    def show(self):
+        self.handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_box, (), "WINDOW", "POST_PIXEL")
+        self.area.header_text_set("Box Select · Left to right: enclosed · Right to left: also touched · "
+                                  "Shift adds · Ctrl subtracts")
+        self.area.tag_redraw()
 
     def draw_box(self):
         if self.start is None or bpy.context.region != self.region:
@@ -632,16 +721,39 @@ class CADWORKBENCH_OT_select_curve_points_box(bpy.types.Operator):
 
         x0, y0 = self.start
         x1, y1 = self.current
+        color = (0.55, 0.92, 0.6) if x1 < x0 else (0.64, 0.84, 1)
+        old_blend = gpu.state.blend_get()
+        gpu.state.blend_set("ALPHA")
+        fill = gpu.shader.from_builtin("UNIFORM_COLOR")
+        fill.bind()
+        fill.uniform_float("color", (*color, 0.08))
+        batch_for_shader(fill, "TRIS", {"pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1))},
+                         indices=((0, 1, 2), (0, 2, 3))).draw(fill)
         shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-        draw_dock_lines(shader, (((x0, y0), (x0, y1), (x1, y1), (x1, y0), (x0, y0)),),
-                        0, 0, 1, (0.64, 0.84, 1, 1))
+        draw_dock_lines(shader, (((x0, y0), (x0, y1), (x1, y1), (x1, y0), (x0, y0)),), 0, 0, 1, (*color, 1))
+        gpu.state.blend_set(old_blend)
 
     def cancel(self, context):
+        if self.handle is None:
+            return
         bpy.types.SpaceView3D.draw_handler_remove(self.handle, "WINDOW")
+        self.handle = None
         self.area.header_text_set(None)
         self.area.tag_redraw()
 
     def modal(self, context, event):
+        if self.pending:
+            if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
+                self.current = (event.mouse_x - self.region.x, event.mouse_y - self.region.y)
+                inputs, scale = context.preferences.inputs, max(1, context.preferences.system.ui_scale)
+                if (Vector(self.current) - Vector(self.start)).length < inputs.drag_threshold_mouse * scale:
+                    return {"PASS_THROUGH"}
+                self.pending = False
+                self.show()
+                return {"RUNNING_MODAL"}
+            if event.type == "NONE" or event.type.startswith("TIMER"):
+                return {"PASS_THROUGH"}
+            return {"CANCELLED", "PASS_THROUGH"}   # released in place: it was a click
         if context.area != self.area or event.type in {"ESC", "RIGHTMOUSE"}:
             self.cancel(context)
             return {"CANCELLED"}
@@ -651,35 +763,222 @@ class CADWORKBENCH_OT_select_curve_points_box(bpy.types.Operator):
             self.extend |= event.shift
             self.subtract |= event.ctrl
         elif event.type == "LEFTMOUSE" and event.value == "RELEASE" and self.start is not None:
-            self.select_box(context)
-            self.cancel(context)
+            try:
+                self.select_box(context)
+            finally:
+                self.cancel(context)
             return {"FINISHED"}
         self.area.tag_redraw()
         return {"RUNNING_MODAL"}
 
+    def combine(self, old, hits):
+        old, hits = set(old), set(hits)
+        return old - hits if self.subtract else old | hits if self.extend else hits
+
     def select_box(self, context):
+        from . import direct_features
+
         (x0, x1), (y0, y1) = (sorted(values) for values in zip(self.start, self.current))
-        selection = context.window_manager.cad_workbench_selection
-        previous = selection.points_by_curve
+        self.box, self.touching = (x0, y0, x1, y1), self.current[0] < self.start[0]
+        if sketch_editor.session(context) is not None:
+            self.store_curve_points(context, self.curve_point_hits(context))
+            return
+        self.objects = [(obj, model) for obj in visible_cad_objects(context) if not obj.hide_select
+                        and (model := viewport.geometry(context, obj)) is not None]
+        self.models = dict(self.objects)
+        self.enclosed = {obj for obj, model in self.objects if viewport.body_in_box(context, obj, model, self.box)}
+        self.clamp = pick_clamp(context, self.objects)
+        self.through = wireframe_view(context) or transparent_view(context)
+        mode = context.window_manager.cad_workbench_selection.mode
+        if (panel := direct_features.open_edge_panel(context)) is not None:
+            self.select_panel_edges(context, *panel)
+        elif mode == "POINT":
+            self.select_points(context)
+        elif mode == "BODY":
+            self.select_objects(context, [obj for obj in context.visible_objects if not obj.hide_select])
+        elif mode == "FACE" or (mode == "AUTO" and self.before.kind == "FACE" and (self.extend or self.subtract)):
+            self.select_faces(context)
+        else:
+            self.select_edges(context, mode)
+
+    def curve_point_hits(self, context):
         groups = {}
         for obj in visible_cad_objects(context):
-            if obj.hide_select or not curves.editable_points(obj):
+            if obj.hide_select or not curves.is_profile(obj):
                 continue
             model = viewport.geometry(context, obj)
             if model is None:
                 continue
+            if not curves.editable_points(obj):
+                # A trimmed or joined curve with a point in the box gets its editable points back first.
+                pixels = [location_3d_to_region_2d(self.region, context.region_data, obj.matrix_world @ point)
+                          for point in model.points]
+                if (not any(pixel is not None and viewport.in_box(tuple(pixel), self.box) for pixel in pixels)
+                        or not curves.make_points_editable(context, obj)):
+                    continue
+                model = viewport.geometry(context, obj)
             hits = set()
             for index, point in enumerate(model.points, 1):
                 if index in model.bevelled and not obj.select_get():
                     continue
                 pixel = location_3d_to_region_2d(self.region, context.region_data, obj.matrix_world @ point)
-                if pixel is not None and x0 <= pixel.x <= x1 and y0 <= pixel.y <= y1:
+                if pixel is not None and viewport.in_box(tuple(pixel), self.box):
                     hits.add(index)
-            old = set(previous.get(str(obj.session_uid), ()))
-            indices = old - hits if self.subtract else old | hits if self.extend else hits
-            if indices:
-                groups[obj] = sorted(indices)
-        store_curve_point_selection(context, groups, context.active_object)
+            groups[obj] = hits
+        return groups
+
+    def store_curve_points(self, context, groups):
+        combined = {obj: self.combine(self.before.points.get(str(obj.session_uid), ()), hits)
+                    for obj, hits in groups.items()}
+        store_curve_point_selection(context, {obj: sorted(indices) for obj, indices in combined.items() if indices},
+                                    context.active_object)
+
+    def select_points(self, context):
+        """Points of sketch curves, or vertices of one solid; with both in the box, the kind picked before."""
+        from . import move_topology
+
+        curve_hits = self.curve_point_hits(context)
+        hits = {}
+        for obj, model in self.objects:
+            if not model.points or not move_topology.is_solid_body(obj):
+                continue
+            found = set()
+            for index, point in enumerate(model.points, 1):
+                world = obj.matrix_world @ point
+                pixel = location_3d_to_region_2d(self.region, context.region_data, world)
+                if (pixel is not None and viewport.in_box(tuple(pixel), self.box)
+                        and (self.through or obj in self.enclosed
+                             or not vertex_hidden(context, self.objects, world, pixel, self.clamp))):
+                    found.add(index)
+            if found:
+                hits[obj] = found
+        adding = self.extend or self.subtract
+        last = self.before.body if adding and self.before.kind == "POINT" else None
+        favourite = last or context.active_object
+        if not hits or not move_topology.is_solid_body(favourite) and any(curve_hits.values()):
+            if last is None or not move_topology.is_solid_body(last):
+                self.store_curve_points(context, curve_hits)
+            return
+        if last is not None and not move_topology.is_solid_body(last):
+            return
+        owner = last or box_owner(hits, self.enclosed, context.active_object)
+        old = self.before.points.get(str(owner.session_uid), ()) if last else ()
+        indices = sorted(self.combine(old, hits.get(owner, ())))
+        if not indices:
+            clear_selection(context)
+            return
+        selection = context.window_manager.cad_workbench_selection
+        pick_body_vertex(context, selection, owner, indices[0], False)
+        if len(indices) > 1:
+            selection.point_set = json.dumps({str(owner.session_uid): indices})
+
+    def edge_hits(self, context, obj, visible):
+        model = self.models[obj]
+        found = viewport.edges_in_box(context, obj, model, self.box, self.touching)
+        # A body wholly in the box gives all its edges, the ones at the back too.
+        hits = {index for index, samples in found.items() if obj in self.enclosed
+                or any(visible((0, index, point, None, pixel, obj)) for point, pixel in samples)}
+        if not self.subtract and model.solid_count and (sharp := hits - model.smooth_edges):
+            return sharp   # smooth joints cannot be rounded and would fail the Fillet of all the others
+        return hits
+
+    def select_edges(self, context, mode):
+        """Edges of all bodies in the box. Curves only when it holds no body's edges: whole ones in Auto."""
+        visible = edge_visibility(context, self.objects, self.clamp)[1]
+        bodies = [obj for obj, _ in self.objects if not curves.is_profile(obj) and curves.REGION_KEY not in obj]
+        hits = {obj: found for obj in bodies if (found := self.edge_hits(context, obj, visible))}
+        if not hits:
+            wires = [obj for obj, _ in self.objects if curves.is_profile(obj)]
+            if mode == "AUTO":
+                if any(self.object_hit(context, obj) for obj in wires):
+                    self.select_objects(context, wires)
+                    return
+            else:
+                hits = {obj: found for obj in wires if (found := self.edge_hits(context, obj, visible))}
+        old = {}
+        if self.extend or self.subtract:
+            old = {obj: edges for obj in self.before.objects if (edges := self.before.edges.get(str(obj.session_uid)))}
+            if not hits and not old:
+                return
+        groups = {obj: edges for obj in {**old, **hits}
+                  if (edges := self.combine(old.get(obj, ()), hits.get(obj, ())))}
+        if not groups:
+            clear_selection(context)
+            return
+        owner = (self.before.body if old and self.before.body in groups
+                 else box_owner(groups, self.enclosed, context.active_object))
+        pick_edge_groups(context, groups, owner)
+
+    def select_panel_edges(self, context, operator, body):
+        """With a Fillet or Chamfer panel open, the box changes the edges it works on."""
+        from . import direct_features
+
+        if body not in self.models:
+            return
+        old = direct_features.panel_edges(operator)
+        visible = edge_visibility(context, self.objects, self.clamp)[1]
+        edges = sorted(self.combine(old, self.edge_hits(context, body, visible)) & self.models[body].fillet_edges)
+        pick_edge_groups(context, {body: edges or old}, body)
+        if edges and edges != sorted(old):
+            direct_features.set_panel_edges(context, operator, edges)
+
+    def select_faces(self, context):
+        """Faces of one body, as Push Face, Extrude and the like take them."""
+        hits = {}
+        for obj, model in self.objects:
+            found = viewport.faces_in_box(context, obj, model, self.box, self.touching)
+            faces = {face for face, pixels in found.items() if self.through or obj in self.enclosed
+                     or any(self.face_seen(context, obj, face, pixel) for pixel in pixels)}
+            if faces:
+                hits[obj] = faces
+        adding = self.extend or self.subtract
+        last = self.before.body if adding and self.before.kind == "FACE" else None
+        if last is None and (not hits or self.subtract):
+            if not adding:
+                clear_selection(context)
+            return
+        owner = last or box_owner(hits, self.enclosed, context.active_object)
+        faces = self.combine(self.before.faces if last else (), hits.get(owner, ()))
+        if faces:
+            pick_faces(context, owner, faces)
+        else:
+            clear_selection(context)
+
+    def face_seen(self, context, obj, face, pixel):
+        origin, ray = viewport.mouse_ray(context.region, context.region_data, pixel, clamp=self.clamp)
+        hits = [hit for other, model in self.objects if (hit := viewport.ray_cast(other, model, origin, ray)) is not None]
+        nearest = min(hits, key=lambda hit: hit[0], default=None)
+        return nearest is not None and nearest[1] == obj and nearest[4] == face
+
+    def object_hit(self, context, obj):
+        model = self.models.get(obj)
+        if model is None:
+            # A mesh, light or empty of Blender's own, by its bounding box.
+            pixels, ahead, _ = viewport.screen_points(context, obj, list(obj.bound_box) if obj.type != "EMPTY" else [(0, 0, 0)])
+            inside = ahead & viewport.in_box(pixels, self.box)
+            return bool(inside.any() if self.touching else inside.all())
+        if obj in self.enclosed or not self.touching:
+            return obj in self.enclosed
+        return bool(viewport.edges_in_box(context, obj, model, self.box, True)
+                    or viewport.faces_in_box(context, obj, model, self.box, True))
+
+    def select_objects(self, context, choices):
+        result = self.combine(self.before.objects, [obj for obj in choices if self.object_hit(context, obj)])
+        clear_selection(context)
+        for obj in context.selected_objects:
+            if obj not in result:
+                obj.select_set(False)
+        for obj in result:
+            obj.select_set(True)
+        if not result:
+            return
+        active = context.active_object
+        if active not in result:
+            active = next(iter(sorted(result, key=lambda obj: (not is_cad(obj), obj.name))))
+            context.view_layer.objects.active = active
+        if is_cad(active):
+            selection = context.window_manager.cad_workbench_selection
+            selection.body, selection.kind = active, "BODY"
 
 
 class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
@@ -697,6 +996,26 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
         return context.mode == "OBJECT" and in_workspace(context) and context.region_data is not None
 
     def invoke(self, context, event):
+        global _box_before
+        from . import cad_ui
+
+        press = (event.type == "LEFTMOUSE" and event.value == "PRESS"
+                 and not (self.any_tool or self.loop or self.body_click)
+                 and cad_ui.dock_action(context, (event.mouse_region_x, event.mouse_region_y)) is None)
+        before = selection_snapshot(context) if press else None
+        running = len(context.window.modal_operators)
+        result = self.pick(context, event)
+        # Dragging on from the press draws a selection box, unless the press started a move of a point or corner.
+        if (press and result == {"FINISHED"} and len(context.window.modal_operators) == running
+                and bpy.ops.cad_workbench.select_curve_points_box.poll()):
+            _box_before = before
+            try:
+                bpy.ops.cad_workbench.select_curve_points_box("INVOKE_DEFAULT", pending=True)
+            finally:
+                _box_before = None
+        return result
+
+    def pick(self, context, event):
         from . import cad_ui, history_ui
 
         if self.any_tool and (face_tool_active(context) or context.area is None
@@ -733,6 +1052,11 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
             if mode != "AUTO" or editing is not None:
                 return {"PASS_THROUGH"}
             mode = "BODY"
+        if not whole and not self.loop and point_mode(context) and sketch_point_under(context, cursor) is None:
+            wire = wire_point_under(context, cursor)
+            if wire is not None and not curves.make_points_editable(context, wire):
+                self.report({"INFO"}, "The points of this curve cannot be moved. "
+                                      "Rebuild Curve turns it into an editable spline.")
         if (mode == "AUTO" and editing is not None and not whole and not self.loop
                 and sketch_point_under(context, cursor) is not None):
             mode = "POINT"   # a sketch curve point under the cursor wins over regions and edges
@@ -953,7 +1277,7 @@ class CADWORKBENCH_OT_mesh_edit_guard(bpy.types.Operator):
         return context.mode == "OBJECT" and in_workspace(context) and is_cad(context.active_object)
 
     def execute(self, context):
-        self.report({"INFO"}, "Use CAD selection modes 0–4. Move a sketch point with G.")
+        self.report({"INFO"}, "Use CAD selection modes: ` (Ё) for Auto, 1–4 for the rest. Move a sketch point with G.")
         return {"FINISHED"}
 
 
@@ -1143,6 +1467,8 @@ class CADWORKBENCH_WST_face(bpy.types.WorkSpaceTool):
          {"properties": [("loop", True)]}),
         ("cad_workbench.select_topology", {"type": "LEFTMOUSE", "value": "PRESS", "alt": True, "shift": True},
          {"properties": [("loop", True), ("extend", True)]}),
+        ("cad_workbench.select_curve_points_box", {"type": "LEFTMOUSE", "value": "CLICK_DRAG", "ctrl": True},
+         {"properties": [("toolbar", True)]}),
         ("cad_workbench.mesh_edit_guard", {"type": "TAB", "value": "PRESS"}, None),
         ("cad_workbench.move_curve_point", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.scale_curve_points", {"type": "S", "value": "PRESS"}, None),
@@ -1159,7 +1485,7 @@ class CADWORKBENCH_WST_face(bpy.types.WorkSpaceTool):
         ("cad_workbench.frame", {"type": "NUMPAD_PERIOD", "value": "PRESS"}, None),
         *(
             ("cad_workbench.selection_mode", {"type": key, "value": "PRESS"}, {"properties": [("mode", mode)]})
-            for key, mode in zip(("ZERO", "ONE", "TWO", "THREE", "FOUR"), ("AUTO", "POINT", "EDGE", "FACE", "BODY"))
+            for mode, key in MODE_KEYS.items()
         ),
     )
 
@@ -1244,7 +1570,7 @@ def set_round_preview(context, matrix, radius, height, *, kind):
 
 
 def draw_viewport():
-    from . import (arrays, history_highlight, history_ui, operation_preview, primitive_draw, sketch_extrusion,
+    from . import (arrays, history_highlight, history_ui, mirror, operation_preview, primitive_draw, sketch_extrusion,
                    sketch_ops, spiral, surfaces)
 
     context = bpy.context
@@ -1278,6 +1604,9 @@ def draw_viewport():
             for source in sketch_ops.region_sources(obj) if source is not None and curves.is_profile(source)
         }
         viewport.prefetch(context, [obj for obj in objects if obj.type == "EMPTY" and obj.session_uid not in replaced])
+        reflections = mirror.live_previews(context, objects, replaced, operation, extrusion)
+        resting = mirror.resting_copies(context, objects, replaced, reflections)
+        operation = mirror.welded_operation(context, operation, objects, resting)
         for obj in objects:
             if (obj.type != "EMPTY" or obj.session_uid in replaced or curves.point_scale_preview(context, obj)
                     or spiral.previewing(context, obj)):
@@ -1286,10 +1615,18 @@ def draw_viewport():
                 curves.REGION_KEY in obj and obj.cad_workbench_operand_a == anchor
             )):
                 continue
+            if obj.session_uid in reflections:
+                # A Live mirror of a body that is being changed shows the change at once.
+                shown = SimpleNamespace(mode="BODY", index=0, edges=(), faces=(), points=())
+                drawables.append((*reflections[obj.session_uid], shown, not editing and obj.select_get(), None))
+                continue
             geometry = viewport.display_geometry(context, obj)
             if geometry is None:
                 continue
             matrix = obj.matrix_world
+            if obj.session_uid in resting:
+                # A mirror copy that touches its original is drawn as the original's mesh, joined to it.
+                matrix, geometry = resting[obj.session_uid]
             if view is not None and curves.REGION_KEY in obj and viewport.get_feature_preview(obj) is None:
                 matrix = matrix.copy()
                 matrix.translation += view.view_rotation @ Vector((0, 0, view.view_distance * 0.00001))
@@ -1332,13 +1669,13 @@ def draw_viewport():
             gpu.state.blend_set("ALPHA")
             gpu.state.depth_mask_set(False)
             if view is not None:
-                drawables.sort(key=lambda item: (view.view_matrix @ item[0].translation).z)
+                drawables.sort(key=lambda item: (view.view_matrix @ (item[0] @ item[1].pivot)).z)
         if not wireframe:
             for matrix, geometry, shown, selected, temporary in drawables:
                 with gpu.matrix.push_pop():
                     gpu.matrix.multiply_matrix(matrix)
                     geometry.draw_fill(shown, selected, temporary, transparent=transparent,
-                                       extrusion=bool(extrusion and extrusion[1] is geometry))
+                                       extrusion=bool(extrusion and extrusion[1] is geometry), matrix=matrix)
             # Blender's Solid-mode Cavity, so shading can be judged on CAD bodies as on meshes.
             if not transparent and (cavity := viewport.cavity_settings(context)) is not None:
                 bodies = [(matrix, geometry, temporary) for matrix, geometry, _, _, temporary in drawables
@@ -1414,7 +1751,7 @@ def draw_viewport():
                 gpu.matrix.multiply_matrix(matrix)
                 if operand and model.triangles:
                     if not wireframe:
-                        model.draw_surfaces(model.vertices, (0.28, 0.73, 1.0, 0.13), (), False)
+                        model.draw_surfaces(model.vertices, (0.28, 0.73, 1.0, 0.13), (), False, matrix=matrix)
                     model.draw_outline(scale, bool(view and view.is_perspective), (0.37, 0.78, 1.0, 0.8))
                 if points or key in model.batches:
                     model.draw_lines(key, points, (0.37, 0.78, 1.0, 0.7), 1.8 * scale)
@@ -1560,6 +1897,13 @@ def register_click_keymap():
         item.properties.any_tool = True
         item.properties.extend = shift
         _addon_keymaps.append((keymap, item))
+    # Ahead of Blender's View pie on the same key, whatever tool is active. Shift, Ctrl and Alt stay Blender's,
+    # and outside the CAD workspace the poll fails, so the pie opens as usual.
+    item = keymap.keymap_items.new(
+        CADWORKBENCH_OT_selection_mode.bl_idname, MODE_KEYS["AUTO"], "PRESS", head=True,
+    )
+    item.properties.mode = "AUTO"
+    _addon_keymaps.append((keymap, item))
 
 
 def register():

@@ -2,8 +2,10 @@
 """In-memory tessellation, drawing and BRep topology picking."""
 
 from collections import OrderedDict
+import copy
 from functools import cached_property
 from itertools import chain, pairwise
+from math import asin, cos, pi, radians
 import json
 import subprocess
 import time
@@ -256,6 +258,28 @@ def surface_lighting():
     return "MATCAP", texture, bool(getattr(shading, "use_matcap_flip", False)), light.path
 
 
+STUDIO_LIGHT = np.array(Vector((0.3, -0.5, 0.8)).normalized(), dtype=np.float32)   # in world axes
+
+
+def studio_turn(matrix):
+    """The part of an object's matrix that turns its normals into world axes, rounded so it can key a batch:
+    moving a body changes nothing, turning it does."""
+    if matrix is None:
+        return (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    turn = matrix.to_3x3().inverted_safe().transposed()
+    size = max(row.length for row in turn) or 1.0
+    return tuple(tuple(round(value / size, 4) + 0.0 for value in row) for row in turn)
+
+
+def studio_brightness(normals, turn, solid):
+    """Studio light per normal. The light stands still in the world: read in a body's own axes, a body drawn on a
+    vertical sketch plane or turned as a copy had its top as dark as its underside."""
+    world = np.asarray(normals, dtype=np.float32).reshape((-1, 3)) @ np.array(turn, dtype=np.float32).T
+    lengths = np.linalg.norm(world, axis=1)
+    facing = (world @ STUDIO_LIGHT) / np.where(lengths > 1e-12, lengths, 1.0)
+    return 0.62 + 0.38 * (np.maximum(facing, 0.0) if solid else np.abs(facing))
+
+
 def outline_shader():
     global _outline_shader
     if _outline_shader is None:
@@ -492,15 +516,37 @@ def free_outline_targets():
     _outline_targets.clear()
 
 
+def circle_center(path):
+    """The center of an edge's points when they run along a circle for about half a turn or more, else None."""
+    if len(path) < 5:
+        return None
+    a, b, c = path[0], path[len(path) // 3], path[2 * len(path) // 3]
+    ab, ac = b - a, c - a
+    normal = ab.cross(ac)
+    if normal.length_squared <= 1e-12 * ab.length_squared * ac.length_squared:
+        return None
+    center = a + (ac.length_squared * normal.cross(ab) + ab.length_squared * ac.cross(normal)) / (
+        2 * normal.length_squared)
+    radius = (a - center).length
+    normal.normalize()
+    # Points are float32: the allowance grows with their distance from the origin.
+    tolerance = max(1e-4 * radius, 1e-6 * max(map(abs, center)))
+    if any(abs((point - center).length - radius) > tolerance or abs((point - center).dot(normal)) > tolerance
+           for point in path):
+        return None
+    turn = sum(2 * asin(min(1.0, (end - start).length / (2 * radius))) for start, end in pairwise(path))
+    return center if turn >= 0.95 * pi else None
+
+
+SMOOTH_EDGE_COS = cos(radians(1))
+
+
 class Geometry:
     def __init__(self, result, scale):
         self.vertices = [Vector(point) / scale for point in result.get("vertices", ())]
         self.triangles = result.get("triangles", ())
         self.faces = result.get("face_indices", ())
         self.surface_normals = result.get("surface_normals", ())
-        # None: not computed, as Smooth G1 Seams was off (add_seam_normals fills it in for the same mesh).
-        self.seam_normals = result.get("seam_normals", () if result.get("seam_shading") else None)
-        self.mesh_source = result.get("vertices", ()), result["edges"]
         self.surface_curvatures = result.get("surface_curvatures", ())
         self.types = result.get("surface_types", ())
         self.face_edges = result.get("face_edges", ())
@@ -531,7 +577,9 @@ class Geometry:
         self.bevelled = set(result.get("bevelled", ()))
         self.batches = {}
         self.surface_shading = None
+        self.shading_arrays = None
         self.region_anchors = {}
+        self.circles = None
         self.blend_normals = {}
         self.silhouette_data = None
         self.silhouette_view = None
@@ -539,6 +587,89 @@ class Geometry:
         self.edge_projections = {}
         self.snap_midpoint_matrix = None
         self.snap_midpoints = {}
+        self.reflection = None
+        self.pivot = Vector()   # what X-ray sorts the bodies by, in the space of `vertices`
+        self.welds = []         # (reflection, tolerance, joined twin or None), the newest last
+        self.vertex_array = None
+
+    def welded(self, reflection, reach):
+        """This mesh reflected and joined to itself at the mirror plane, or None when it does not touch the plane.
+
+        `reflection` is a 4x4 numpy matrix in the space of `vertices`. Both halves are then drawn under one matrix
+        and share the very same points along the plane, so no background pixel shows between them: a mirror body
+        meshed on its own has other points along a rounded seam, and another matrix rounds even equal points
+        differently. Points nearer to the plane than `reach` count as lying on it. Faces, edges and points keep
+        their numbers."""
+        if not self.triangles:
+            return None
+        for item in self.welds:
+            if np.abs(item[0] - reflection).max() <= item[1]:
+                return item[2]
+        turn, shift = reflection[:3, :3], reflection[:3, 3]
+
+        def reflected(points):
+            if points is self.vertices:
+                if self.vertex_array is None:
+                    self.vertex_array = np.asarray(points, dtype=np.float64).reshape((-1, 3))
+                flat = self.vertex_array
+            else:
+                flat = np.asarray(points, dtype=np.float64).reshape((-1, 3))
+            turned = flat @ turn.T + shift
+            return turned, np.linalg.norm(turned - flat, axis=1) <= 2 * reach
+
+        vertices, seam = reflected(self.vertices)
+        if not seam.any():
+            self.welds = [*self.welds[-3:], (reflection.copy(), reach * .1, None)]
+            return None
+
+        def joined(points):
+            turned, on_plane = reflected(points)
+            return [point if stays else Vector(other)
+                    for point, stays, other in zip(points, on_plane.tolist(), turned.tolist())]
+
+        if self.surface_shading is None:
+            self.surface_shading = self.surface_buffers(self.vertices)
+        _, faces, normals, triangles, sources = self.surface_shading
+        twin = copy.copy(self)
+        for name in ("tree", "bounds", "smooth_edges"):   # cached for the points of this half
+            twin.__dict__.pop(name, None)
+        twin.vertices = [point if stays else Vector(other)
+                         for point, stays, other in zip(self.vertices, seam.tolist(), vertices.tolist())]
+        twin.edges = [joined(edge) for edge in self.edges]
+        twin.points = joined(self.points)
+        # A reflection turns the triangles inside out: turn them back, as in mirrored().
+        twin.triangles = [(a, c, b) for a, b, c in self.triangles]
+        across = np.asarray(normals, dtype=np.float64).reshape((-1, 3)) @ np.linalg.inv(turn)
+        twin.surface_shading = ([twin.vertices[index] for index in sources], faces,
+                                [Vector(normal).normalized() for normal in across.tolist()],
+                                [(a, c, b) for a, b, c in triangles], sources)
+        twin.batches, twin.welds, twin.region_anchors, twin.blend_normals = {}, [], {}, {}
+        twin.edge_projections, twin.snap_midpoints = {}, {}
+        twin.shading_arrays = twin.silhouette_data = twin.silhouette_view = twin.reflection = twin.circles = None
+        twin.edge_projection_stamp = twin.snap_midpoint_matrix = twin.vertex_array = None
+        twin.pivot = Vector((turn @ np.array(self.pivot) + shift).tolist())
+        self.welds = [*self.welds[-3:], (reflection.copy(), reach * .1, twin)]
+        return twin
+
+    def mirrored(self):
+        """This mesh for drawing under a reflecting matrix, for a Live mirror of a previewed body. A reflection
+        turns the triangles inside out, and MatCap, Cavity and the analysis shaders tell a face's sides by the
+        winding, so the triangles are turned back. Points and exact normals are shared, nothing is meshed anew."""
+        if not self.triangles:
+            return self
+        if self.surface_shading is None:
+            self.surface_shading = self.surface_buffers(self.vertices)
+        if self.reflection is None or self.reflection[0] is not self.surface_shading:
+            self.prepare_edge_batches()
+            positions, faces, normals, triangles, sources = self.surface_shading
+            twin = copy.copy(self)
+            twin.triangles = [(a, c, b) for a, b, c in self.triangles]
+            twin.surface_shading = positions, faces, normals, [(a, c, b) for a, b, c in triangles], sources
+            twin.batches = {key: self.batches[key] for key in ("edges", "transitions", "junctions")
+                            if key in self.batches}
+            twin.shading_arrays = twin.silhouette_data = twin.silhouette_view = twin.reflection = None
+            self.reflection = self.surface_shading, twin
+        return self.reflection[1]
 
     @cached_property
     def tree(self):
@@ -609,6 +740,36 @@ class Geometry:
         (n1, f1), (n2, f2) = sides.values()
         return n1.dot(f2 - a) + n2.dot(f1 - a) > 0
 
+    @cached_property
+    def smooth_edges(self):
+        """Edges whose two faces run on into each other (a flat side into a rounded end): the exact surface normals
+        agree along the edge, so a Fillet or Chamfer has nothing to cut there."""
+        sides = {}
+        for face, edges in enumerate(self.face_edges, 1):
+            for edge in edges:
+                if edge in self.fillet_edges:
+                    sides.setdefault(edge, set()).add(face)
+        sides = {edge: faces for edge, faces in sides.items()
+                 if len(faces) == 2 and max(faces) <= len(self.surface_normals) and edge <= len(self.edges)}
+        wanted = {tuple(point) for edge in sides for point in self.edges[edge - 1]}
+        numbers = {}
+        for number, vertex in enumerate(self.vertices):
+            if (key := tuple(vertex)) in wanted:
+                numbers.setdefault(key, []).append(number)
+        normals = {face: dict(self.surface_normals[face - 1]) for faces in sides.values() for face in faces}
+
+        def normal_at(face, point):
+            return next((Vector(normals[face][number]) for number in numbers.get(tuple(point), ())
+                         if number in normals[face]), None)
+
+        smooth = set()
+        for edge, (first, second) in sides.items():
+            pairs = [(a, b) for point in self.edges[edge - 1]
+                     if (a := normal_at(first, point)) is not None and (b := normal_at(second, point)) is not None]
+            if pairs and all(a.dot(b) >= SMOOTH_EDGE_COS * a.length * b.length for a, b in pairs):
+                smooth.add(edge)
+        return smooth
+
     def region_anchor(self, face):
         if face not in self.region_anchors:
             triangles = []
@@ -627,6 +788,14 @@ class Geometry:
                 center = max(triangles, key=lambda item: item[3])[-1]
             self.region_anchors[face] = center
         return self.region_anchors[face]
+
+    def circle_centers(self):
+        """Centers (local) of the round edges: whole circles and arcs of about half a turn or more."""
+        if self.circles is None:
+            found = (circle_center(path) for index, path in enumerate(self.edges, 1) if index not in self.seam_edges)
+            self.circles = list({tuple(round(value, 6) for value in center): center
+                                 for center in found if center is not None}.values())
+        return self.circles
 
     def face_normal(self, face):
         """The face's mean normal (its vector area): the normal of a flat face, the average one of a curved face."""
@@ -667,7 +836,7 @@ class Geometry:
     def whole_selected(selection, selected):
         return selected and not selection.index and selection.mode in {"AUTO", "BODY"}
 
-    def draw_fill(self, selection, selected, temporary, *, transparent=False, extrusion=False):
+    def draw_fill(self, selection, selected, temporary, *, transparent=False, extrusion=False, matrix=None):
         if self.triangles:
             vertices = self.vertices if temporary is None else temporary
             color = BODY_TINT if self.whole_selected(selection, selected) else (*BODY_COLOR, 1.0)
@@ -676,7 +845,7 @@ class Geometry:
             if transparent:
                 color = (*color[:3], 0.28)
             faces = selection.faces if selection.mode == "FACE" else ()
-            self.draw_surfaces(vertices, color, faces, temporary is not None, analysis=True)
+            self.draw_surfaces(vertices, color, faces, temporary is not None, analysis=True, matrix=matrix)
 
     def normal_batch(self, shader, vertices=None):
         if vertices is not None:
@@ -792,9 +961,6 @@ class Geometry:
         """Per (vertex, face) slots with the exact surface normal OCCT gave (or the mean of the triangle
         normals around it while the body is being moved): faces meet with hard edges."""
         cad_normals = [dict(face) for face in self.surface_normals] if not moving else []
-        if cad_normals and self.seam_normals and smooth_seams_enabled():
-            for face, blended in zip(cad_normals, self.seam_normals):
-                face.update(blended)
         slots, positions, faces, triangles, normals, sources = {}, [], [], [], [], []
         fallback_normals = {}
         for (a, b, c), face in zip(self.triangles, self.faces):
@@ -844,7 +1010,8 @@ class Geometry:
             batch, auto = self.batches["analysis"]
         diagnostics.draw(batch, auto, color[3])
 
-    def draw_surfaces(self, vertices, color, selected_faces, moving, *, analysis=False):
+    def draw_surfaces(self, vertices, color, selected_faces, moving, *, analysis=False, matrix=None):
+        """`matrix`: the body's placement in the world, which the Studio light needs."""
         if analysis:
             from . import diagnostics
 
@@ -852,14 +1019,22 @@ class Geometry:
                 self.draw_analysis(vertices, color, moving)
                 return
         lighting = surface_lighting()
-        key = "solid", color, selected_faces, lighting[0], lighting[-1]
+        turn = studio_turn(matrix) if lighting[0] == "STUDIO" else None
+        key = "solid", color, selected_faces, lighting[0], lighting[-1], turn
         if moving or key not in self.batches:
             if moving:
                 positions, faces, normals, triangles, _ = self.surface_buffers(vertices, moving=True)
             else:
                 if self.surface_shading is None:
                     self.surface_shading = self.surface_buffers(vertices)
-                positions, faces, normals, triangles, _ = self.surface_shading
+                # As arrays: a body turned with R is lit anew on every redraw.
+                if self.shading_arrays is None or self.shading_arrays[0] is not self.surface_shading:
+                    positions, faces, normals, triangles, _ = self.surface_shading
+                    self.shading_arrays = (
+                        self.surface_shading, np.array(positions, dtype=np.float32).reshape((-1, 3)), np.array(faces),
+                        np.array(normals, dtype=np.float32).reshape((-1, 3)),
+                        np.array(triangles, dtype=np.int32).reshape((-1, 3)))
+                _, positions, faces, normals, triangles = self.shading_arrays
             selected_color = (0.15, 0.59, 0.97, min(1, color[3] * 1.7))
             selected = set(selected_faces)
             if lighting[0] == "MATCAP":
@@ -870,16 +1045,12 @@ class Geometry:
                 batch = batch_for_shader(shader, "TRIS", {"pos": positions, "nor": normals, "color": colors},
                                          indices=triangles)
             else:
-                light = Vector((0.3, -0.5, 0.8)).normalized()
-                colors = []
-                for face, normal in zip(faces, normals):
-                    if lighting[0] == "FLAT":
-                        brightness = 1.0
-                    else:
-                        facing = light.dot(normal)
-                        brightness = 0.62 + 0.38 * (max(0, facing) if self.solid_count else abs(facing))
-                    r, g, b, a = selected_color if face in selected else color
-                    colors.append((r * brightness, g * brightness, b * brightness, a))
+                colors = np.tile(np.array(color, dtype=np.float32), (len(positions), 1))
+                if selected:
+                    colors[np.isin(np.asarray(faces), list(selected))] = selected_color
+                if turn is not None:
+                    colors[:, :3] *= studio_brightness(normals, turn, self.solid_count)[:, None]
+                colors = colors.astype(np.float32, copy=False)
                 shader = gpu.shader.from_builtin("SMOOTH_COLOR")
                 batch = batch_for_shader(shader, "TRIS", {"pos": positions, "color": colors}, indices=triangles)
             if not moving:
@@ -975,48 +1146,6 @@ class Geometry:
         batch.draw(shader)
 
 
-SMOOTH_SEAMS = [False]   # Display > Smooth G1 Seams (scene.cad_workbench_smooth_seams), set by its update
-
-
-def smooth_seams_enabled():
-    import bpy
-
-    scene = getattr(bpy.context, "scene", None)
-    return SMOOTH_SEAMS[0] if scene is None else bool(getattr(scene, "cad_workbench_smooth_seams", False))
-
-
-def set_smooth_seams(enabled):
-    SMOOTH_SEAMS[0] = bool(enabled)
-    for _, geometry in _cache.values():
-        if geometry is not None:
-            clear_shading(geometry)
-
-
-def clear_shading(geometry):
-    geometry.surface_shading = None
-    geometry.batches = {key: value for key, value in geometry.batches.items()
-                        if key not in {"normals", "analysis"} and not (isinstance(key, tuple) and key[0] == "solid")}
-
-
-def add_seam_normals(context, items):
-    """Give bodies meshed while Smooth G1 Seams was off their seam normals, on the mesh they already have."""
-    if not smooth_seams_enabled():
-        return
-    items = [(obj, model) for obj, model in items
-             if model is not None and model.seam_normals is None and model.surface_normals]
-    if not items:
-        return
-    from . import run_engine_many
-
-    results = run_engine_many(context, [
-        {"action": "SEAM_NORMALS", "brep": obj[BREP_KEY], "vertices": model.mesh_source[0],
-         "edges": model.mesh_source[1], "surface_normals": model.surface_normals} for obj, model in items])
-    for (_, model), result in zip(items, results):
-        # Shading extra only: a body whose seams fail keeps its exact normals.
-        model.seam_normals = () if isinstance(result, Exception) else result["seam_normals"]
-        clear_shading(model)
-
-
 def remember(context, obj, data, stamp=None):
     scale = millimeters_per_unit(context.scene)
     # A mesh without the curvatures is remeshed with them while the curvature map is on (geometry()).
@@ -1088,8 +1217,6 @@ def geometry(context, obj):
     previous = _cache.get(obj.session_uid)
     if previous is not None and fresh(previous[0], key):
         _cache.move_to_end(obj.session_uid)
-        if brep:
-            add_seam_normals(context, [(obj, previous[1])])
         return previous[1]
     try:
         if brep:
@@ -1113,7 +1240,7 @@ def prefetch(context, objects):
     scale = millimeters_per_unit(context.scene)
     resolution = preview_resolution(context)
     needs = diagnostics.mesh_needs(context)
-    missing, meshed = [], []
+    missing = []
     for obj in objects:
         brep = obj.get(BREP_KEY)
         if not brep or obj.session_uid in _feature_previews:
@@ -1121,9 +1248,6 @@ def prefetch(context, objects):
         previous = _cache.get(obj.session_uid)
         if previous is None or not fresh(previous[0], (brep, scale, resolution, needs)):
             missing.append(obj)
-        else:
-            meshed.append((obj, previous[1]))
-    add_seam_normals(context, meshed)
     if len(missing) < 2:
         return
     missing = missing[:96]   # stay well inside the 128-entry cache
@@ -1257,6 +1381,122 @@ def nearby_edges(context, obj, data, cursor, threshold, *, indices=None, silhoue
                 best = distance, index, a.lerp(b, b_weight / (a_weight + b_weight)), (b - a).normalized(), pixel
         if best is not None:
             yield best
+
+
+def screen_points(context, obj, points):
+    """Region pixels (N x 2) of local points, and which of them lie in front of the eye (the others have no pixel)."""
+    local = np.ones((len(points), 4))
+    if len(points):
+        local[:, :3] = [tuple(point) for point in points]
+    clip = local @ np.array(context.region_data.perspective_matrix @ obj.matrix_world).T
+    ahead = clip[:, 3] > 1e-9
+    depth = np.where(ahead, clip[:, 3], 1.0)
+    half = np.array((context.region.width / 2, context.region.height / 2))
+    return (1 + clip[:, :2] / depth[:, None]) * half, ahead, depth
+
+
+def in_box(pixels, box):
+    pixels = np.asarray(pixels)
+    return ((pixels >= box[:2]) & (pixels <= box[2:])).all(axis=-1)
+
+
+def clip_segments(first, last, box):
+    """The part of each screen segment inside the box, as start and end fractions, and whether there is any."""
+    low, high = np.array(box[:2]), np.array(box[2:])
+    delta = last - first
+    flat = delta == 0
+    inside = (first >= low) & (first <= high)
+    step = np.where(flat, 1.0, delta)
+    a, b = (low - first) / step, (high - first) / step
+    enter = np.where(flat, np.where(inside, -np.inf, np.inf), np.minimum(a, b)).max(axis=-1)
+    leave = np.where(flat, np.where(inside, np.inf, -np.inf), np.maximum(a, b)).min(axis=-1)
+    start, end = np.maximum(enter, 0.0), np.minimum(leave, 1.0)
+    return start, end, start <= end
+
+
+def body_in_box(context, obj, data, box):
+    """Whether the whole body or curve lies inside the box."""
+    points = data.vertices or [point for edge in data.edges for point in edge]
+    pixels, ahead, _ = screen_points(context, obj, points)
+    return bool(len(points) and ahead.all() and in_box(pixels, box).all())
+
+
+def edges_in_box(context, obj, data, box, touching):
+    """{edge number: [(local point, pixel)]} of the edges inside the box (`touching`: also those crossing it),
+    with a few points of each edge's part in the box for the caller's visibility check."""
+    found = {}
+    for index, edge in enumerate(data.edges, 1):
+        if index in data.seam_edges or len(edge) < 2:
+            continue
+        pixels, ahead, depth = screen_points(context, obj, edge)
+        if not touching and not (ahead.all() and in_box(pixels, box).all()):
+            continue
+        start, end, hit = clip_segments(pixels[:-1], pixels[1:], box)
+        segments = np.flatnonzero(hit & ahead[:-1] & ahead[1:])
+        if not len(segments):
+            continue
+        fractions = (0.5,) if len(segments) >= 4 else (0.125, 0.375, 0.625, 0.875)
+        samples = []
+        for segment in segments[np.linspace(0, len(segments) - 1, min(len(segments), 8)).astype(int)]:
+            for fraction in fractions:
+                along = start[segment] + (end[segment] - start[segment]) * fraction
+                pixel = pixels[segment] + (pixels[segment + 1] - pixels[segment]) * along
+                near, far = (1 - along) / depth[segment], along / depth[segment + 1]
+                samples.append((edge[segment].lerp(edge[segment + 1], float(far / (near + far))), Vector(pixel.tolist())))
+        found[index] = samples
+    return found
+
+
+def clipped_center(corners, box):
+    """The middle of a screen triangle's part inside the box, or None."""
+    polygon = [tuple(corner) for corner in corners]
+    for axis in (0, 1):
+        for limit, sign in ((box[axis], 1), (box[axis + 2], -1)):
+            kept = []
+            for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+                before, after = sign * (a[axis] - limit), sign * (b[axis] - limit)
+                if before >= 0:
+                    kept.append(a)
+                if before * after < 0:
+                    ratio = before / (before - after)
+                    kept.append((a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio))
+            polygon = kept
+            if not polygon:
+                return None
+    return Vector((sum(p[0] for p in polygon) / len(polygon), sum(p[1] for p in polygon) / len(polygon)))
+
+
+def faces_in_box(context, obj, data, box, touching):
+    """{face number: [pixel]} of the faces inside the box (`touching`: also those reaching into it), with
+    pixels over the face's larger triangles for the caller's visibility check."""
+    if not data.triangles:
+        return {}
+    pixels, ahead, _ = screen_points(context, obj, data.vertices)
+    triangles, faces = np.array(data.triangles), np.array(data.faces)
+    corners, front = pixels[triangles], ahead[triangles].all(axis=1)
+    if touching:
+        turned = np.roll(corners, -1, axis=1)
+        hit = clip_segments(corners, turned, box)[2].any(axis=1)
+        # The box lies wholly inside a triangle: its corner is on the same side of all three sides.
+        side, reach = turned - corners, np.array(box[:2]) - corners
+        cross = side[..., 0] * reach[..., 1] - side[..., 1] * reach[..., 0]
+        hit |= (cross > 0).all(axis=1) | (cross < 0).all(axis=1)
+        hit &= front
+        numbers = np.unique(faces[hit])
+    else:
+        hit = front & in_box(corners, box).all(axis=1)
+        numbers = np.setdiff1d(faces, faces[~hit])
+    first, second = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    areas = np.abs(first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0])
+    order = np.flatnonzero(hit)
+    order = order[np.lexsort((-areas[order], faces[order]))]
+    ordered = faces[order]
+    found = {}
+    for number in numbers.tolist():
+        begin, stop = np.searchsorted(ordered, number), np.searchsorted(ordered, number, side="right")
+        centers = (clipped_center(corners[entry].tolist(), box) for entry in order[begin:min(stop, begin + 24)])
+        found[number] = [center for center in centers if center is not None]
+    return found
 
 
 def pick_wire(context, obj, data, cursor, mode):

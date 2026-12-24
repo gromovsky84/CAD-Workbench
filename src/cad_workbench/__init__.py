@@ -13,7 +13,7 @@ import bpy
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty,
                        StringProperty)
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from . import engine_pool
 from .engine_worker import EngineWorker
@@ -40,6 +40,9 @@ HISTORY_VISIBILITY_VERSION = "cad_workbench_history_visibility_v1"
 FROZEN_KEY = "cad_workbench_history_frozen"
 # Set on a step whose sources changed while it (or every step using it) was frozen.
 STALE_KEY = "cad_workbench_history_stale"
+# A step made of placed bodies or curves (Loft, Boolean, Array...) is computed in the world, and its B-rep is kept
+# from this world point (mm): the place its object's origin had when it was computed. Missing: the world's origin.
+ORIGIN_KEY = "cad_workbench_body_origin"
 FACE_ATTRIBUTE = "cad_workbench_face_index"
 FACE_TYPES_KEY = "cad_workbench_surface_types"
 PREVIEW_HINTS_KEY = "cad_workbench_preview_hints"   # meshing of a body whose history was accepted
@@ -63,9 +66,9 @@ PRIMITIVE_ICONS = {
     "CAPSULE": "META_CAPSULE", "TRIANGLE": "MESH_CONE",
 }
 BOOLEANS = (
-    ("FUSE", "Union", "Combine both selected bodies"),
-    ("CUT", "Cut", "Subtract the cutter from the base solid"),
-    ("COMMON", "Intersection", "Keep the common solid volume"),
+    ("FUSE", "Union", "Combine all the selected bodies"),
+    ("CUT", "Cut", "Subtract the other selected bodies from the base (the active body)"),
+    ("COMMON", "Intersection", "Keep what the base (the active body) shares with the other selected bodies"),
 )
 PREVIEW_QUALITIES = (
     ("LOW", "Low", "Coarse viewport tessellation"),
@@ -84,8 +87,6 @@ def resolution_fields(linear, angular):
     fields = {"deflection": linear, "angular_deflection": float(angular)}
     if isinstance(angular, CustomAngle):
         fields["preview_custom"] = True
-    if viewport.smooth_seams_enabled():
-        fields["smooth_seams"] = True   # slow on bodies with many rounds, so only while the display uses it
     return fields
 
 
@@ -166,10 +167,21 @@ def warm_mode(context):
 # ask for the B-rep only, without the viewport mesh, which costs as much as the operation on a heavy body.
 # The viewport meshes the body on demand if it is shown again.
 _brep_only = False
+# The ORIGIN_KEY of the step History recomputes now: its result comes back from the same origin as before.
+_body_origin = None
 
 
 def brep_only_request(request):
+    if _body_origin is not None:
+        request = {**request, "body_origin": _body_origin}
     return {**request, "brep_only": True} if _brep_only else request
+
+
+def with_origin(obj, request):
+    """A request that recomputes the step `obj` (None: a new one), for a result in the object's own space."""
+    if obj is None or ORIGIN_KEY not in obj:
+        return request
+    return {**request, "body_origin": list(obj[ORIGIN_KEY])}
 
 
 def run_engine_many(context, requests, *, mesh_output=False, resolution=None):
@@ -364,7 +376,89 @@ def creation_collection(context, role=None, *, reveal=True):
     return collection
 
 
-def apply_solid(context, name, result, at_cursor=False, *, collection=None):
+def origin_matrix(obj):
+    """From the object's own space to the world its step was computed in (see ORIGIN_KEY)."""
+    if ORIGIN_KEY not in obj:
+        return Matrix.Identity(4)
+    scene = obj.users_scene[0] if obj.users_scene else bpy.context.scene
+    units = millimeters_per_unit(scene)
+    return Matrix.Translation(Vector([value / units for value in obj[ORIGIN_KEY]]))
+
+
+def move_origin(context, obj, brep, middle):
+    """Put the origin of `obj` in the middle of its body, which stays where it is. Returns (B-rep from the new
+    origin, offset in mm), or None when it is there already. `middle` (mm) is the middle of its mesh."""
+    units = millimeters_per_unit(context.scene)
+    moved = run_engine(context, {"action": "CENTER_BODY", "brep": brep, "middle": list(middle), "units": units})
+    offset = moved["offset"]
+    if not any(offset):
+        return None
+    obj.location = obj.matrix_basis @ Vector([value / units for value in offset])
+    obj[ORIGIN_KEY] = [a + b for a, b in zip(obj.get(ORIGIN_KEY, (0.0, 0.0, 0.0)), offset)]
+    context.view_layer.update()
+    return moved["brep"], offset
+
+
+def centered_result(context, obj, result):
+    """A new body's engine result with the object's origin moved to the middle of the body."""
+    if not result.get("vertices"):
+        return result
+    middle = [(min(axis) + max(axis)) / 2 for axis in zip(*result["vertices"])]
+    try:
+        moved = move_origin(context, obj, result["brep"], middle)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"CAD Workbench: the origin of {obj.name} could not be centered: {error}")
+        return result
+    if moved is None:
+        return result
+    brep, (x, y, z) = moved
+
+    def shifted(points):
+        return [(point[0] - x, point[1] - y, point[2] - z) for point in points]
+
+    result = {**result, "brep": brep, "vertices": shifted(result["vertices"]), "points": shifted(result["points"]),
+              "edges": [shifted(edge) for edge in result["edges"]]}
+    if "cylinder" in result:
+        result["cylinder"] = {**result["cylinder"], "base": shifted([result["cylinder"]["base"]])[0]}
+    return result
+
+
+def is_placed_step(obj):
+    """A step computed in the world from placed bodies or curves, not in the space of the body it edits."""
+    return bool(obj.get(BOOLEAN_KEY)) or any(key in obj for key in (
+        surfaces.SURFACE_FEATURE, bridge_surface.KEY, mirror.MIRROR_KEY, arrays.ARRAY_KEY))
+
+
+def can_center_body(obj):
+    """Bodies whose origin can move: a step that edits one body is kept in that body's space."""
+    return (obj.type == "EMPTY" and bool(obj.get(BREP_KEY)) and not obj.get(PRIMITIVE_KEY)
+            and curves.REGION_KEY not in obj and (is_placed_step(obj) or not history_inputs(obj)))
+
+
+def center_body(context, obj):
+    """Move an existing body's origin to its middle; the body and its children keep their place in the world.
+    Bodies a history step is built from must not be passed. Returns True when the origin moved."""
+    model = viewport.geometry(context, obj)
+    if model is None or not model.vertices:
+        return False
+    units = millimeters_per_unit(context.scene)
+    children = [(child, placement(child).copy()) for child in obj.children]
+    moved = move_origin(context, obj, obj[BREP_KEY], [(low + high) / 2 * units for low, high in model.bounds])
+    if moved is None:
+        return False
+    obj[BREP_KEY] = moved[0]
+    for child, matrix in children:
+        child.matrix_world = matrix
+    return True
+
+
+def left_origin(result):
+    """Whether a recomputed body lies wholly to one side of its origin: its sources were moved away."""
+    return bool(result.get("vertices")) and any(
+        min(axis) > 1e-3 or max(axis) < -1e-3 for axis in zip(*result["vertices"]))
+
+
+def apply_solid(context, name, result, at_cursor=False, *, collection=None, center=False):
     obj = bpy.data.objects.new(name, None)
     obj.empty_display_size = 0.001
     (collection if collection is not None else creation_collection(context, "OPERATION")).objects.link(obj)
@@ -375,6 +469,8 @@ def apply_solid(context, name, result, at_cursor=False, *, collection=None):
             selected.select_set(False)
         obj.select_set(True)
         context.view_layer.objects.active = obj
+    if center:
+        result = centered_result(context, obj, result)
     store_geometry(obj, result)
     viewport.remember(context, obj, result)
     return obj
@@ -430,10 +526,15 @@ def operands(obj):
     return obj.cad_workbench_operand_a, obj.cad_workbench_operand_b
 
 
-def boolean_request(context, kind, first, second, pending=None, *, cut_phase=0.0, check_cut_overlap=False):
+def boolean_operands(obj):
+    """All the bodies of a Boolean step: the base, the second body, then any further ones."""
+    return *operands(obj), *sketch_ops.region_sources(obj)
+
+
+def boolean_request(context, kind, *bodies, pending=None, cut_phase=0.0, check_cut_overlap=False):
     pending = pending or {}
     shapes = []
-    for obj in (first, second):
+    for obj in bodies:
         item = solid_payload(context, obj, pending.get(obj, {}).get("brep"))
         if kind == "CUT" and obj.get(PRIMITIVE_KEY) == "CYLINDER":
             item["cylinder"] = True
@@ -444,8 +545,8 @@ def boolean_request(context, kind, first, second, pending=None, *, cut_phase=0.0
     }
 
 
-def build_boolean(context, kind, first, second, pending=None, *, cut_phase=0.0):
-    return run_engine(context, boolean_request(context, kind, first, second, pending, cut_phase=cut_phase))
+def build_boolean(context, kind, *bodies, pending=None, cut_phase=0.0):
+    return run_engine(context, boolean_request(context, kind, *bodies, pending=pending, cut_phase=cut_phase))
 
 
 def remap_step(context, source, settings, pending, shift):
@@ -519,7 +620,7 @@ def history_inputs(obj):
     if arrays.ARRAY_KEY in obj:
         return operands(obj) if obj.cad_workbench_operand_b else (obj.cad_workbench_operand_a,)
     if obj.get(BOOLEAN_KEY):
-        return operands(obj)
+        return boolean_operands(obj)
     return ()
 
 
@@ -550,7 +651,7 @@ def upgrade_history_visibility(context):
                  face_tools.REMOVE_FACE_KEY, surface_edit.KEY)
     for feature in list(scene.objects):
         if feature.get(BOOLEAN_KEY) or curve_cut.CURVE_CUT_KEY in feature:
-            consumed = operands(feature)
+            consumed = history_inputs(feature)
         elif any(key in feature for key in classical):
             consumed = (feature.cad_workbench_operand_a,)
         elif curves.FACE_EXTRUSION_KEY in feature:
@@ -659,7 +760,8 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
             stale.add(obj)
             needed = False
         if needed or obj in force:
-            global _brep_only
+            global _brep_only, _body_origin
+            _body_origin = list(obj[ORIGIN_KEY]) if ORIGIN_KEY in obj else None
             _brep_only = obj.type == "EMPTY" and not obj.visible_get(view_layer=context.view_layer)
             try:
                 if curves.FACE_EXTRUSION_KEY in obj:
@@ -678,7 +780,7 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                     source = inputs[0]
                     pending[obj] = curves.build_extrusion(
                         context, source, obj[curves.EXTRUSION_KEY], changed_profiles.get(source),
-                        axis=obj.get(curves.EXTRUSION_AXIS_KEY, "PROFILE"),
+                        axis=obj.get(curves.EXTRUSION_AXIS_KEY, "PROFILE"), **curves.extrusion_sides(obj),
                     )
                 elif revolve.REVOLVE_KEY in obj:
                     pending[obj] = revolve.build_revolve(context, obj, changed_profiles)
@@ -793,7 +895,7 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 raise ValueError(f"{obj.name}: {error}") from error
             finally:
-                _brep_only = False
+                _brep_only, _body_origin = False, None
         visiting.remove(obj)
         resolved.add(obj)
 
@@ -858,6 +960,15 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
             viewport.remember(context, obj, result)
     for obj, (key, settings) in updated_settings.items():
         obj[key] = json.dumps(settings) if isinstance(settings, dict) else settings
+    for obj, result in pending.items():
+        # Sources moved far off leave the origin behind (a Loft's curves, a Live Mirror's original). A body other
+        # steps are built from keeps it: their settings are in its space.
+        if (ORIGIN_KEY in obj and not consumers.get(obj) and not result.get("empty") and left_origin(result)
+                and obj.visible_get(view_layer=context.view_layer)):
+            try:
+                center_body(context, obj)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"CAD Workbench: the origin of {obj.name} could not be centered: {error}")
     return len(pending)
 
 
@@ -1228,23 +1339,28 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
 
     kind: EnumProperty(name="Operation", items=BOOLEANS)
     swap: BoolProperty(name="Swap Bodies", description="Reverse the operand order", options={"SKIP_SAVE"})
+    base: IntProperty(name="Base Body", default=1, min=1, options={"SKIP_SAVE"},
+                      description="Which of the selected bodies is the base; 1 is the active body")
 
     @classmethod
     def poll(cls, context):
         return (
             context.mode == "OBJECT"
-            and len(context.selected_objects) == 2
-            and len(boolean_bodies(context)) == 2
+            and len(context.selected_objects) >= 2
+            and len(boolean_bodies(context)) == len(context.selected_objects)
             and context.active_object in context.selected_objects
         )
 
     def ordered_bodies(self, context):
         bodies = boolean_bodies(context)
         active = context.active_object
-        if len(bodies) != 2 or active not in bodies:
+        if len(bodies) < 2 or active not in bodies:
             return ()
-        other = next(obj for obj in bodies if obj != active)
-        return (other, active) if self.swap else (active, other)
+        bodies = [active, *(obj for obj in bodies if obj != active)]
+        if len(bodies) == 2:
+            return tuple(reversed(bodies)) if self.swap else tuple(bodies)
+        base = bodies.pop((self.base - 1) % len(bodies))
+        return base, *bodies
 
     def invoke(self, context, event):
         bodies = self.ordered_bodies(context)
@@ -1257,6 +1373,9 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
     def check(self, context):
         if preview := getattr(self, "preview", None):
             bodies = self.ordered_bodies(context)
+            # Live mirrors follow the base of a Cut or Intersection, and every body of a Union.
+            preview.continues = (frozenset(body.session_uid for body in bodies[:1])
+                                 if self.kind in {"CUT", "COMMON"} else None)
             preview.queue(boolean_request(context, self.kind, *bodies, check_cut_overlap=True) if bodies else None)
         return True
 
@@ -1268,10 +1387,22 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
         self.layout.prop(self, "kind", expand=True)
         bodies = self.ordered_bodies(context)
         if bodies:
-            roles = ("Base", "Cutter") if self.kind == "CUT" else ("Body A", "Body B")
-            for role, body in zip(roles, bodies):
+            several = len(bodies) > 2
+            if self.kind == "CUT":
+                roles = ["Base", *["Cutter"] * (len(bodies) - 1)]
+            elif several:
+                roles = ["Base" if self.kind == "COMMON" else "Body", *["Body"] * (len(bodies) - 1)]
+            else:
+                roles = ["Body A", "Body B"]
+            shown = len(bodies) if len(bodies) <= 6 else 5
+            for role, body in zip(roles, bodies[:shown]):
                 viewport_dialog.note(self.layout, body.name, icon="OBJECT_DATA", role=role)
-            self.layout.prop(self, "swap", toggle=True, icon="ARROW_LEFTRIGHT")
+            if shown < len(bodies):
+                viewport_dialog.note(self.layout, f"{len(bodies) - shown} more bodies", icon="OBJECT_DATA")
+            if not several:
+                self.layout.prop(self, "swap", toggle=True, icon="ARROW_LEFTRIGHT")
+            elif self.kind != "FUSE":
+                self.layout.prop(self, "base")
         if (preview := getattr(self, "preview", None)) and preview.error:
             self.layout.label(text=preview.error, icon="ERROR")
 
@@ -1279,14 +1410,16 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
         try:
             bodies = self.ordered_bodies(context)
             if not bodies:
-                raise ValueError("Select two CAD bodies to run the Boolean operation.")
+                raise ValueError("Select two or more CAD bodies to run the Boolean operation.")
             request = boolean_request(context, self.kind, *bodies, check_cut_overlap=True)
             preview = getattr(self, "preview", None)
             result = (preview.take(request, wait=True) if preview is not None else None) or run_engine(context, request)
             label = next(label for key, label, _ in BOOLEANS if key == self.kind)
-            obj = apply_solid(context, f"CAD {label}", result)
+            obj = apply_solid(context, f"CAD {label}", result, center=True)
             obj[BOOLEAN_KEY] = self.kind
-            obj.cad_workbench_operand_a, obj.cad_workbench_operand_b = bodies
+            obj.cad_workbench_operand_a, obj.cad_workbench_operand_b = bodies[:2]
+            for body in bodies[2:]:
+                obj.cad_workbench_region_sources.add().curve = body
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -1313,7 +1446,7 @@ class CADWORKBENCH_OT_import(bpy.types.Operator, ImportHelper):
         source = Path(self.filepath)
         try:
             result = run_engine(context, {"action": "IMPORT"}, source=source)
-            apply_solid(context, source.stem, result)
+            apply_solid(context, source.stem, result, center=True)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -1384,7 +1517,6 @@ class CADWORKBENCH_PT_tools(bpy.types.Panel):
                 custom.prop(context.scene, "cad_workbench_custom_angle", text="Small Rounds (Angle)")
                 custom.prop(context.scene, "cad_workbench_custom_chord", text="Large Rounds (Chord, mm)")
             settings.prop(context.scene, "cad_workbench_show_mesh", icon="MESH_DATA")
-            settings.prop(context.scene, "cad_workbench_smooth_seams", icon="SHADING_RENDERED")
             panels = settings.row(align=True)
             panels.prop(context.scene, "cad_workbench_panel_opacity", text="Panel Opacity", slider=True)
             panels.prop(context.scene, "cad_workbench_panel_scale", text="Scale")
@@ -1463,7 +1595,8 @@ def history_object(context):
         seen.add(obj)
         if obj == anchor or obj.cad_workbench_sketch_group == anchor:
             return True
-        sources = sketch_ops.region_sources(obj) if curves.REGION_KEY in obj else operands(obj)
+        sources = (sketch_ops.region_sources(obj) if curves.REGION_KEY in obj
+                   else boolean_operands(obj) if obj.get(BOOLEAN_KEY) else operands(obj))
         return any(belongs_to_sketch(source, anchor, seen) for source in sources)
 
     candidates = [obj for obj in context.view_layer.objects if obj.get(BREP_KEY) and obj.visible_get()]
@@ -1582,7 +1715,7 @@ def draw_history(layout, context, obj, seen, depth=0):
     elif obj.get(BOOLEAN_KEY):
         label = next(label for kind, label, _ in BOOLEANS if kind == obj[BOOLEAN_KEY])
         choose(context, row, obj, label, "MOD_BOOLEAN")
-        for source in operands(obj):
+        for source in boolean_operands(obj):
             draw_history(layout, context, source, seen, depth + 1)
     else:
         row.label(text=obj.name, icon="OBJECT_DATA")
@@ -1616,6 +1749,7 @@ from . import cad_feedback, cad_ui, curve_cut, direct_features, face_tools, mirr
 from . import primitive_draw, cad_move, surface_edit, history_ui, operation_preview, snap_state
 from . import offset_tools, revolve, spiral
 from . import move_topology
+from . import cursor_snap
 from . import bridge, bridge_surface
 from . import diagnostics
 
@@ -1704,6 +1838,7 @@ def register():
     sketch_extrusion.register()
     cad_ui.register()
     cad_feedback.register()
+    cursor_snap.register()
     bpy.types.VIEW3D_HT_header.prepend(draw_cad_button)
 
 
@@ -1712,6 +1847,7 @@ def unregister():
     viewport_dialog.clear()
     primitive_draw.clear_sessions()
     bpy.types.VIEW3D_HT_header.remove(draw_cad_button)
+    cursor_snap.unregister()
     cad_feedback.unregister()
     cad_ui.unregister()
     sketch_extrusion.unregister()

@@ -5,7 +5,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from itertools import pairwise
 import json
-from math import atan2, comb, copysign, cos, isfinite, pi, sin, tan, tau
+from math import atan2, comb, copysign, cos, degrees, isfinite, pi, radians, sin, tan, tau
 import subprocess
 from uuid import uuid4
 
@@ -15,7 +15,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
-from . import (apply_solid, creation_collection, hide_history_source, millimeters_per_unit, placement, rebuild_history,
+from . import (BREP_KEY, apply_solid, creation_collection, hide_history_source, millimeters_per_unit, placement, rebuild_history,
                run_engine, show_history_source)
 from . import sketch_input, viewport_dialog
 
@@ -28,6 +28,8 @@ TRIM_REMOVED_KEY = "cad_workbench_trim_removed"
 JOIN_SOURCE_KEY = "cad_workbench_join_source"
 EXTRUSION_KEY = "cad_workbench_extrusion_mm"
 EXTRUSION_AXIS_KEY = "cad_workbench_extrusion_axis"
+EXTRUSION_SYMMETRIC_KEY = "cad_workbench_extrusion_symmetric"   # the second side mirrors Distance
+EXTRUSION_BACK_KEY = "cad_workbench_extrusion_back_mm"          # length of the second side when it does not
 REGION_KEY = "cad_workbench_region"
 FACE_EXTRUSION_KEY = "cad_workbench_region_extrusion_face"
 PROFILE_KINDS = (
@@ -37,6 +39,10 @@ PROFILE_KINDS = (
     ("RECT", "Rectangle", "Place opposite corners of a rectangle"),
     ("ARC", "Arc", "Place the two endpoints, then pull the bend"),
 )
+ARC_MODES = (
+    ("BEND", "3 Points", "Place the two endpoints, then pull the bend"),
+    ("CENTER", "Center", "Place the center and the start, then lead the arc round the circle to its end"),
+)
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 _sketch_display = None
 _input_display = None   # typed length/angle fields next to the point being placed
@@ -45,6 +51,7 @@ _point_move_preview = []
 _point_scale_previews = {}
 _point_axes = {}
 _spline_drafts = {}
+_fixed_wires = {}   # wires that are no plain sketch curve, by object: not asked about again
 SPLINE_TYPES = (
     ("FIT", "Fit Points", "Pass through the placed points"),
     ("CONTROL", "Control Points", "Use the placed points as the poles of a B-spline"),
@@ -112,7 +119,40 @@ def profile_payload(context, obj, radius=None):
     return {"kind": spline.type, "closed": spline.use_cyclic_u, "segments": segments}
 
 
-def extrusion_request(context, source, distance, radius=None, *, axis="PROFILE"):
+def back_length(distance, symmetric=False, back=0.0):
+    """How far an extrusion goes the other way from its profile (mm)."""
+    return abs(distance) if symmetric else max(0.0, back)
+
+
+def extrusion_sides(obj):
+    """An extrusion step's second side, as build/request keyword arguments."""
+    return {"symmetric": bool(obj.get(EXTRUSION_SYMMETRIC_KEY)), "back": float(obj.get(EXTRUSION_BACK_KEY, 0.0))}
+
+
+def store_sides(obj, symmetric=False, back=0.0):
+    for key, value in ((EXTRUSION_SYMMETRIC_KEY, bool(symmetric)), (EXTRUSION_BACK_KEY, float(back))):
+        if value:
+            obj[key] = value
+        elif key in obj:
+            del obj[key]
+
+
+def symmetric_property(**options):
+    return BoolProperty(name="Symmetric", description="Extrude the same distance to both sides of the profile", **options)
+
+
+def back_property(**options):
+    return FloatProperty(name="Second Side (mm)", min=0, precision=3,
+                         description="How far the extrusion also goes the opposite way", **options)
+
+
+def draw_sides(layout, data):
+    layout.prop(data, "symmetric")
+    if not data.symmetric:
+        layout.prop(data, "back")
+
+
+def extrusion_request(context, source, distance, radius=None, *, axis="PROFILE", symmetric=False, back=0.0):
     profile = profile_payload(context, source, radius)
     direction = (0, 0, 1)
     if axis in WORLD_AXES:
@@ -120,16 +160,19 @@ def extrusion_request(context, source, distance, radius=None, *, axis="PROFILE")
             direction = placement(source).to_3x3().inverted() @ WORLD_AXES[axis]
         except ValueError as error:
             raise ValueError("The source curve must have nonzero scale along its axes.") from error
-    return {
+    request = {
         "action": "EXTRUDE",
         "profile": profile,
         "distance": distance,
         "direction": list(direction),
     }
+    if (length := back_length(distance, symmetric, back)) > 0:
+        request["back"] = length
+    return request
 
 
-def build_extrusion(context, source, distance, radius=None, *, axis="PROFILE"):
-    return run_engine(context, extrusion_request(context, source, distance, radius, axis=axis))
+def build_extrusion(context, source, distance, radius=None, *, axis="PROFILE", **sides):
+    return run_engine(context, extrusion_request(context, source, distance, radius, axis=axis, **sides))
 
 
 def bevel_corner_points(before, corner, after, kind, size):
@@ -268,6 +311,123 @@ def tangent_arc(start, end, tangent):
     sweep = atan2(reach.dot(direction), reach.dot(radial.normalized())) % tau
     middle = center + radial * cos(sweep / 2) + direction * (radial.length * sin(sweep / 2))
     return [list(start), list(middle), list(end)]
+
+
+def center_arc_frame(center, start, point, normal=None):
+    """Axes of the circle about `center` through `start`: the unit radius to the start, the direction a positive
+    sweep leaves it in, and the normal. The plane goes through `point` too; `normal` keeps the side it had."""
+    radial = (start - center).normalized()
+    across = radial.cross(point - center)
+    if across.length > 1e-3 * max((point - center).length, 1e-9):
+        found = across.normalized()
+        reference = normal
+        if reference is None:
+            axis = max(range(3), key=lambda index: abs(found[index]))
+            reference = Vector([float(index == axis) for index in range(3)])
+        normal = -found if found.dot(reference) < 0 else found
+    elif normal is None:
+        up = Vector((0, 0, 1))
+        normal = up - radial * up.dot(radial)
+        normal = normal.normalized() if normal.length > 1e-3 else radial.orthogonal().normalized()
+    return radial, normal.cross(radial).normalized(), normal
+
+
+def follow_sweep(angle, sweep, near_center):
+    """The arc angle after the cursor moved to `angle` from the start: it grows past a half turn as the cursor goes
+    round, and starts again from the short side when the cursor passes over the center."""
+    if sweep is None or near_center:
+        return angle
+    sweep += (angle - sweep + pi) % tau - pi
+    return sweep - copysign(tau, sweep) if abs(sweep) >= tau else sweep
+
+
+def outward_direction(points, *, rounded=False):
+    """The direction a path leaves its first point in when it is carried on past that point. `rounded` reads
+    the first three points as a piece of an arc (exact for arcs, close for sampled splines)."""
+    first = points[0]
+    if rounded and len(points) >= 3 and (frame := arc_frame(points[:3])) is not None:
+        center, normal = frame
+        return -normal.normalized().cross(first - center).normalized()
+    return next(((first - point).normalized() for point in points[1:] if (first - point).length > 1e-6), None)
+
+
+def path_directions(paths, position, to_plane, scale, *, spatial):
+    """Outward directions, in sketch-plane axes, of the paths (lists of points and whether they are rounded)
+    that have an end at `position` (mm in the sketch plane)."""
+    position = Vector(position)
+    # Blender matrices are single precision: far from the origin a shared corner differs by more than a micron.
+    tolerance = max(0.001, position.length * 2e-6, to_plane.translation.length * scale * 2e-6)
+    found = []
+    for path, rounded in paths:
+        for points in (path, path[::-1]):
+            if ((to_plane @ points[0]) * scale - position).length > tolerance:
+                continue
+            near = [(to_plane @ point) * scale for point in (points[:3] if rounded else points)]
+            direction = outward_direction(near, rounded=rounded)
+            if direction is None:
+                continue
+            if not spatial:
+                if abs(direction.z) > 0.001:
+                    continue
+                direction = Vector((direction.x, direction.y, 0)).normalized()
+            if all((direction - other).length > 1e-4 for other in found):
+                found.append(direction)
+    return found
+
+
+def object_tangents(context, obj, model, position, plane, *, spatial):
+    """The directions in which the edges of a curve or body that end at `position` would carry on."""
+    scale = millimeters_per_unit(context.scene)
+    paths = []
+    if SKETCH_KEY in obj and TRIMMED_KEY not in obj:
+        profile = profile_payload(context, obj)
+        if profile["kind"] == "BSPLINE":
+            segments = [] if profile["closed"] else [profile["poles"]]
+        else:
+            segments = profile["segments"]
+        paths = [([Vector(point) / scale for point in segment], len(segment) == 3 and profile["kind"] != "BSPLINE")
+                 for segment in segments]
+    elif model is not None:
+        paths = [([Vector(point) for point in edge], True) for index, edge in enumerate(model.edges, 1)
+                 if len(edge) >= 2 and index not in model.seam_edges]
+    return path_directions(paths, position, plane.inverted_safe() @ obj.matrix_world, scale, spatial=spatial)
+
+
+def tangents_at(context, position, plane, *, spatial):
+    """Every direction an arc may leave `position` in to run on smoothly from a curve that ends or turns a
+    corner there (closed curves included). Edges of bodies count only where no curve does."""
+    from . import snapping
+
+    curves, bodies = [], []
+    for obj, _, _, _, model in snapping.candidates(context, set(), ()):
+        if model is None:
+            continue
+        found = curves if is_profile(obj) else bodies
+        for direction in object_tangents(context, obj, model, position, plane, spatial=spatial):
+            if all((direction - other).length > 1e-4 for other in found):
+                found.append(direction)
+    return curves or bodies
+
+
+def best_arc_tangent(start, end, leaving, arriving):
+    """The direction an arc from `start` to `end` leaves in: smooth at the start, and at the end too when one of
+    the choices allows it; otherwise the shortest arc. With nothing to follow at the start it is smooth at the
+    end. `leaving` and `arriving` are the outward directions of the curves at the two points."""
+    chord = Vector(end) - Vector(start)
+    if chord.length <= 0.001:
+        return None
+    axis = chord.normalized()
+
+    def mirrored(direction):
+        # The tangents at the two ends of an arc make the same angle with its chord.
+        return axis * (2 * axis.dot(direction)) - direction
+
+    choices = [direction for direction in leaving or [mirrored(-other) for other in arriving]
+               if chord.cross(direction).length > 0.001]
+    if not choices:
+        return None
+    return min(choices, key=lambda direction: (
+        not any((mirrored(direction) + other).length < 1e-3 for other in arriving), -axis.dot(direction)))
 
 
 def curve_endpoint_direction(link, plane, *, spatial):
@@ -441,6 +601,64 @@ def link_endpoints(obj, connections, *, all_points=False):
     obj[SKETCH_KEY] = json.dumps(sketch)
 
 
+def make_points_editable(context, obj, apart=()):
+    """Give a trimmed, joined or copied curve its editable points back when it is exactly a polyline, an arc or a
+    single spline: its shape and place stay the same. False when it is not (or its points are editable already).
+    Ends that meet other curves of the sketch move with them, except those `apart` (pieces of one cut)."""
+    from . import bridge, sketch_ops, viewport
+
+    if (obj is None or obj.type != "EMPTY" or TRIMMED_KEY not in obj or obj.get(TRIM_REMOVED_KEY)
+            or bridge.KEY in obj):   # a bridge curve follows the curves it connects
+        return False
+    wire = obj[TRIMMED_KEY]
+    if _fixed_wires.get(obj.session_uid) == wire:
+        return False
+    before = {key: obj[key] for key in REBUILD_KEYS if key in obj}
+    try:
+        result = run_engine(context, {"action": "WIRE_SKETCH", "profile": json.loads(wire)})
+        sketch = result["sketch"]
+        # Fewer edges than before would renumber the faces and edges of the steps built from this curve.
+        if sketch is None or (result.get("merged") and any(
+                obj in (other.cad_workbench_operand_a, other.cad_workbench_operand_b)
+                or obj in sketch_ops.region_sources(other) for other in context.scene.objects)):
+            _fixed_wires[obj.session_uid] = wire
+            return False
+        for key in before:
+            del obj[key]
+        obj[SKETCH_KEY] = json.dumps(sketch)
+        link_endpoints(obj, coincident_ends(context, obj, sketch, apart))
+        model = wire_preview(context, obj)
+    except ERRORS:
+        for key in REBUILD_KEYS:
+            if key in obj:
+                del obj[key]
+        for key, value in before.items():
+            obj[key] = value
+        _fixed_wires[obj.session_uid] = wire
+        return False
+    viewport.remember(context, obj, model, viewport_stamp(obj))
+    return True
+
+
+def coincident_ends(context, obj, sketch, apart=()):
+    """For `link_endpoints`: the ends of other curves of the same sketch that meet the ends of this open one, so
+    a contour stays closed when its corner is moved."""
+    links = [None] * len(sketch["points"])
+    group = obj.cad_workbench_sketch_group
+    if sketch["closed"] or group is None:
+        return links
+    scale = millimeters_per_unit(context.scene)
+    for index in (0, len(links) - 1):
+        world = obj.matrix_world @ (Vector(sketch["points"][index]) / scale)
+        for peer in context.scene.objects:
+            if (peer != obj and peer not in apart and is_profile(peer) and not peer.get(JOIN_SOURCE_KEY)
+                    and peer.cad_workbench_sketch_group == group
+                    and (link := snapped_endpoint(context, peer, world, "Vertex")) is not None):
+                links[index] = link
+                break
+    return links
+
+
 def snapped_endpoint(context, obj, world, label):
     if label != "Vertex" or obj is None or SKETCH_KEY not in obj or TRIMMED_KEY in obj:
         return None
@@ -558,6 +776,12 @@ def commit_point_move(context, obj, points, index, links):
     for peer, indices in links.items():
         local = point_in_frame(points[index], obj.matrix_world, peer.matrix_world, scale)
         definition = json.loads(peer[SKETCH_KEY])
+        # Float32 placements lift the point a few 1e-5 mm off a flat curve's plane: the tilted arc then left the
+        # contour without a fill.
+        reach = max(map(abs, (*obj.matrix_world.translation, *peer.matrix_world.translation))) * scale
+        if (abs(local[2]) < max(0.0001, reach * 2e-6)
+                and all(abs(point[2]) < 1e-9 for point in definition["points"])):
+            local[2] = 0.0
         for linked_index in indices:
             definition["points"][linked_index] = local[:]
         updates[peer] = SKETCH_KEY, json.dumps(definition)
@@ -871,6 +1095,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
     closed: BoolProperty(name="Closed Profile", default=True)
     single: BoolProperty(default=False, options={"HIDDEN"})
     tangent: BoolProperty(name="Tangent Arc", options={"SKIP_SAVE"})
+    arc_mode: EnumProperty(name="Arc", items=ARC_MODES, options={"SKIP_SAVE"})
     spline_type: EnumProperty(name="Type", items=SPLINE_TYPES, options={"SKIP_SAVE"})
     tangent_snap: BoolProperty(name="Tangent (T)", default=True, options={"SKIP_SAVE"},
                                description="Start and end the spline along the curves it snaps to")
@@ -909,9 +1134,19 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             # Spline settings stay at hand while drawing; clicks off the panel keep placing points.
             self.viewport_panel = viewport_dialog.DialogPanel(context, self, "Spline", passive=True,
                                                               draw_method="draw_drawing")
+        elif self.kind == "ARC" and not self.tangent and getattr(self, "viewport_panel", None) is None:
+            self.viewport_panel = viewport_dialog.DialogPanel(context, self, "Arc", passive=True,
+                                                              draw_method="draw_drawing")
         return {"RUNNING_MODAL"}
 
+    @property
+    def centered(self):
+        return self.kind == "ARC" and self.arc_mode == "CENTER" and not self.tangent_enabled
+
     def draw_drawing(self, context):
+        if self.kind == "ARC":
+            self.layout.row(align=True).prop(self, "arc_mode", expand=True)
+            return
         self.layout.row(align=True).prop(self, "spline_type", expand=True)
         self.layout.prop(self, "tangent_snap")
 
@@ -921,6 +1156,16 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             if self.points:
                 sketch_display(context, self.ordered_points(self.points), self.kind, self.plane,
                                tangent=self.start_tangent(), spline_type=self.spline_type)
+        elif self.kind == "ARC" and getattr(self, "points", None) is not None:
+            # The other mode reads the points differently: only the first one stays.
+            del self.points[1:], self.connections[1:]
+            self.tangent_enabled = self.tangent = False
+            self.arc_sweep = self.arc_track = self.arc_normal = self.axis_lock = self.guide = None
+            self.typed.configure(self.input_fields())
+            self.typed.reset()
+            self.show_input(context, None)
+            self.arc_prompt(context)
+            sketch_display(context, self.points, self.kind, self.plane)
         return True
 
     def close_drawing_panel(self, context):
@@ -932,6 +1177,9 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
 
         self.points = []
         self.connections = []
+        self.tangent_cache = {}
+        # Center arc: its signed angle from the start, the one the cursor went round, and its plane's normal.
+        self.arc_sweep = self.arc_track = self.arc_normal = None
         self.finish_on_release = None
         self.axis_lock = None
         self.tangent_enabled = (self.kind == "BEZIER" and self.tangent_snap) or (self.kind == "ARC" and self.tangent)
@@ -985,10 +1233,16 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         if self.tangent_enabled and (not self.points or self.start_tangent() is not None):
             step = "Pick the far endpoint" if self.points else "Start at a curve end (or anywhere for a 3-point arc)"
             label = "Tangent Arc"
+        elif self.tangent_enabled and len(self.points) == 1:
+            step, label = "Pick the second endpoint (on a curve end the arc is tangent there)", "Tangent Arc"
+        elif self.centered:
+            step = ("Pick the center", "Pick the start: it sets the radius",
+                    "Lead the arc round to its end and click · F takes the other side")[len(self.points)]
+            label = "Center Arc"
         else:
             step = ("Pick the first endpoint", "Pick the second endpoint", "Pull the bend and click")[len(self.points)]
             label = "Arc"
-        toggle = " · T switches arc mode" if len(self.points) <= 1 else ""
+        toggle = " · T switches arc mode" if len(self.points) <= 1 and not self.centered else ""
         context.area.header_text_set(f"{label} · {step}{toggle} · {self.typing_prompt()} · Alt places freely · Esc cancels")
 
     def typing_prompt(self):
@@ -1009,6 +1263,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return "Width", "Height"
         if self.kind == "CIRCLE":
             return ("Radius",)
+        if self.centered:
+            return ("Angle",) if count == 2 else ("Radius",) if self.spatial else ("Radius", "Angle")
         if self.kind == "ARC" and count == 2 and self.start_tangent() is None:
             return ("Radius",)
         return ("Length",) if self.spatial else ("Length", "Angle")
@@ -1019,7 +1275,11 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return sketch_input.rectangle_corner(self.points[0], point, values.get("Width"), values.get("Height"))
         if self.kind == "CIRCLE":
             return sketch_input.circle_rim(self.points[0], point, values.get("Radius"))
-        if "Radius" in values:
+        if self.centered:
+            if len(self.points) == 2:
+                return point   # the typed angle is applied by lead_arc
+            values["Length"] = values.get("Radius")
+        elif "Radius" in values:
             return sketch_input.arc_bend(self.points[0], self.points[1], point, values["Radius"])
         point = sketch_input.line_point(self.points[-1], point, values.get("Length"), values.get("Angle"))
         if not self.spatial:
@@ -1034,7 +1294,10 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return
         base = self.points[0] if self.kind in {"RECT", "CIRCLE"} else self.points[-1]
         live = sketch_input.live_values(names, base, point)
-        if names == ["Radius"] and self.kind == "ARC":
+        if self.centered:
+            if len(self.points) == 2:
+                live = {"Angle": degrees(abs(self.arc_sweep or 0))}
+        elif names == ["Radius"] and self.kind == "ARC":
             radius = sketch_input.arc_radius(self.points[0], self.points[1], point)
             live = {} if radius is None else {"Radius": radius}
         world = self.plane @ (Vector(point) / millimeters_per_unit(context.scene))
@@ -1100,7 +1363,41 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
 
     def ordered_points(self, points):
         # Stored arcs and the geometry engine use start, point on arc, end.
+        if self.centered and len(points) == 3:
+            center, start, end = (Vector(point) for point in points)
+            radial, along, _ = center_arc_frame(center, start, end, self.arc_normal)
+            half = (self.arc_sweep or 0) / 2
+            return [points[1], list(center + (start - center).length * (radial * cos(half) + along * sin(half))), points[2]]
         return [points[0], points[2], points[1]] if self.kind == "ARC" and len(points) == 3 else points
+
+    def ordered_connections(self):
+        if self.centered and len(self.connections) == 3:
+            return [self.connections[1], None, self.connections[2]]   # nothing is joined to the center
+        return self.ordered_points(self.connections)
+
+    def lead_arc(self, point, typed=None, *, flip=False):
+        """Take a Center arc round its circle to the cursor (or to the typed angle on the side it is on). Returns the
+        end on the circle and whether `point` was on it already."""
+        center, start, point = Vector(self.points[0]), Vector(self.points[1]), Vector(point)
+        radius = (start - center).length
+        offset = point - center
+        if self.spatial:
+            radial, along, self.arc_normal = center_arc_frame(center, start, point, self.arc_normal)
+        else:
+            self.arc_normal = Vector((0, 0, 1))
+            radial = (start - center).normalized()
+            along = self.arc_normal.cross(radial)
+        if offset.length > 1e-6:
+            angle = atan2(offset.dot(along), offset.dot(radial))
+            self.arc_track = follow_sweep(angle, self.arc_track, offset.length < .3 * radius)
+        if flip and self.arc_track:
+            self.arc_track -= copysign(tau, self.arc_track)
+        self.arc_sweep = sweep = self.arc_track or 0.0
+        if typed is not None:
+            self.arc_sweep = sweep = copysign(radians(abs(typed)) % tau, sweep)
+        elif abs(offset.length - radius) <= max(0.001, radius * 2e-6):
+            return list(point), True
+        return list(center + radius * (radial * cos(sweep) + along * sin(sweep))), False
 
     def reset_face_start(self, context):
         self.shape_host = None
@@ -1122,7 +1419,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 and all(abs(point[2]) <= 0.001 for point in self.points))
 
     def start_on_geometry(self, context, event, active, *, exact):
-        from . import sketch_editor, snapping
+        from . import BREP_KEY, sketch_editor, snapping, viewport
 
         anchor = self.start_anchor
         if ((anchor is None and not self.free_shape) or self.points or event.alt
@@ -1148,7 +1445,9 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         plane.translation = position
         origin = [0.0, 0.0, 0.0]
         link = snapped_endpoint(context, source, position, label)
-        if self.kind == "ARC" and self.tangent_enabled and curve_endpoint_direction(link, plane, spatial=self.spatial) is None:
+        if self.kind == "ARC" and self.tangent_enabled and (source is None or not object_tangents(
+                context, source, viewport.geometry(context, source) if is_profile(source) or source.get(BREP_KEY) else None,
+                origin, plane, spatial=self.spatial)):
             return False
         if exact:
             self.shape_host = host
@@ -1187,7 +1486,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                                        accept=on_floor if floor_hits else None)
             if hit is not None and floor_hits and not on_floor(hit[0]):
                 hit = None
-            if self.spatial and self.points:
+            if self.spatial and self.points and not (self.centered and len(self.points) == 2):
                 base = Vector(self.points[-1])
                 if self.kind == "ARC" and len(self.points) == 2:
                     base = base.lerp(Vector(self.points[0]), 0.5)
@@ -1275,16 +1574,15 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             self.reset_face_start(context)
             clear_sketch(context)
             return {"CANCELLED"}
-        can_toggle = self.kind == "BEZIER" or (self.kind == "ARC" and len(self.points) <= 1)
+        can_toggle = self.kind == "BEZIER" or (self.kind == "ARC" and len(self.points) <= 1 and not self.centered)
         toggle = can_toggle and event.type == "T" and event.value == "PRESS" and not event.is_repeat
         if toggle:
             self.tangent_enabled = self.tangent_snap = not self.tangent_enabled
             if self.kind == "ARC":
-                if self.tangent_enabled and self.points and self.start_tangent() is None:
-                    self.tangent_enabled = False
-                    self.report({"INFO"}, "Go back to the first point and snap it to a curve endpoint for Tangent Arc.")
                 self.tangent = self.tangent_enabled
                 self.arc_prompt(context)
+        flip = (self.centered and len(self.points) == 2 and event.type == "F" and event.value == "PRESS"
+                and not (event.is_repeat or typed_event))
         tangent = self.start_tangent()
         fixed_count = 2 if self.single or (self.kind == "ARC" and tangent is not None) else {
             "RECT": 2, "CIRCLE": 2, "ARC": 3,
@@ -1318,7 +1616,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             if self.points:
                 self.points.pop()
                 self.connections.pop()
-                self.axis_lock = None
+                self.axis_lock = self.arc_sweep = self.arc_track = self.arc_normal = None
                 self.typed.reset()
                 if not self.points:
                     self.reset_face_start(context)
@@ -1332,10 +1630,13 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             self.axis_lock = None if self.axis_lock == event.type else event.type
         motion = (event.type in {"MOUSEMOVE", "LEFT_ALT", "RIGHT_ALT", "LEFT_CTRL", "RIGHT_CTRL",
                                  "LEFT_SHIFT", "RIGHT_SHIFT"}
-                  or axis_key or toggle or typed_event)
+                  or axis_key or toggle or flip or typed_event)
         if motion or commit_typed or (event.type == "LEFTMOUSE" and event.value == "PRESS"):
             is_click = event.type == "LEFTMOUSE" or commit_typed
             active = curve_snap_modes(context, event, free=self.free, face=self.spatial or self.free_shape)
+            leading = self.centered and len(self.points) == 2
+            if leading:
+                active = active - snapping.GRID_MODES   # the end stays on the circle, not on the grid
             if self.start_on_geometry(context, event, active, exact=is_click):
                 return {"RUNNING_MODAL"}
             point, link, snapped = self.placement_point(context, event, active, exact=is_click)
@@ -1353,6 +1654,12 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                         self.guide.point = self.plane @ (Vector(point) / millimeters_per_unit(context.scene))
                         self.guide.reference = None
                         snapped = snapped.split(" · ")[0]
+                if leading:
+                    # Only the direction of the cursor counts, unless it snapped to a point of the circle itself.
+                    typed_angle = self.typed.values().get("Angle") if typed_values else None
+                    point, on_circle = self.lead_arc(point, typed_angle, flip=flip)
+                    if not on_circle:
+                        link, snapped, self.guide = None, "", None
                 closes = (
                     not typed_values and not self.axis_lock and not fixed_count and len(self.points) >= 3
                     and sketch_editor.near_point(context, event, self.plane, self.points[0])
@@ -1364,15 +1671,20 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 if closes:
                     point, link, snapped = self.points[0], None, "Close loop"
                 is_new = not self.points or (Vector(point) - Vector(self.points[-1])).length > 0.001
+                if self.kind == "ARC" and self.tangent_enabled and len(self.points) == 1:
+                    # While hovering, only a snapped point can sit on the end of another curve.
+                    at_curve = is_click or any(word in snapped.lower() for word in ("vertex", "endpoint", "grid"))
+                    tangent = self.start_tangent(point, at_curve=at_curve)
+                    fixed_count = 3 if tangent is None else 2
                 if is_click and is_new:
-                    # Tangent Arc started away from a curve end has no tangent to follow: it is drawn as a
+                    # Tangent Arc with neither point on a curve end has no tangent to follow: it is drawn as a
                     # three-point arc (start, end, bend) instead of refusing the click.
                     if tangent is not None and self.kind == "ARC":
                         chord = Vector(point) - Vector(self.points[0])
                         if chord.cross(tangent).length <= 0.001:
                             self.report({"INFO"}, "Choose an arc end away from the tangent line.")
                             return {"RUNNING_MODAL"}
-                    elif self.kind == "ARC" and len(self.points) == 2:
+                    elif self.kind == "ARC" and len(self.points) == 2 and not leading:
                         chord = (Vector(self.points[1]) - Vector(self.points[0])).normalized()
                         if (Vector(point) - Vector(self.points[0])).cross(chord).length <= 0.001:
                             self.report({"INFO"}, "Pull the bend away from the line between the endpoints.")
@@ -1391,22 +1703,49 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                         self.arc_prompt(context)
                 shown = [*self.points, point] if motion and is_new and not closes else self.points
                 guide = self.guide
-                if tangent is not None and self.points and not closes and context.region_data is not None:
+                follows_start = self.kind != "ARC" or bool(self.start_tangents())
+                if (tangent is not None and follows_start and self.points and not closes
+                        and context.region_data is not None):
                     units = millimeters_per_unit(context.scene)
                     start = self.plane @ (Vector(self.points[0]) / units)
                     length = max((Vector(point) - Vector(self.points[0])).length / units * .4,
                                  context.region_data.view_distance * .035)
                     direction = (self.plane.to_3x3() @ tangent).normalized()
                     guide = curve_guides.Guide("TANGENT", start, start + direction * length)
-                    if not snapped:
-                        snapped = "Tangent"
+                if tangent is not None and self.points and not closes and not snapped:
+                    snapped = "Tangent"
                 sketch_display(context, self.ordered_points(shown), self.kind, self.plane,
                                marker=point if snapped else None, closed=closes, marker_message=snapped,
                                guide=None if closes else guide, tangent=tangent, spline_type=self.spline_type)
                 self.show_input(context, None if closes else point)
         return {"RUNNING_MODAL"}
 
-    def start_tangent(self):
+    def point_tangents(self, point):
+        key = tuple(round(value, 3) for value in point), self.plane.copy().freeze()
+        if key not in self.tangent_cache:
+            self.tangent_cache[key] = tangents_at(bpy.context, point, self.plane, spatial=self.spatial)
+        return self.tangent_cache[key]
+
+    def start_tangents(self):
+        """The directions a Tangent Arc may leave its first point in: a corner offers one per side."""
+        if self.kind != "ARC" or not self.tangent_enabled or not self.points:
+            return []
+        return self.point_tangents(self.points[0])
+
+    def start_tangent(self, end=None, *, at_curve=True):
+        """`end` is the point under the cursor (the last placed one otherwise)."""
+        if self.kind == "ARC":
+            if not self.tangent_enabled or not self.points:
+                return None
+            leaving = self.start_tangents()
+            if end is None and len(self.points) > 1:
+                end = self.points[1]
+            if end is not None:
+                arriving = self.point_tangents(end) if at_curve else []
+                best = best_arc_tangent(self.points[0], end, leaving, arriving)
+                if best is not None:
+                    return best
+            return leaving[0] if leaving else None
         if self.tangent_enabled and self.connections:
             return curve_endpoint_direction(self.connections[0], self.plane, spatial=self.spatial)
         return None
@@ -1473,7 +1812,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                     sketch["start_tangent"] = list(tangent)
                 obj = create_profile(context, f"CAD {name}", self.plane, sketch=sketch)
                 if self.kind != "RECT":
-                    link_endpoints(obj, self.ordered_points(self.connections), all_points=self.kind == "ARC")
+                    link_endpoints(obj, self.ordered_connections(), all_points=self.kind == "ARC")
             if self.free_shape:
                 from . import sketch_editor
 
@@ -2124,22 +2463,32 @@ def recenter_curve(context, obj):
 
 class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
     bl_idname = "cad_workbench.center_curve_origin"
-    bl_label = "Center Curve Origin"
-    bl_description = ("Move the origin (pivot) of the selected curves to the middle of their bounds. The curves "
-                      "stay where they are. Curves that a CAD operation is built from are skipped")
+    bl_label = "Center Origin"
+    bl_description = ("Move the origin (pivot) of the selected curves and bodies to the middle of their bounds. They "
+                      "stay where they are. Curves and bodies that a CAD operation is built from are skipped")
     bl_options = {"UNDO"}
 
     @classmethod
     def poll(cls, context):
         return context.mode == "OBJECT" and any(
-            obj.type == "EMPTY" and (SKETCH_KEY in obj or TRIMMED_KEY in obj) for obj in context.selected_objects)
+            obj.type == "EMPTY" and (SKETCH_KEY in obj or TRIMMED_KEY in obj or obj.get(BREP_KEY))
+            for obj in context.selected_objects)
 
     def execute(self, context):
-        from . import history_consumers, history_inputs, sketch_editor
+        from . import cad_interaction, can_center_body, center_body, history_consumers, history_inputs, sketch_editor
 
         consumers = history_consumers(context.scene)
-        moved = skipped = 0
+        moved = skipped = bodies = 0
         for obj in list(context.selected_objects):
+            if obj.type == "EMPTY" and obj.get(BREP_KEY):
+                if consumers.get(obj) or not can_center_body(obj):
+                    skipped += 1
+                    continue
+                try:
+                    bodies += center_body(context, obj)
+                except ERRORS as error:
+                    self.report({"WARNING"}, f"{obj.name}: {error}")
+                continue
             if obj.type != "EMPTY" or not (SKETCH_KEY in obj or TRIMMED_KEY in obj):
                 continue
             if consumers.get(obj) or history_inputs(obj) or obj.get(JOIN_SOURCE_KEY):
@@ -2148,10 +2497,14 @@ class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
             if recenter_curve(context, obj):
                 moved += 1
         sketch_editor.invalidate(context)
+        if bodies:
+            cad_interaction.clear_selection(context)   # picked points are kept in the body's own space
         if context.area is not None:
             context.area.tag_redraw()
-        note = f" {skipped} used by CAD operations were left alone." if skipped else ""
-        self.report({"INFO"}, f"Centered the origin of {moved} curve{'s' if moved != 1 else ''}.{note}")
+        note = (f" {skipped} left alone: a primitive, a step in its source's space, or used by CAD operations."
+                if skipped else "")
+        moved += bodies
+        self.report({"INFO"}, f"Centered the origin of {moved} object{'s' if moved != 1 else ''}.{note}")
         return {"FINISHED"}
 
 
@@ -2262,6 +2615,203 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
             cad_interaction.select_body(context, region)
 
 
+def is_open_sketch(obj):
+    return (obj is not None and obj.type == "EMPTY" and SKETCH_KEY in obj and TRIMMED_KEY not in obj
+            and not obj.get(TRIM_REMOVED_KEY) and not json.loads(obj[SKETCH_KEY])["closed"])
+
+
+def wire_ends(context, obj):
+    """The two free ends (world space) of an open curve without editable points (joined, trimmed, spiral), or ()."""
+    from . import viewport
+
+    model = viewport.geometry(context, obj)
+    if model is None:
+        return ()
+    ends = [obj.matrix_world @ Vector(edge[index]) for edge in model.edges if len(edge) > 1 for index in (0, -1)]
+    limit = ends_tolerance(context, ends)
+    free = [point for index, point in enumerate(ends)
+            if all((point - other).length > limit for position, other in enumerate(ends) if position != index)]
+    return tuple(free) if len(free) == 2 else ()
+
+
+def ends_tolerance(context, points):
+    """How far apart (scene units) two ends may lie and still meet: float32 rounding grows with the coordinates."""
+    scale = millimeters_per_unit(context.scene)
+    reach = max((abs(value) for point in points for value in point), default=0.0) * scale
+    return max(1e-4, 2e-6 * reach) / scale
+
+
+def close_ends(context):
+    """The two curve ends Close Curve joins, as ((curve, point index), (curve, point index)), or ().
+
+    Either two picked end points, of one open curve or of two, or one whole open curve (all its points count too).
+    The index is None on a curve without editable points: its ends come from `wire_ends`."""
+    from . import sketch_editor
+
+    objects = [obj for obj in getattr(context, "selected_objects", ())
+               if REGION_KEY not in obj and not obj.get(sketch_editor.SKETCH_GROUP)]
+    selection = context.window_manager.cad_workbench_selection
+    groups = selection.points_by_curve
+    picked = [(obj, index - 1) for obj in objects for index in groups.get(str(obj.session_uid), ())]
+    if picked:
+        if not all(is_open_sketch(obj) for obj, _ in picked):
+            return ()
+        last = {obj: len(json.loads(obj[SKETCH_KEY])["points"]) - 1 for obj, _ in picked}
+        obj = picked[0][0]
+        if len(last) == 1 and len(picked) == last[obj] + 1:   # every point of one curve
+            return (obj, 0), (obj, last[obj])
+        if len(picked) != 2 or any(index not in {0, last[obj]} for obj, index in picked):
+            return ()
+        if picked[0][0] != picked[1][0]:
+            points = [end_position(context, *end) for end in picked]
+            if (points[0] - points[1]).length <= ends_tolerance(context, points):
+                return ()   # they meet already: Join Curves or Patch is what these two need
+        return tuple(picked)
+    if groups or len(objects) != 1:
+        return ()
+    obj = objects[0]
+    if is_open_sketch(obj):
+        return (obj, 0), (obj, len(json.loads(obj[SKETCH_KEY])["points"]) - 1)
+    if obj.type != "EMPTY" or not is_profile(obj) or CIRCLE_KEY in obj and TRIMMED_KEY not in obj:
+        return ()
+    if TRIMMED_KEY in obj and json.loads(obj[TRIMMED_KEY]).get("closed"):
+        return ()
+    return ((obj, None), (obj, None)) if TRIMMED_KEY in obj or SPIRAL_KEY in obj else ()
+
+
+def end_position(context, obj, index):
+    point = Vector(json.loads(obj[SKETCH_KEY])["points"][index])
+    return obj.matrix_world @ (point / millimeters_per_unit(context.scene))
+
+
+def closed_sketch(sketch, tolerance=1e-4):
+    """An open polyline or spline sketch made closed: a line, or the spline itself, runs from its last point to the
+    first. Ends that already meet (within `tolerance` mm) become one point."""
+    sketch = json.loads(json.dumps(sketch))
+    points = sketch["points"]
+    if len(points) > 2 and (Vector(points[0]) - Vector(points[-1])).length <= tolerance:
+        points.pop()
+        joints = sketch.get("joints", {})
+        if (token := joints.pop(str(len(points)), None)) is not None:
+            joints.setdefault("0", token)
+    if len(points) < 3:
+        raise ValueError("A curve needs at least three points to be closed.")
+    # The tangents and the uneven knots of an open spline's ends mean nothing on a closed one.
+    for key in ("start_tangent", "start_tangent_off", "end_tangent", "end_tangent_off", "spline_knots"):
+        sketch.pop(key, None)
+    sketch["closed"] = True
+    return sketch
+
+
+class CADWORKBENCH_OT_close_curve(bpy.types.Operator):
+    bl_idname = "cad_workbench.close_curve"
+    bl_label = "Close Curve"
+    bl_description = ("Close the selected open curve, or connect two picked curve ends (F). A polyline gets a straight "
+                      "side, a spline continues smoothly. A closed flat contour is filled at once")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        from . import cad_interaction
+
+        return context.mode == "OBJECT" and cad_interaction.in_workspace(context) and bool(close_ends(context))
+
+    def execute(self, context):
+        from . import sketch_editor
+
+        context.view_layer.update()
+        (first, start), (second, end) = ends = close_ends(context)
+        try:
+            if (first == second and start is not None
+                    and json.loads(first[SKETCH_KEY])["kind"] in {"POLY", "BEZIER"}):
+                curve = self.close(context, first)
+            else:
+                curve = self.connect(context, ends)
+        except ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if sketch_editor.session(context) is None:
+            self.fill(context, curve)
+        sketch_editor.invalidate(context)   # an open sketch fills its closed contours by itself
+        if context.area is not None:
+            context.area.tag_redraw()
+        return {"FINISHED"}
+
+    def close(self, context, obj):
+        from . import cad_interaction
+
+        sketch = json.loads(obj[SKETCH_KEY])
+        ends = [end_position(context, obj, index) for index in (0, -1)]
+        closed = closed_sketch(sketch, ends_tolerance(context, ends) * millimeters_per_unit(context.scene))
+        commit_points(context, {obj: (SKETCH_KEY, json.dumps(closed))})
+        cad_interaction.clear_selection(context)
+        select_curve(context, obj)
+        return obj
+
+    def connect(self, context, ends):
+        """A straight line between ends that cannot be closed as one sketch: two curves, an arc, a joined curve."""
+        from . import cad_interaction, sketch_editor
+
+        sources = [obj for obj, _ in ends]
+        if ends[0][1] is None:
+            points = wire_ends(context, sources[0])
+            if not points:
+                raise ValueError("This curve has no two free ends to connect.")
+        else:
+            points = [end_position(context, *end) for end in ends]
+        if (points[0] - points[1]).length <= ends_tolerance(context, points):
+            raise ValueError("The ends of this curve already meet.")
+        if sources[0] == sources[1] and ends[0][1] is not None and len(json.loads(sources[0][SKETCH_KEY])["points"]) < 3:
+            raise ValueError("A curve needs at least three points to be closed.")
+        editing = sketch_editor.session(context)
+        group = sources[0].cad_workbench_sketch_group
+        plane = next((matrix for matrix in (editing.anchor.matrix_world if editing is not None else None,
+                                            group.matrix_world if group is not None else None,
+                                            sources[0].matrix_world)
+                      if matrix is not None and all(sketch_editor.coplanar(context, obj, matrix) for obj in sources)),
+                     None)
+        flat = plane is not None
+        matrix = (plane if flat else sources[0].matrix_world).copy()
+        inverse, scale = matrix.inverted_safe(), millimeters_per_unit(context.scene)
+        local = [(inverse @ point) * scale for point in points]
+        if flat:
+            for point in local:
+                point.z = 0
+        line = create_profile(context, "CAD Line", matrix, sketch={
+            "kind": "POLY", "points": [list(point) for point in local], "closed": False})
+        if ends[0][1] is not None:
+            link_endpoints(line, list(ends))
+        if editing is None and flat and group is not None and all(
+                obj.cad_workbench_sketch_group == group for obj in sources):
+            line.cad_workbench_sketch_group = group
+        cad_interaction.clear_selection(context)
+        select_curve(context, line)
+        return line
+
+    def fill(self, context, obj):
+        from . import cad_interaction, history_consumers, sketch_editor
+
+        closed = profile_payload(context, obj)["closed"]
+        group = obj.cad_workbench_sketch_group
+        if not closed and group is None:
+            return
+        if not sketch_editor.coplanar(context, obj, group.matrix_world if group is not None else obj.matrix_world):
+            if closed:
+                self.report({"INFO"}, "The closed curve is not flat, so it has no fill. Use Patch (F) to cover it.")
+            return
+        # A curve a feature is built from (a pipe's path) needs no fill, and regions a feature uses stay as they are.
+        if (any(REGION_KEY not in user for user in history_consumers(context.scene).get(obj, ()))
+                or group is not None and sketch_editor.sketch_region_used(context, group)):
+            return
+        try:
+            region = sketch_editor.fill_curve(context, obj)
+        except ERRORS as error:
+            self.report({"WARNING"}, f"Closed, but not filled: {error}")
+            return
+        if closed and region is not None and region.visible_get(viewport=context.space_data):
+            cad_interaction.select_body(context, region)
+
+
 def edge_copy_sources(context):
     """[(body, edge numbers, face numbers)] for every selected CAD body with picked edges or faces."""
     from . import BREP_KEY
@@ -2367,6 +2917,8 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
 
     distance: FloatProperty(name="Distance (mm)", default=25.0, description="Use a negative distance to reverse direction")
     axis: EnumProperty(name="Direction", items=EXTRUSION_AXES, options={"SKIP_SAVE"})
+    symmetric: symmetric_property(options={"SKIP_SAVE"})
+    back: back_property(options={"SKIP_SAVE"})
     target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     source: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
@@ -2384,6 +2936,8 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
         if obj is not None:
             self.distance = obj[EXTRUSION_KEY]
             self.axis = obj.get(EXTRUSION_AXIS_KEY, "PROFILE")
+            sides = extrusion_sides(obj)
+            self.symmetric, self.back = sides["symmetric"], sides["back"]
         if operation_preview.available(context):
             self.preview = operation_preview.OperationPreview(
                 context, replace=(obj,) if obj else (), matrix=(obj or curve).matrix_world,
@@ -2395,7 +2949,8 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
     def check(self, context):
         if preview := getattr(self, "preview", None):
             try:
-                preview.queue(extrusion_request(context, bpy.data.objects.get(self.source), self.distance, axis=self.axis))
+                preview.queue(extrusion_request(context, bpy.data.objects.get(self.source), self.distance,
+                                                axis=self.axis, symmetric=self.symmetric, back=self.back))
             except ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
@@ -2405,6 +2960,7 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
         self.layout.label(text="Direction")
         self.layout.row(align=True).prop(self, "axis", expand=True)
         self.layout.prop(self, "distance")
+        draw_sides(self.layout, self)
         if (preview := getattr(self, "preview", None)) and preview.error:
             self.layout.label(text=preview.error, icon="ERROR")
 
@@ -2427,8 +2983,12 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
                 self.distance = obj[EXTRUSION_KEY]
             if not self.properties.is_property_set("axis"):
                 self.axis = obj.get(EXTRUSION_AXIS_KEY, "PROFILE")
+            for key, value in extrusion_sides(obj).items():
+                if not self.properties.is_property_set(key):
+                    setattr(self, key, value)
         try:
-            request = extrusion_request(context, curve, self.distance, axis=self.axis)
+            request = extrusion_request(context, curve, self.distance, axis=self.axis,
+                                        symmetric=self.symmetric, back=self.back)
             preview = getattr(self, "preview", None)
             result = (preview.take(request, wait=True) if preview is not None else None) or run_engine(context, request)
             if obj is None:
@@ -2440,6 +3000,7 @@ class CADWORKBENCH_OT_extrude_curve(viewport_dialog.ViewportDialog, bpy.types.Op
                 rebuild_history(context, {obj: result})
             obj[EXTRUSION_KEY] = self.distance
             obj[EXTRUSION_AXIS_KEY] = self.axis
+            store_sides(obj, self.symmetric, self.back)
             if not self.target:
                 sketch_editor.end(context)
         except ERRORS as error:
@@ -2742,20 +3303,29 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
             if self.planar and abs(self.normal.dot(direction)) > 1e-6:
                 return None, ""
             distance = cad_move.screen_axis_distance(region, view, self.pointer, mouse, self.origin, direction)
-            distance = snapping.axis_hit(context, event, self.origin, direction, distance,
+            distance = snapping.axis_hit(context, event, self.origin, direction, distance, plane=self.frame,
                                          exact=exact, exclude=exclude, active=active)
             return list((self.inverse @ (self.origin + distance * direction)) * self.scale), ""
+        # In a Top / Front / Right orthographic view a face behind the point must not hold it off the grid.
+        grid = active & snapping.GRID_MODES
+        flat_view = (grid and view.view_perspective == "ORTHO"
+                     and snapping.world_aligned(view.view_matrix.to_3x3()))
         if not self.planar:
             if hit := snapping.spatial_hit(context, event, exact=exact, exclude=exclude, visible_only=True,
-                                           active=active):
+                                           active=active - snapping.FACE_MODES if flat_view else active):
                 world, label, _ = hit
                 snapping.show_axis_cue(context, world, label)
                 return list((self.inverse @ world) * self.scale), label
-            if not self.drag and not active & snapping.GRID_MODES:
+            if not self.drag and not grid:
                 world = self.origin + cad_move.view_plane_offset(region, view, self.pointer, mouse, self.origin)
                 return list((self.inverse @ world) * self.scale), ""
         raw = plane_point(context, event, self.frame)
         if raw is None:
+            if flat_view and not self.planar:   # the curve's plane is seen edge-on: move in the view's plane
+                world = self.origin + cad_move.view_plane_offset(region, view, self.pointer, mouse, self.origin)
+                world = snapping.view_grid_point(context, self.frame, world)
+                snapping.show_axis_cue(context, world, "Grid")
+                return list((self.inverse @ world) * self.scale), "Grid"
             return None, ""
         if self.anchor_plane_point is not None:
             raw = list(Vector(raw) - Vector(self.anchor_plane_point) + Vector((self.original.x, self.original.y, 0)))
@@ -2768,6 +3338,12 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
         else:
             point, snapped = snapping.planar_hit(context, event, self.frame, raw, exact=exact,
                                                  exclude=exclude, active=active)
+        if grid and snapped == "Edge":
+            # On an edge that lies on a grid line the point stops at the grid's nodes instead of sliding along it.
+            node, _ = snapping.planar_hit(context, event, self.frame, raw, active=grid)
+            tolerance = max(.001, 2e-6 * max(map(abs, point)))
+            if min(abs(node[0] - point[0]), abs(node[1] - point[1])) <= tolerance:
+                point, snapped = node, "Grid"
         return [point[0], point[1], self.original.z], snapped
 
     def modal(self, context, event):
@@ -3088,7 +3664,7 @@ CLASSES = (
     CADWORKBENCH_OT_curve,
     CADWORKBENCH_OT_spline_type,
     CADWORKBENCH_OT_sketch_point, CADWORKBENCH_OT_bevel_corner,
-    CADWORKBENCH_OT_join_curves,
+    CADWORKBENCH_OT_join_curves, CADWORKBENCH_OT_close_curve,
     CADWORKBENCH_OT_center_curve_origin,
     CADWORKBENCH_OT_edges_to_curves,
     CADWORKBENCH_OT_select_curve,

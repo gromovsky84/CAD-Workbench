@@ -9,7 +9,8 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 from mathutils import Vector
 
 from . import BREP_KEY, HISTORY_HIDDEN_KEY, SURFACE_KEY, apply_solid, cad_interaction, curves, hide_history_source
-from . import operands, operation_preview, rebuild_history, run_engine, show_history_source, solid_payload, viewport_dialog
+from . import operands, operation_preview, placement, rebuild_history, run_engine, show_history_source, solid_payload
+from . import viewport_dialog, with_origin
 
 
 KEY = "cad_workbench_bridge_surface"
@@ -145,7 +146,7 @@ class CADWORKBENCH_OT_bridge_surface(viewport_dialog.ViewportDialog, bpy.types.O
         if operation_preview.available(context):
             target = bpy.data.objects.get(self.target) if self.target else None
             self.preview = operation_preview.OperationPreview(
-                context, replace=(target,) if target else (), matrix=target.matrix_world if target else None)
+                context, replace=(target,) if target else (), matrix=placement(target) if target else None)
             self.check(context)
         return (viewport_dialog.start(self, context, None)
                 or context.window_manager.invoke_props_dialog(self, width=300))
@@ -156,7 +157,8 @@ class CADWORKBENCH_OT_bridge_surface(viewport_dialog.ViewportDialog, bpy.types.O
                                       *consumed(self.bodies(), self.trim)) if obj is not None]
             preview.replace = frozenset(obj.session_uid for obj in hidden)
             try:
-                preview.queue(request(context, self.bodies(), self.settings()))
+                target = bpy.data.objects.get(self.target) if self.target else None
+                preview.queue(with_origin(target, request(context, self.bodies(), self.settings())))
             except curves.ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
@@ -186,12 +188,12 @@ class CADWORKBENCH_OT_bridge_surface(viewport_dialog.ViewportDialog, bpy.types.O
             target = bpy.data.objects.get(self.target) if self.target else None
             if self.target and (target is None or KEY not in target):
                 raise ValueError("The bridge surface is missing.")
-            step = request(context, sources, settings)
+            step = with_origin(target, request(context, sources, settings))
             preview = getattr(self, "preview", None)
             result = (preview.take(step, wait=True) if preview is not None else None) or run_engine(context, step)
             before = ()
             if target is None:
-                target = apply_solid(context, "CAD Bridge Surface", result)
+                target = apply_solid(context, "CAD Bridge Surface", result, center=True)
                 target.cad_workbench_operand_a, target.cad_workbench_operand_b = sources
             else:
                 before = consumed(sources, settings_of(target)["trim"])

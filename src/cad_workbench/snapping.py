@@ -15,6 +15,11 @@ from . import curves, viewport
 GEOMETRY_MODES = {"VERTEX", "EDGE", "EDGE_MIDPOINT"}
 FACE_MODES = {"FACE", "FACE_NEAREST"}
 GRID_MODES = {"INCREMENT", "GRID"}
+# Lengths in meters that Blender's grid steps through while zooming in an axis view.
+GRID_UNITS = {
+    "METRIC": (1e-6, .001, .01, .1, 1.0, 10.0, 100.0, 1000.0),
+    "IMPERIAL": (.0000254, .0254, .3048, .9144, 20.1168, 201.168, 1609.344),
+}
 _axis_cues = {}
 
 
@@ -62,6 +67,68 @@ def sketch_grid(context, plane):
     decade = 10 ** floor(log10(max(desired, 0.001)))
     step = next(multiplier * decade for multiplier in (1, 2, 5, 10) if multiplier * decade >= desired)
     return frame, step / scale
+
+
+def blender_grid_step(context):
+    """Spacing in world units of the lines Blender's own grid shows in a Top / Front / Right orthographic view.
+
+    None when Blender draws no such grid here: another view, or its overlay is off (an axis-view sketch draws its own).
+    """
+    space, view, region = context.space_data, context.region_data, context.region
+    overlay = space.overlay
+    if (view.view_perspective != "ORTHO" or not overlay.show_overlays or not overlay.show_ortho_grid
+            or not world_aligned(view.view_matrix.to_3x3())):
+        return None
+    units = context.scene.unit_settings
+    if units.system == "NONE":
+        steps = [overlay.grid_scale * overlay.grid_subdivisions ** power for power in range(-3, 5)]
+    else:
+        lengths = GRID_UNITS[units.system]
+        steps = [overlay.grid_scale * length / units.scale_length for length in lengths]
+    # Blender fades a level out as its lines close up; below about this spacing they can no longer be seen.
+    closest = 16 * 2 / max(region.width * abs(view.window_matrix[0][0]), 1e-12)
+    return next((step for step in steps if step >= closest), steps[-1])
+
+
+def world_aligned(basis):
+    return all(min(abs(value), abs(abs(value) - 1)) < 1e-5 for row in basis for value in row)
+
+
+def visible_grid(context, plane):
+    """The frame and spacing of the grid on screen: the sketch's own, else Blender's, else the adaptive one of `plane`."""
+    from . import sketch_editor
+
+    editing = sketch_editor.session(context)
+    anchor = editing.anchor if editing is not None else None
+    frame, step = sketch_grid(context, anchor.matrix_world if anchor is not None else plane)
+    own = anchor is not None and editing.grid_visibility is not None
+    if not own and context.scene.cad_workbench_sketch_grid != "FIXED":
+        step = blender_grid_step(context) or step
+    return frame, step
+
+
+def axis_grid_distance(context, plane, origin, direction, distance):
+    """`distance` from `origin` along `direction`, changed so that the end lies on a line of the visible grid."""
+    frame, step = visible_grid(context, plane)
+    basis = frame.to_3x3()
+    start = origin.dot(direction) if world_aligned(basis) else None   # the lines of such a grid are world multiples
+    if start is None:
+        for axis in range(2):
+            facing = basis.col[axis].normalized()
+            if abs(facing.dot(direction)) > 1 - 1e-6:
+                start = (origin - frame.translation).dot(direction)
+                break
+        else:
+            start = 0.0   # the axis runs askew to the grid: whole steps from the start
+    return round((start + distance) / step) * step - start
+
+
+def view_grid_point(context, plane, world):
+    """`world` moved to the nearest node of the visible grid as seen in an axis view; its depth stays."""
+    _, step = visible_grid(context, plane)
+    forward = context.region_data.view_rotation @ Vector((0, 0, 1))
+    return Vector(tuple(value if abs(forward[axis]) > .5 else round(value / step) * step
+                        for axis, value in enumerate(world)))
 
 
 def path_midpoint(path):
@@ -244,7 +311,8 @@ def boundary_plane(obj, model, point, edge, ray, tolerance):
 
 
 def spatial_hit(context, event, *, exact=False, exclude=(), active=None, visible_only=False, workplane=None,
-                curved_face=False, include_source=False, accept=None):
+                curved_face=False, include_source=False, accept=None, along=None):
+    # `along`: a world direction the caller moves in; edges parallel to it fix no place on it and are skipped.
     if active is None:
         active = modes(context, event)
     if not active.intersection(GEOMETRY_MODES | FACE_MODES):
@@ -259,6 +327,9 @@ def spatial_hit(context, event, *, exact=False, exclude=(), active=None, visible
 
     def project(world):
         return location_3d_to_region_2d(region, view, world)
+
+    def parallel(tangent):
+        return along is not None and tangent.length > 0 and abs(tangent.normalized().dot(along)) > .9999
 
     def consider(world, obj, index, label, priority=0):
         if accept is not None and not accept(world):
@@ -275,8 +346,9 @@ def spatial_hit(context, event, *, exact=False, exclude=(), active=None, visible
             if not active.intersection({"EDGE", "EDGE_MIDPOINT"}):
                 continue
             if obj.get(BREP_KEY) and "EDGE" in active:
-                for _, index, point, _, _ in viewport.nearby_edges(context, obj, model, mouse, reach):
-                    consider(matrix @ point, obj, index, "Edge", 1)
+                for _, index, point, tangent, _ in viewport.nearby_edges(context, obj, model, mouse, reach):
+                    if not parallel(matrix.to_3x3() @ tangent):
+                        consider(matrix @ point, obj, index, "Edge", 1)
             midpoint = "EDGE_MIDPOINT" in active
             free_edge = "EDGE" in active and not obj.get(BREP_KEY)
             if not midpoint and not free_edge:
@@ -290,7 +362,7 @@ def spatial_hit(context, event, *, exact=False, exclude=(), active=None, visible
                 world = [matrix @ point for point in path]
                 pixels = [project(point) for point in world]
                 for (a, b), (left, right) in zip(pairwise(world), pairwise(pixels)):
-                    if left is not None and right is not None:
+                    if left is not None and right is not None and not parallel(b - a):
                         consider(a.lerp(b, viewport.segment_fraction(mouse, left, right)), obj, index, "Edge", 1)
     face = None
     if active & FACE_MODES or visible_only:
@@ -391,17 +463,21 @@ def axis_reference(context, origin, direction, cursor, active, *, exact, exclude
     return None
 
 
-def axis_hit(context, event, origin, direction, distance, *, exact=False, exclude=(), active=None):
+def axis_hit(context, event, origin, direction, distance, *, plane, exact=False, exclude=(), active=None):
     if active is None:
         active = modes(context, event)
-    if hit := spatial_hit(context, event, exact=exact, exclude=exclude, active=active):
+    # A face under the pointer or an edge along the axis would only follow the mouse and hold the point off the grid.
+    grid = active & GRID_MODES
+    if hit := spatial_hit(context, event, exact=exact, exclude=exclude, active=active - FACE_MODES if grid else active,
+                          along=direction if grid else None):
         target, label, _ = hit
         show_axis_cue(context, target, label)
         return (target - origin).dot(direction)
+    if grid:
+        distance = axis_grid_distance(context, plane, origin, direction, distance)
+        show_axis_cue(context, origin + distance * direction, "Grid")
+        return distance
     show_axis_cue(context)
-    if active & GRID_MODES:
-        scale = millimeters_per_unit(context.scene)
-        return step_value(context, distance * scale) / scale
     return distance
 
 
@@ -535,17 +611,12 @@ def planar_hit(context, event, plane, point, *, exact=False, exclude=(), active=
                     return point, ""
             return [local.x, local.y, 0], label
     if active & GRID_MODES:
-        from . import sketch_editor
-
-        editing = sketch_editor.session(context)
-        if editing is not None and editing.anchor is not None:
-            scale = millimeters_per_unit(context.scene)
-            frame, step = sketch_grid(context, editing.anchor.matrix_world)
-            position = frame.inverted_safe() @ (plane @ (Vector(point) / scale))
-            position.x = round(position.x / step) * step
-            position.y = round(position.y / step) * step
-            position.z = 0
-            local = (plane.inverted_safe() @ (frame @ position)) * scale
-            return [local.x, local.y, 0], "Grid"
-        return [step_value(context, point[0]), step_value(context, point[1]), 0], "Grid"
+        scale = millimeters_per_unit(context.scene)
+        frame, step = visible_grid(context, plane)
+        position = frame.inverted_safe() @ (plane @ (Vector(point) / scale))
+        position.x = round(position.x / step) * step
+        position.y = round(position.y / step) * step
+        position.z = 0
+        local = (plane.inverted_safe() @ (frame @ position)) * scale
+        return [local.x, local.y, 0], "Grid"
     return point, ""

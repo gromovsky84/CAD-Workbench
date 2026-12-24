@@ -267,9 +267,6 @@ def draw_panel(layout, context):
         legend.label(text="Red: − draft")
     display = layout.box()
     display.label(text="Display", icon="SHADING_RENDERED")
-    display.prop(scene, "cad_workbench_smooth_seams", icon="SHADING_RENDERED")
-    if current in {"ZEBRA", "CURVATURE"} and scene.cad_workbench_smooth_seams:
-        display.label(text="Turn Smooth G1 Seams off to see the real seams", icon="ERROR")
     display.prop(scene, "cad_workbench_show_mesh", icon="MESH_DATA")
 
 

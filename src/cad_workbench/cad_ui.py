@@ -152,6 +152,8 @@ class CADWORKBENCH_MT_curves(bpy.types.Menu):
             commands.append(MenuCommand("Edit Spiral", "cad_workbench.spiral", "FORCE_VORTEX", {"target": active.name}))
         commands.extend((None, menu_heading("Edit"), MenuCommand("Trim (T)", "cad_workbench.trim_curve", "SCULPTMODE_HLT")))
         commands.append(MenuCommand("Join Curves (J)", "cad_workbench.join_curves", "AUTOMERGE_ON"))
+        commands.append(MenuCommand("Close Curve (F)", "cad_workbench.close_curve", "CURVE_BEZCIRCLE",
+                                    enabled=bool(curves.close_ends(context))))
         commands.append(MenuCommand("Edges to Curves", "cad_workbench.edges_to_curves", "OUTLINER_OB_CURVE",
                                     enabled=bool(curves.edge_copy_sources(context))))
         commands.append(MenuCommand("Bridge Curve", "cad_workbench.bridge_curve", "IPO_BEZIER",
@@ -267,6 +269,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
                                      enabled=bpy.ops.cad_workbench.pick_radial_center.poll()),
                          MenuCommand("Rectangular Array", "cad_workbench.array", "MOD_ARRAY",
                                      {"kind": "RECTANGULAR"}, arrays.spatial_inputs(context, "RECTANGULAR")[0] is not None)))
+        commands.append(MenuCommand("Center Origin", "cad_workbench.center_curve_origin", "PIVOT_BOUNDBOX",
+                                    enabled=bpy.ops.cad_workbench.center_curve_origin.poll()))
         return commands
 
     @staticmethod
@@ -280,14 +284,14 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
         # topology: Fillet, Push, Chamfer, Move, Extrude, Split Face, Loop Split, Cut / Split Body, Remove Face,
         # Shell, Edges to Curves, Edit Surface, Remove Cut. surface: Loft, Revolve, Patch, Sew, Offset Curve, Thicken, Pipe,
         # Bridge Surface.
-        # body: Mirror, Align, Union, Cut, Intersection, separator, four arrays.
+        # body: Mirror, Align, Union, Cut, Intersection, separator, four arrays, Center Origin.
         return [
             [menu_heading("Edges & Faces"), *topology[:7], topology[8], topology[12],
              menu_heading("Solid"), topology[9], topology[7]],
             [menu_heading("Surfaces"), *surface[:4], surface[7], topology[11], surface[5], surface[6],
              menu_heading("Curves"), surface[4], topology[10]],
-            [menu_heading("Transform"), *body[:2], menu_heading("Boolean"), *body[2:5],
-             menu_heading("Array"), *body[6:]],
+            [menu_heading("Transform"), *body[:2], body[10], menu_heading("Boolean"), *body[2:5],
+             menu_heading("Array"), *body[6:10]],
         ]
 
     @staticmethod
@@ -344,6 +348,9 @@ VIEW_MODES = (
 
 
 def current_view_mode(context):
+    """The mode the header, the Display menu and the Z pie mark. None in Blender's Material Preview and Rendered."""
+    if context.space_data.shading.type in {"MATERIAL", "RENDERED"}:
+        return None
     if cad_interaction.wireframe_view(context):
         return "WIRE"
     return "XRAY" if cad_interaction.transparent_view(context) else "SOLID"
@@ -371,14 +378,34 @@ class CADWORKBENCH_OT_view_mode(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _smooth_seams_changed(scene, context):
-    from . import viewport
+LIGHT_MODES = (
+    ("STUDIO", "Studio", "Light CAD bodies with the studio light", "LIGHT"),
+    ("MATCAP", "MatCap", "Show CAD bodies with the MatCap chosen last. Pick another one in Blender's Viewport Shading > "
+     "Lighting", "MATSHADERBALL"),
+)
 
-    viewport.set_smooth_seams(scene.cad_workbench_smooth_seams)
-    for window in bpy.context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.type == "VIEW_3D":
-                area.tag_redraw()
+
+class CADWORKBENCH_OT_view_light(bpy.types.Operator):
+    bl_idname = "cad_workbench.view_light"
+    bl_label = "CAD Lighting"
+    light: EnumProperty(items=[item[:3] for item in LIGHT_MODES], options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        return next(description for light, _, description, _ in LIGHT_MODES if properties.light == light)
+
+    @classmethod
+    def poll(cls, context):
+        return CADWORKBENCH_OT_view_mode.poll(context)
+
+    def execute(self, context):
+        shading = context.space_data.shading
+        if shading.type != "SOLID":   # only Solid and Transparent are lit this way
+            shading.type = "SOLID"
+            shading.show_xray = False
+        shading.light = self.light
+        context.area.tag_redraw()
+        return {"FINISHED"}
 
 
 class CADWORKBENCH_MT_display(bpy.types.Menu):
@@ -395,15 +422,40 @@ class CADWORKBENCH_MT_display(bpy.types.Menu):
                 MenuCommand("Show Hidden Curves", "wm.context_toggle",
                             "CHECKBOX_HLT" if context.scene.cad_workbench_show_hidden_curves else "CHECKBOX_DEHLT",
                             {"data_path": "scene.cad_workbench_show_hidden_curves"}, current != "WIRE"),
-                MenuCommand("Smooth G1 Seams", "wm.context_toggle",
-                            "CHECKBOX_HLT" if context.scene.cad_workbench_smooth_seams else "CHECKBOX_DEHLT",
-                            {"data_path": "scene.cad_workbench_smooth_seams"}, current != "WIRE"),
                 MenuCommand("Show Engine Mesh", "wm.context_toggle",
                             "CHECKBOX_HLT" if context.scene.cad_workbench_show_mesh else "CHECKBOX_DEHLT",
                             {"data_path": "scene.cad_workbench_show_mesh"})]
 
     def draw(self, context):
         draw_native_menu(self.layout, self.commands(context))
+
+
+class CADWORKBENCH_MT_display_pie(bpy.types.Menu):
+    """Z in the CAD workspace: the header's display buttons and Studio / MatCap, nothing else.
+    Elsewhere, and in Edit Mode, poll fails and Z opens Blender's own shading pie."""
+    bl_label = "CAD Display"
+
+    @classmethod
+    def poll(cls, context):
+        return CADWORKBENCH_OT_view_mode.poll(context) and context.mode == "OBJECT"
+
+    def draw(self, context):
+        current = current_view_mode(context)
+        modes = {mode: (label, icon) for mode, label, _, icon in VIEW_MODES}
+        pie = self.layout.menu_pie()
+        # Left, right, bottom, top, then top left and top right. Wireframe and Solid stay where Blender's pie has them.
+        for mode in ("WIRE", "SOLID", "XRAY"):
+            label, icon = modes[mode]
+            pie.operator("cad_workbench.view_mode", text=label, icon=icon, depress=current == mode).mode = mode
+        edges = pie
+        if current == "WIRE":   # wireframe always shows the edges
+            edges = pie.row()
+            edges.enabled = False
+        edges.prop(context.scene, "cad_workbench_show_edges", text="Show CAD Edges", icon="EDGESEL", toggle=True)
+        shading = context.space_data.shading
+        for light, label, _, icon in LIGHT_MODES:
+            pie.operator("cad_workbench.view_light", text=label, icon=icon,
+                         depress=shading.type == "SOLID" and shading.light == light).light = light
 
 
 class CADWORKBENCH_MT_sketch_actions(bpy.types.Menu):
@@ -453,7 +505,7 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
                                             {"target": obj.name}))
                 commands.append(MenuCommand("Apply Mirror", "cad_workbench.mirror_apply", "CHECKMARK",
                                             {"target": obj.name}))
-            if len([item for item in context.selected_objects if cad_interaction.is_body(item)]) == 2:
+            if len([item for item in context.selected_objects if cad_interaction.is_body(item)]) >= 2:
                 commands.extend(command for command in CADWORKBENCH_MT_modify.commands(context)
                                 if command and command.operator == "cad_workbench.boolean")
             if bpy.ops.cad_workbench.move_vertex.poll():
@@ -686,12 +738,15 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         operation = self.operation
         if active_tool_label(context) == "Trim":
             return {"CANCELLED"}
-        if operation == "SEW" and curves.join_sources(context):
-            # J joins whatever is selected: curves into one contour, surfaces into one body.
+        # J joins whatever is selected: curves into one contour, surfaces into one body. F closes an open curve
+        # or connects two picked curve ends; anything else F gets is a boundary to patch.
+        curve_tool = ("join_curves" if operation == "SEW" and curves.join_sources(context) else
+                      "close_curve" if operation == "PATCH" and curves.close_ends(context) else None)
+        if curve_tool is not None:
             if menu_is_open(context):
                 bpy.ops.cad_workbench.close_dock()
             try:
-                outcome = bpy.ops.cad_workbench.join_curves("EXEC_DEFAULT", True)
+                outcome = getattr(bpy.ops.cad_workbench, curve_tool)("EXEC_DEFAULT", True)
             except RuntimeError as error:
                 self.report({"WARNING"}, str(error))
                 return {"CANCELLED"}
@@ -699,6 +754,8 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         if operation != "TRIM" and not surfaces.available(context, operation):
             info = {"LOFT": surfaces.LOFT_SELECTION, "PATCH": surfaces.PATCH_SELECTION}.get(
                 operation, "Select at least two curves with matching ends, or two open CAD bodies whose edges meet, then press J.")
+            if operation == "PATCH" and sketch_editor.session(context) is not None:
+                info = "Pick the two ends of an open curve (Shift-click), or one whole open curve, then press F to close it."
             self.report({"INFO"}, info)
             return {"CANCELLED"}
         if menu_is_open(context):
@@ -1035,7 +1092,7 @@ def run_menu_command(context, command):
         return
     _open_menus.pop(context.region.as_pointer(), None)
     undo = command.operator in {"cad_workbench.patch", "cad_workbench.remove_face", "cad_workbench.edit_surface",
-                                "cad_workbench.join_curves", "cad_workbench.edges_to_curves", "cad_workbench.rebuild_points", "cad_workbench.center_curve_origin", "cad_workbench.spline_type", "cad_workbench.scale_curve_points",
+                                "cad_workbench.join_curves", "cad_workbench.close_curve", "cad_workbench.edges_to_curves", "cad_workbench.rebuild_points", "cad_workbench.center_curve_origin", "cad_workbench.spline_type", "cad_workbench.scale_curve_points",
                                 "cad_workbench.revolve", "cad_workbench.spiral", "cad_workbench.extrude_curve",
                                 "cad_workbench.offset_curve", "cad_workbench.thicken", "cad_workbench.shell", "cad_workbench.pipe",
                                 "cad_workbench.bridge_curve", "cad_workbench.bridge_surface"}
@@ -1508,7 +1565,7 @@ def redraw_outliners_after_undo(_scene):
 CLASSES = (
     CADWORKBENCH_MT_primitives, CADWORKBENCH_MT_curves, CADWORKBENCH_MT_modify, CADWORKBENCH_MT_select,
     CADWORKBENCH_MT_step, CADWORKBENCH_MT_display, CADWORKBENCH_MT_sketch_actions, CADWORKBENCH_MT_context_actions,
-    CADWORKBENCH_OT_view_mode, CADWORKBENCH_MT_context, CADWORKBENCH_OT_context_menu, CADWORKBENCH_OT_modeling_shortcut,
+    CADWORKBENCH_OT_view_mode, CADWORKBENCH_OT_view_light, CADWORKBENCH_MT_display_pie, CADWORKBENCH_MT_context, CADWORKBENCH_OT_context_menu, CADWORKBENCH_OT_modeling_shortcut,
     CADWORKBENCH_OT_dock_click, CADWORKBENCH_OT_dock_hover, CADWORKBENCH_OT_close_dock,
     CADWORKBENCH_OT_navigate_dock,
 )
@@ -1519,11 +1576,6 @@ def register():
     bpy.types.Scene.cad_workbench_show_edges = BoolProperty(
         name="Show CAD Edges", default=True,
         description="Show CAD edge lines in shaded views. Selected elements remain highlighted",
-    )
-    bpy.types.Scene.cad_workbench_smooth_seams = BoolProperty(
-        name="Smooth G1 Seams", default=False, update=_smooth_seams_changed,
-        description=("Blend the shading across smooth seams between faces, so a G1 join shows no crisp highlight "
-                     "line. Turn off to inspect the real surface (zebra, curvature)"),
     )
     bpy.types.Scene.cad_workbench_show_hidden_curves = BoolProperty(
         name="Show Hidden Curves", default=True,
@@ -1599,6 +1651,10 @@ def register():
                 item = keymap.keymap_items.new("cad_workbench.sketch_projection", key, "PRESS", head=True)
                 item.properties.projection = projection
                 view_shortcuts.append(item)
+            # The menu's poll limits it to the CAD workspace: elsewhere the key goes on to Blender's pie.
+            display_pie = keymap.keymap_items.new("wm.call_menu_pie", "Z", "PRESS", head=True)
+            display_pie.properties.name = CADWORKBENCH_MT_display_pie.__name__
+            view_shortcuts.append(display_pie)
             _context_keymap = object_mode, context_menu, *object_shortcuts
             navigation = []
             for key, direction in (("UP_ARROW", -1), ("DOWN_ARROW", 1), ("RET", 0), ("NUMPAD_ENTER", 0)):
@@ -1618,7 +1674,6 @@ def unregister():
     global _dock_draw_handle, _dock_keymap, _context_keymap, _box_keymap
     del bpy.types.Scene.cad_workbench_show_edges
     del bpy.types.Scene.cad_workbench_show_hidden_curves
-    del bpy.types.Scene.cad_workbench_smooth_seams
     if not bpy.app.background:
         bpy.types.VIEW3D_HT_tool_header.remove(draw_tool_header)
         if _dock_keymap is not None:

@@ -2,7 +2,7 @@
 """Interactive extrusion for selected CAD faces and filled sketches."""
 
 from itertools import pairwise
-from math import isfinite, radians
+from math import copysign, isfinite, radians
 from textwrap import wrap
 from time import monotonic
 
@@ -175,13 +175,16 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
     bl_label = "Extrude Face"
     bl_description = ("Extrude selected faces along their normals. With several faces (Extrude Region) R switches "
                       "Separate / Normals / Direction. J switches between a new body and a part of the same body. "
-                      "Hold Ctrl to snap")
+                      "Tab extrudes the same distance to both sides. Hold Ctrl to snap")
     bl_options = {"UNDO", "INTERNAL"}
     solid_face: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     click_confirm: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     body: EnumProperty(name="Result", items=sketch_ops.EXTRUDE_BODIES, default="SAME", options={"SKIP_SAVE"})
     mode: EnumProperty(name="Mode", items=sketch_ops.EXTRUDE_MODES, default="REGION", options={"SKIP_SAVE"})
     length: FloatProperty(name="Distance (mm)", options={"SKIP_SAVE"})
+    symmetric: BoolProperty(name="Symmetric (Tab)", description="Extrude the same distance to both sides",
+                            options={"SKIP_SAVE"})
+    back: curves.back_property(options={"SKIP_SAVE"})
     taper: FloatProperty(name="Taper (° wall tilt)", description="Walls lean in by this angle (out when negative)",
                          soft_min=-60, soft_max=60, min=-89, max=89, options={"SKIP_SAVE"})
     inset: FloatProperty(name="Inset (mm, foot in)", description="Pull the extrusion's foot in from the outline",
@@ -253,8 +256,9 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         self.update_header(context)
         context.window_manager.modal_handler_add(self)
         self.viewport_panel = None
-        if self.solid_face and viewport_dialog.available(context):
-            # Mode, Distance, Taper, Inset, Join, OK and Cancel beside the running drag (R and J switch them too).
+        if (self.solid_face or self.click_confirm) and viewport_dialog.available(context):
+            # Mode, Distance, sides, Taper, Inset, Join, OK and Cancel beside the running drag (R, Tab and J switch
+            # them too). Not while a sketch's arrow is held down: the pointer cannot reach the panel then.
             self.viewport_panel = viewport_dialog.DialogPanel(context, self, self.title, passive=True,
                                                               draw_method="draw_tool")
         return {"RUNNING_MODAL"}
@@ -291,8 +295,9 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
     def draw_tool(self, context):
         if self.multi:
             self.layout.row(align=True).prop(self, "mode", expand=True)
+        self.layout.prop(self, "length")
+        curves.draw_sides(self.layout, self)
         if self.solid_face:
-            self.layout.prop(self, "length")
             if not (limit := self.shape_limit()):
                 self.layout.prop(self, "taper")
                 self.layout.prop(self, "inset")
@@ -372,12 +377,14 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
 
     def parameters(self):
         return (self.distance, self.base if self.join else None,
-                sketch_ops.region_request(self.mode) if self.multi else False, self.taper, self.inset)
+                sketch_ops.region_request(self.mode) if self.multi else False, self.taper, self.inset,
+                self.symmetric, self.back)
 
     def extras(self):
+        sides = {"symmetric": self.symmetric, "back": self.back}
         if not self.solid_face:
-            return {}
-        return {"taper": self.taper, "inset": self.inset, "deltas": list(self.deltas) if self.multi else []}
+            return sides
+        return {"taper": self.taper, "inset": self.inset, "deltas": list(self.deltas) if self.multi else [], **sides}
 
     def request(self, context):
         distance, base, region, *_ = self.parameters()
@@ -399,10 +406,14 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             _outlines.pop(key, None)
             return
         lines = []
+        back = -copysign(curves.back_length(self.distance, self.symmetric, self.back), self.distance)
         for path, directions in self.paths:
             lifted = [point + direction * self.distance for point, direction in zip(path, directions)]
+            foot = [point + direction * back for point, direction in zip(path, directions)] if back else path
             lines.extend(point for pair in pairwise(lifted) for point in pair)
-            lines.extend((path[0], lifted[0], path[-1], lifted[-1]))
+            if back:
+                lines.extend(point for pair in pairwise(foot) for point in pair)
+            lines.extend((foot[0], lifted[0], foot[-1], lifted[-1]))
         _outlines[key] = lines
 
     def update_header(self, context):
@@ -413,6 +424,10 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         if self.multi:
             names = {key: name for key, name, _ in sketch_ops.EXTRUDE_MODES}
             mode += f"   ·   {names[self.mode]} (R)"
+        sides = "   ·   Both Sides (Tab)" if self.symmetric else "   ·   One Side (Tab)"
+        if not self.symmetric and self.back >= 0.001:
+            sides = f" + {self.back:.2f} mm{sides.replace('One Side', 'Two Sides')}"
+        mode = sides + mode
         if not self.after:
             self.length = self.distance
         context.area.header_text_set(f"{self.title}{count}   {self.distance:.2f} mm{mode}")
@@ -556,6 +571,11 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             return {"PASS_THROUGH"}
         if event.type == "LEFTMOUSE" and any(arrow.is_highlight for arrow in self.face_arrows()):
             return {"PASS_THROUGH"}   # a face arrow takes the drag
+        if event.type == "TAB" and event.value == "PRESS":
+            self.symmetric = not self.symmetric
+            self.check(context)
+            self.area.tag_redraw()
+            return {"RUNNING_MODAL"}
         if event.value == "PRESS" and event.type not in KEEPS_PANEL:
             # Anything else (a click on the model, a key, a menu): done adjusting, the event goes on to Blender.
             self.end_after(context)
@@ -594,6 +614,8 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         if event.type == "J" and event.value == "PRESS" and self.base is not None:
             self.body = "NEW" if self.join else "SAME"
             self.remember_choices()
+        elif event.type == "TAB" and event.value == "PRESS":
+            self.symmetric = not self.symmetric
         elif event.type == "R" and event.value == "PRESS" and self.multi:
             self.mode = MODE_ORDER[(MODE_ORDER.index(self.mode) + 1) % len(MODE_ORDER)]
             self.remember_choices()

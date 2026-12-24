@@ -9,9 +9,10 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d, region_2d_to_locat
 from mathutils import Vector
 
 from . import (
-    BOOLEAN_KEY, BREP_KEY, BOOLEANS, BOX_CENTER_KEY, CUT_PHASE_KEY, DIMENSIONS_KEY, PRIMITIVE_FIELDS, PRIMITIVE_KEY, arrays, boolean_request, build_boolean, chamfers, curve_cut, curves, direct,
+    BOOLEAN_KEY, BREP_KEY, BOOLEANS, BOX_CENTER_KEY, CUT_PHASE_KEY, DIMENSIONS_KEY, PRIMITIVE_FIELDS, PRIMITIVE_KEY, arrays, boolean_operands, boolean_request, chamfers, curve_cut, curves, direct,
     FROZEN_KEY, STALE_KEY, direct_features, direct_steps, face_tools, history_inputs, history_object, history_upstream, millimeters_per_unit, mirror, operands,
     placement, primitive_request, rebuild_history, sketch_ops, surfaces, update_primitive, viewport,
+    run_engine, with_origin,
 )
 from . import bridge, bridge_surface, history_highlight, history_remove, operation_preview, snapping, surface_edit
 
@@ -58,13 +59,14 @@ def update_preview(options, context):
             request = primitive_request(kind, dimensions, direct_steps(node), centered=bool(node.get(BOX_CENTER_KEY)))
             matrix.translation = offset @ (Vector(values["position"]) / millimeters_per_unit(context.scene))
         elif action == "boolean":
-            request = boolean_request(context, values["operation"], *operands(node), cut_phase=node.get(CUT_PHASE_KEY, 0.0))
+            request = with_origin(node, boolean_request(context, values["operation"], *boolean_operands(node),
+                                                        cut_phase=node.get(CUT_PHASE_KEY, 0.0)))
         elif action == "face_offset":
             steps = direct_steps(node)
             steps[options.index] = (fixed["kind"], values["distance"])
             request = primitive_request("CYLINDER", node[DIMENSIONS_KEY], steps)
         elif action == "array":
-            request = arrays.array_request(context, *operands(node), {**values, **fixed})
+            request = with_origin(node, arrays.array_request(context, *operands(node), {**values, **fixed}))
         elif action == "extrude_curve":
             request = curves.extrusion_request(context, node.cad_workbench_operand_a, **values)
         elif action == "extrude_region":
@@ -76,7 +78,8 @@ def update_preview(options, context):
                 context, node.cad_workbench_operand_a, distance=values["distance"], **topology,
                 along_normal=bool(node.get(sketch_ops.FACE_NORMAL_KEY)),
                 join_target=join_target,
-                region=sketch_ops.region_request(sketch_ops.extrusion_mode(node)), **sketch_ops.extrusion_extras(node),
+                region=sketch_ops.region_request(sketch_ops.extrusion_mode(node)),
+                **{**sketch_ops.extrusion_extras(node), "symmetric": values["symmetric"], "back": values["back"]},
             )
         elif action == "loop_split":
             request = face_tools.loop_request(node.cad_workbench_operand_a[BREP_KEY], loop_step(node, values))
@@ -147,6 +150,8 @@ class CADWORKBENCH_PG_history_options(bpy.types.PropertyGroup):
     position: FloatVectorProperty(name="Position (mm)", size=3, subtype="XYZ", precision=3, update=update_preview)
     distance: FloatProperty(name="Distance (mm)", precision=3, update=update_preview)
     axis: EnumProperty(name="Direction", items=curves.EXTRUSION_AXES, update=update_preview)
+    symmetric: curves.symmetric_property(update=update_preview)
+    back: curves.back_property(update=update_preview)
     merge_flush: BoolProperty(name="Merge Flush Faces", default=True, update=update_preview,
                               description=direct_features.MERGE_FLUSH_TOOLTIP)
     profile: EnumProperty(name="Profile", items=direct_features.FILLET_PROFILES, update=update_preview)
@@ -241,7 +246,7 @@ def parameters(context, obj, index):
             return "", {}, {}
         return "split", dict(face=step["face"], origin=step["plane"][0], normal=step["plane"][1]), {}
     elif curves.FACE_EXTRUSION_KEY in obj:
-        values = {"distance": obj[curves.EXTRUSION_KEY]}
+        values = {"distance": obj[curves.EXTRUSION_KEY], **curves.extrusion_sides(obj)}
         if not obj.get(sketch_ops.FACE_SET_KEY):
             values["face"] = obj[curves.FACE_EXTRUSION_KEY]
         if obj.get(sketch_ops.FACE_NORMAL_KEY):
@@ -249,7 +254,7 @@ def parameters(context, obj, index):
         return "extrude_region", values, {}
     elif curves.EXTRUSION_KEY in obj:
         return "extrude_curve", {"axis": obj.get(curves.EXTRUSION_AXIS_KEY, "PROFILE"),
-                                 "distance": obj[curves.EXTRUSION_KEY]}, {}
+                                 "distance": obj[curves.EXTRUSION_KEY], **curves.extrusion_sides(obj)}, {}
     return "", {}, {}
 
 
@@ -412,7 +417,7 @@ def draw_settings(context, layout):
         panel.label(text=text, icon="FACESEL")
         return
     if action == "boolean":
-        for text, source in zip(("A", "B"), operands(obj)):
+        for text, source in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", boolean_operands(obj)):
             panel.label(text=f"{text} · {source.name if source else 'Missing'}", icon="OBJECT_DATA")
     if action == "direct_feature" and args["kind"] == "FILLET":
         if args["edge_set"]:
@@ -446,6 +451,8 @@ def draw_settings(context, layout):
             fields.remove("end_radius")
         if options.profile != "ROUND" and "overdrive" in fields:
             fields.remove("overdrive")
+    if "symmetric" in fields and options.symmetric:
+        fields.remove("back")   # the second side follows Distance
     for field in fields:
         widget = numeric_widget(options, field, values[field])
         if field == "distance" and "profile" in values:
@@ -559,7 +566,8 @@ class CADWORKBENCH_OT_history_apply(bpy.types.Operator):
             elif action == "boolean":
                 kind = values["operation"]
                 if kind != obj[BOOLEAN_KEY]:
-                    result = build_boolean(context, kind, *operands(obj), cut_phase=obj.get(CUT_PHASE_KEY, 0.0))
+                    result = run_engine(context, with_origin(obj, boolean_request(
+                        context, kind, *boolean_operands(obj), cut_phase=obj.get(CUT_PHASE_KEY, 0.0))))
                     rebuild_history(context, {obj: {**result, "boolean_kind": kind}}, shift=(0, 0, 0))
                     obj[BOOLEAN_KEY] = kind
             elif action == "loop_split":

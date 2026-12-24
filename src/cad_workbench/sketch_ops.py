@@ -134,17 +134,22 @@ def region_request(mode):
 
 
 def extrusion_extras(feature):
-    """Taper, Inset and per-face extra lengths of a face extrusion step, as build/request keyword arguments."""
+    """The second side, Taper, Inset and per-face extra lengths of a face or region extrusion step, as
+    build/request keyword arguments."""
+    sides = curves.extrusion_sides(feature)
     if not feature.get(FACE_NORMAL_KEY):
-        return {}
+        return sides
     deltas = list(feature.get(FACE_DELTAS_KEY, ()))
     if len(deltas) != len(feature.get(FACE_SET_KEY, ())):
         deltas = []
     return {"taper": float(feature.get(FACE_TAPER_KEY, 0.0)), "inset": float(feature.get(FACE_INSET_KEY, 0.0)),
-            "deltas": deltas}
+            "deltas": deltas, **sides}
 
 
-def store_extras(obj, taper=0.0, inset=0.0, deltas=()):
+def store_extras(obj, taper=0.0, inset=0.0, deltas=(), symmetric=False, back=0.0):
+    curves.store_sides(obj, symmetric, back)
+    if not obj.get(FACE_NORMAL_KEY):
+        return
     obj[FACE_TAPER_KEY], obj[FACE_INSET_KEY] = float(taper), float(inset)
     if any(abs(value) > 1e-9 for value in deltas):
         obj[FACE_DELTAS_KEY] = [float(value) for value in deltas]
@@ -171,7 +176,7 @@ def body_target(obj, body):
 
 
 def update_face_extrusion(context, obj, distance, mode, face=None, body=None, **extras):
-    """Rebuild an existing face extrusion step with a new distance, mode, Taper, Inset or per-face lengths
+    """Rebuild an existing face extrusion step with a new distance, mode, second side, Taper, Inset or face lengths
     (History settings, the panel left open after the drag). Extras not given keep their stored values.
     `body`: "NEW" or "SAME" (EXTRUDE_BODIES), None keeps what the step has."""
     before = extrusion_join_target(obj)
@@ -179,7 +184,7 @@ def update_face_extrusion(context, obj, distance, mode, face=None, body=None, **
     faces = obj.get(FACE_SET_KEY, ())
     along_normal = bool(obj.get(FACE_NORMAL_KEY))
     mode = mode if faces and along_normal else "SEPARATE"
-    extras = {**extrusion_extras(obj), **extras} if along_normal else {}
+    extras = {**extrusion_extras(obj), **extras}
     result = build_face_extrusion(context, obj.cad_workbench_operand_a,
                                   faces[0] if faces else face or obj[curves.FACE_EXTRUSION_KEY], distance,
                                   along_normal=along_normal, join_target=target, faces=faces,
@@ -190,8 +195,7 @@ def update_face_extrusion(context, obj, distance, mode, face=None, body=None, **
         obj[curves.FACE_EXTRUSION_KEY] = face
     if faces and along_normal:
         obj[FACE_REGION_KEY] = "" if mode == "SEPARATE" else mode
-    if along_normal:
-        store_extras(obj, **extras)
+    store_extras(obj, **extras)
     if target != before:
         # The body it starts from is used up by Same Body and stands on its own again with New Body.
         obj[FACE_JOIN_KEY] = target is not None
@@ -208,7 +212,8 @@ def extrusion_topology(feature):
 
 
 def face_extrusion_request(context, source, face, distance, pending=None, *, along_normal=False,
-                           join_target=None, brep=None, faces=(), region=False, taper=0.0, inset=0.0, deltas=()):
+                           join_target=None, brep=None, faces=(), region=False, taper=0.0, inset=0.0, deltas=(),
+                           symmetric=False, back=0.0):
     if source is None or not (brep or source.get(BREP_KEY)):
         raise ValueError("The source face is missing.")
     pending = pending or {}
@@ -217,6 +222,8 @@ def face_extrusion_request(context, source, face, distance, pending=None, *, alo
         "action": "EXTRUDE_FACE", "brep": data["brep"] if data is not None else brep or source[BREP_KEY],
         "face": face, "distance": distance, "along_normal": along_normal,
     }
+    if (length := curves.back_length(distance, symmetric, back)) > 0:
+        request["back"] = length
     if faces:
         request["faces"] = list(faces)
         if region:
@@ -278,7 +285,7 @@ def add_face_extrusion(context, source, face, distance, result, *, sketch=False,
             obj[FACE_REGION_KEY] = region if isinstance(region, str) else "REGION"
     if along_normal:
         obj[FACE_NORMAL_KEY] = True
-        store_extras(obj, **extras)
+    store_extras(obj, **extras)
     if join_target is not None:
         obj[FACE_JOIN_KEY] = True
         if join_target != source:
@@ -317,6 +324,8 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
     target: StringProperty(options={"HIDDEN"})
     face: IntProperty(name="Face", default=1, min=1)
     distance: FloatProperty(name="Distance (mm)", default=25)
+    symmetric: curves.symmetric_property(options={"SKIP_SAVE"})
+    back: curves.back_property(options={"SKIP_SAVE"})
     mode: EnumProperty(name="Mode", items=EXTRUDE_MODES, default="REGION")
     taper: FloatProperty(name="Taper (°)", description="Walls lean in by this angle (out when negative)",
                          soft_min=-60, soft_max=60, min=-89, max=89)
@@ -332,6 +341,7 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
             self.mode, self.body = extrusion_mode(obj), extrusion_body(obj)
             extras = extrusion_extras(obj)
             self.taper, self.inset = extras.get("taper", 0.0), extras.get("inset", 0.0)
+            self.symmetric, self.back = extras["symmetric"], extras["back"]
         elif not self.properties.is_property_set("face"):
             selection = context.window_manager.cad_workbench_selection
             if selection.body == context.active_object and selection.face_indices:
@@ -353,6 +363,7 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
         else:
             self.layout.prop(self, "face")
         self.layout.prop(self, "distance")
+        curves.draw_sides(self.layout, self)
         if obj is not None and obj.get(FACE_NORMAL_KEY):
             self.layout.prop(self, "taper")
             self.layout.prop(self, "inset")
@@ -365,12 +376,13 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
         source = obj.cad_workbench_operand_a if obj is not None else context.active_object
         try:
             if obj is None:
-                result = build_face_extrusion(context, source, self.face, self.distance)
-                add_face_extrusion(context, source, self.face, self.distance, result)
+                sides = {"symmetric": self.symmetric, "back": self.back}
+                result = build_face_extrusion(context, source, self.face, self.distance, **sides)
+                add_face_extrusion(context, source, self.face, self.distance, result, **sides)
             else:
                 # History's Apply passes only what its panel shows: the rest stays as the step has it.
-                given = [key for key in ("taper", "inset", "body") if self.properties.is_property_set(key)]
-                extras = {key: getattr(self, key) for key in given} if obj.get(FACE_NORMAL_KEY) else {}
+                fields = ("symmetric", "back", *(("taper", "inset", "body") if obj.get(FACE_NORMAL_KEY) else ()))
+                extras = {key: getattr(self, key) for key in fields if self.properties.is_property_set(key)}
                 mode = self.mode if self.properties.is_property_set("mode") else extrusion_mode(obj)
                 update_face_extrusion(context, obj, self.distance, mode, face=self.face, **extras)
         except curves.ERRORS as error:
@@ -618,6 +630,9 @@ def apply_curve_wires(context, obj, wires):
             bpy.data.objects.remove(piece, do_unlink=True)
         raise
     if wires:
+        parts = [obj, *pieces]
+        for piece in parts:
+            curves.make_points_editable(context, piece, apart=parts)
         curves.select_curve(context, obj)
     else:
         obj.hide_set(True)

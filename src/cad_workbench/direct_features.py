@@ -12,8 +12,8 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Vector
 
 from . import (
-    ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY, BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, PRIMITIVE_KEY, SURFACE_KEY, apply_solid,
-    drag_resolution, hide_history_source, millimeters_per_unit, rebuild_history, run_engine,
+    ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY, BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, ORIGIN_KEY, PRIMITIVE_KEY, SURFACE_KEY, apply_solid,
+    boolean_operands, drag_resolution, hide_history_source, millimeters_per_unit, rebuild_history, run_engine,
     solid_payload, start_engine_request,
 )
 from . import cad_interaction, chamfers, direct, operation_preview, sketch_editor, viewport
@@ -113,14 +113,16 @@ def union_context(context, source, pending, updated_settings):
         original = previous
     if original is None or pending.get(original, {}).get("boolean_kind", original.get(BOOLEAN_KEY)) != "FUSE":
         return None
-    operands = original.cad_workbench_operand_a, original.cad_workbench_operand_b
+    operands = boolean_operands(original)
     if any(obj is None or BREP_KEY not in obj for obj in operands):
         return None
     if any(not pending[obj]["solid"] if obj in pending else obj.get(SURFACE_KEY) for obj in operands):
         return None   # a Union with an open body: its operands are not solids to be fused again
     payload = []
+    origin = original.get(ORIGIN_KEY, (0.0, 0.0, 0.0))   # the Union is kept from its own origin: so are its operands
     for obj in operands:
         operand = solid_payload(context, obj, pending[obj]["brep"] if obj in pending else None)
+        operand["matrix"] = [[*row[:3], row[3] - start] for row, start in zip(operand["matrix"], origin)]
         operand["cylinder"] = obj.get(PRIMITIVE_KEY) == "CYLINDER"
         payload.append(operand)
     data = {"operands": payload}
@@ -271,6 +273,44 @@ def push_offset(context, obj):
         except ReferenceError:
             continue
     return 0.0
+
+
+def open_edge_panel(context):
+    """The Fillet or Chamfer whose settings panel is open in this view for edges picked on a body (not a History
+    step, whose edge numbers belong to its hidden source), as (operator, body), or None."""
+    for panel in viewport_dialog._open_panels:
+        operator = panel.operator
+        try:
+            if panel.area != context.area or getattr(operator, "target", ""):
+                continue
+            if isinstance(operator, CADWORKBENCH_OT_direct_feature):
+                body = getattr(operator, "dialog_object", None)
+                if operator.kind in {"FILLET", "CHAMFER"} and not operator.drag and body is not None:
+                    return operator, body
+            elif isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer):
+                if (body := getattr(operator, "source", None)) is not None:
+                    return operator, body
+        except ReferenceError:
+            continue
+    return None
+
+
+def panel_edges(operator):
+    if operator.edge_set:
+        return tuple(json.loads(operator.edge_set))
+    return (operator.edge if isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer) else operator.element,)
+
+
+def set_panel_edges(context, operator, edges):
+    """Go on with other edges in an open Fillet or Chamfer panel; its preview is built anew."""
+    if isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer):
+        operator.edge = edges[0]
+    else:
+        operator.element = edges[0]
+        if len(edges) > 1:
+            operator.profile = "ROUND"   # the other profiles take a single edge
+    operator.edge_set = json.dumps(list(edges)) if len(edges) > 1 else ""
+    operator.check(context)
 
 
 def concave_selection(context):

@@ -25,6 +25,22 @@ def visible(context):
     return _display.get(key)
 
 
+def continued(context):
+    """The session uids of the bodies the preview on screen stands for as their next step: Live mirrors of them
+    show it too. The cutter of a Cut is replaced by the preview as well, but its mirrors stay as they are."""
+    key = context.area.as_pointer()
+    session, shown = _sessions.get(key), _display.get(key)
+    if session is None or shown is None:
+        return frozenset()
+    return shown[2] if session.continues is None else session.continues
+
+
+def mirrored(context):
+    """(source, settings) when the preview on screen is a mirror copy of a visible body, else None."""
+    session = _sessions.get(context.area.as_pointer())
+    return session.mirrors if session is not None else None
+
+
 class OperationPreview:
     def __init__(self, context, *, replace=(), matrix=None, overlay_only=False):
         self.window, self.area, self.workspace = context.window, context.area, context.workspace
@@ -36,7 +52,9 @@ class OperationPreview:
         _sessions[self.key] = self
         self.closed = False
         self.replace = frozenset(obj.session_uid for obj in replace)
+        self.continues = None   # None: every replaced body (see continued)
         self.overlay_only = overlay_only
+        self.mirrors = None   # (source, settings) while the preview is a mirror copy (mirror.welded_operation)
         self.matrix = Matrix.Identity(4) if matrix is None else matrix.copy()
         self.request = self.completed = self.result = self.job = self.in_flight = None
         self.model = None

@@ -697,10 +697,20 @@ class DialogPanel:
 
                             self.drag = FieldDrag(tension, event, self.display_value(*tension)[0])
                         return {"RUNNING_MODAL"}
+                    self.passed_press = True
                     return {"PASS_THROUGH"}
+                self.passed_press = False
+            elif (event.value == "CLICK_DRAG" and self.pressed is None and self.drag is None
+                    and not cad_ui.inside_box(mouse, panel)):
+                return {"PASS_THROUGH"}   # a box selection beside the panel
             elif event.value == "RELEASE":
                 drag, self.drag = self.drag, None
                 pressed_widget, self.pressed = self.pressed, None
+                if drag is None and pressed_widget is None and getattr(self, "passed_press", False):
+                    # The press went past the panel (a button in the sidebar, a click in the viewport): its release
+                    # must follow, or the sidebar's toggle stays held and takes no clicks for a while.
+                    self.passed_press = False
+                    return {"PASS_THROUGH"}
                 if pressed_widget is not None and pressed_widget[0] == "BADGE":
                     if drag is not None:
                         drag.finish(context)

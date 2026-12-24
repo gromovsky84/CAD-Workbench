@@ -38,7 +38,7 @@ def point_on_axis(region, view, pixel, origin, direction):
 
 
 def snap_grid_distance(context, plane, origin, direction, distance):
-    frame, spacing = snapping.sketch_grid(context, plane)
+    frame, spacing = snapping.visible_grid(context, plane)
     inverse = frame.inverted_safe()
     local_direction = inverse.to_3x3() @ direction
     axis = max(range(3), key=lambda index: abs(local_direction[index]))

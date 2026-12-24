@@ -12,8 +12,8 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Vector
 
 from . import (
-    BREP_KEY, SURFACE_KEY, apply_solid, cad_matrix, hide_history_source,
-    rebuild_history, run_engine, solid_payload, start_engine_request,
+    BREP_KEY, SURFACE_KEY, apply_solid, cad_matrix, hide_history_source, placement,
+    rebuild_history, run_engine, solid_payload, start_engine_request, with_origin,
 )
 from . import cad_interaction, curves, operation_preview, sketch_editor, snapping, viewport
 from .sketch_ops import region_sources
@@ -197,7 +197,7 @@ def loft_inputs(obj):
                 yield from region_sources(source)
 
 
-def surface_request(context, sources, config, pending=None, changed_profiles=None):
+def surface_request(context, sources, config, pending=None, changed_profiles=None, *, target=None):
     pending = pending or {}
     changed_profiles = changed_profiles or {}
     kind = config["kind"]
@@ -247,11 +247,11 @@ def surface_request(context, sources, config, pending=None, changed_profiles=Non
             request["tension"] = tuple(config["tension"])
         if "seam_smoothing" in config:
             request["seam_smoothing"] = config["seam_smoothing"]
-    return request
+    return with_origin(target, request)
 
 
-def build(context, sources, config, pending=None, changed_profiles=None):
-    return run_engine(context, surface_request(context, sources, config, pending, changed_profiles))
+def build(context, sources, config, pending=None, changed_profiles=None, *, target=None):
+    return run_engine(context, surface_request(context, sources, config, pending, changed_profiles, target=target))
 
 
 def consumed_sources(sources, config):
@@ -265,14 +265,14 @@ def consumed_sources(sources, config):
 def apply(context, kind, sections, *, ruled=False, tangent=False, target=None):
     sources = [obj for obj, _ in sections]
     config = {"kind": kind, "faces": [face for _, face in sections], "ruled": ruled, "tangent": tangent}
-    result = build(context, sources, config)
+    result = build(context, sources, config, target=target)
     return store_surface(context, sources, config, result, target)
 
 
 def store_surface(context, sources, config, result, target):
     if target is None:
         kind = config["kind"]
-        target = apply_solid(context, f"CAD {FEATURES[kind]}", result)
+        target = apply_solid(context, f"CAD {FEATURES[kind]}", result, center=True)
         for obj in consumed_sources(sources, config):
             hide_history_source(context, obj)
         cad_interaction.clear_selection(context)
@@ -408,7 +408,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
         self.from_dialog = True
         if operation_preview.available(context):
             self.preview = operation_preview.OperationPreview(
-                context, replace=(obj,) if obj else (), matrix=obj.matrix_world if obj else None,
+                context, replace=(obj,) if obj else (), matrix=placement(obj) if obj else None,
             )
             self.check(context)
         return (viewport_dialog.start(self, context, None)
@@ -419,7 +419,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             try:
                 target = bpy.data.objects.get(self.target) if self.target else None
                 sources, config = self.build_spec(context, target)
-                preview.queue(surface_request(context, sources, config))
+                preview.queue(surface_request(context, sources, config, target=target))
             except curves.ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
@@ -576,7 +576,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             sources, config = self.build_spec(context, target)
             if getattr(self, "from_dialog", False) and context.window is not None and context.area is not None:
                 return self.start_calculation(context, sources, config, target)
-            store_surface(context, sources, config, build(context, sources, config), target)
+            store_surface(context, sources, config, build(context, sources, config, target=target), target)
         except curves.ERRORS as error:
             self.cancel(context)
             self.report({"ERROR"}, str(error))
@@ -587,7 +587,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
         from . import cad_ui
 
         self.sources, self.config = sources, config
-        self.request = surface_request(context, self.sources, self.config)
+        self.request = surface_request(context, self.sources, self.config, target=target)
         self.output = target
         self.previous_brep = target[BREP_KEY] if target else None
         self.area = context.area
@@ -642,7 +642,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
             job, self.job = self.job, None
             result = job.result()
-            if surface_request(context, self.sources, self.config) != self.request or (
+            if surface_request(context, self.sources, self.config, target=self.output) != self.request or (
                 self.output is not None and self.output.get(BREP_KEY) != self.previous_brep
             ):
                 raise ValueError("A Loft input changed during calculation. Run Loft again.")
@@ -742,7 +742,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             return
         self.sources = tuple(sources)
         self.config.update(faces=faces, guide_count=count)
-        self.request = surface_request(context, self.sources, self.config)
+        self.request = surface_request(context, self.sources, self.config, target=self.output)
         self.preview.queue(self.request)
         self.confirm_pending = False
         self.update_header()
@@ -781,7 +781,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                         modes = [key for key, _, _ in CONTINUITIES]
                         current = self.config["continuity"][side]
                         self.config["continuity"][side] = modes[(modes.index(current) + 1) % len(modes)]
-                        self.request = surface_request(context, self.sources, self.config)
+                        self.request = surface_request(context, self.sources, self.config, target=self.output)
                         self.preview.queue(self.request)
                         self.confirm_pending = False
                         self.update_header()
@@ -800,7 +800,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
     def finish_preview(self, context):
-        if surface_request(context, self.sources, self.config) != self.request or (
+        if surface_request(context, self.sources, self.config, target=self.output) != self.request or (
                 self.output is not None and self.output.get(BREP_KEY) != self.previous_brep
         ):
             raise ValueError("A Loft input changed. Run Loft again.")

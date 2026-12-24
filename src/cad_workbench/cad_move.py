@@ -15,6 +15,7 @@ from . import cad_interaction, curves, face_tools, sketch_editor, snapping, view
 
 _move_gizmo = {}
 _move_axes = {}   # area pointer -> axis (0, 1, 2) a running move is locked to with X / Y / Z
+_moving = {}   # area -> {session uid: world matrix before the move}
 
 
 def locked_axis(context):
@@ -153,6 +154,11 @@ def finish_transform(context, originals, moved):
     return bool(changed)
 
 
+def moving(area):
+    """The bodies being moved in this viewport now: session uid -> world matrix before the move."""
+    return _moving.get(area.as_pointer(), {})
+
+
 class MoveModal:
     def start_move(self, context, event, *, axis=None, drag=False, sketch_curves=False):
         from . import cad_ui
@@ -167,6 +173,7 @@ class MoveModal:
             if not any(obj in parent.children_recursive for parent in selected if parent != obj)
         }
         self.exclude = selected | {child for obj in selected for child in obj.children_recursive}
+        _moving[self.area.as_pointer()] = {obj.session_uid: obj.matrix_world.copy() for obj in self.exclude}
         self.locations = {}
         for obj, world in self.originals.items():
             if obj.parent is None:
@@ -291,6 +298,7 @@ class MoveModal:
         from . import cad_ui
 
         _move_axes.pop(self.area.as_pointer(), None)
+        _moving.pop(self.area.as_pointer(), None)
         snapping.show_axis_cue(context)
         self.area.header_text_set(None)
         cad_ui.set_active_tool(context)
@@ -705,6 +713,7 @@ def register():
 
 
 def unregister():
+    _moving.clear()
     _move_gizmo.clear()
     _move_axes.clear()
     bpy.utils.unregister_class(CADWORKBENCH_OT_align_by_surface)

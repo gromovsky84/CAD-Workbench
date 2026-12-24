@@ -13,13 +13,15 @@ import json
 
 import bpy
 import gpu
+import numpy as np
 from bpy.props import EnumProperty, FloatProperty, FloatVectorProperty, StringProperty
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 from . import (HISTORY_HIDDEN_KEY, apply_solid, cad_interaction, curves, hide_history_source, history_consumers,
-               history_inputs, history_upstream, millimeters_per_unit, operation_preview, placement,
-               rebuild_history, run_engine, show_history_source, snapping, solid_payload, viewport)
+               history_inputs, history_upstream, millimeters_per_unit, operation_preview, origin_matrix,
+               placement, rebuild_history, run_engine, show_history_source, snapping, solid_payload, viewport,
+               with_origin)
 from . import viewport_dialog
 
 
@@ -165,6 +167,197 @@ def on_consumed(context, obj):
     """Called when a step hides its source body (__init__.hide_history_source)."""
     if any(MIRROR_KEY in item or ARRAY_KEY in item for item in context.scene.objects):
         schedule_follow()
+
+
+# ---------------------------------------------------------------- live previews
+
+def reflection(settings, units):
+    """The world matrix of the mirror's reflection (engine.mirror_plane), in scene units (4x4 numpy, float64)."""
+    normal = np.array(settings["normal"] if settings["plane"] == "CUSTOM" else PLANE_NORMALS[settings["plane"]],
+                      dtype=np.float64)
+    normal /= np.linalg.norm(normal)
+    distance = (np.dot(settings["origin"], normal) + settings["offset"]) / units
+    matrix = np.identity(4)
+    matrix[:3, :3] -= 2 * np.outer(normal, normal)
+    matrix[:3, 3] = 2 * distance * normal
+    return matrix
+
+
+def copy_reflection(mirror, units):
+    """The reflection that takes the original to where the copy stands now, in world space."""
+    # The copy's own placement: it can have been moved since, and its B-rep has its own origin.
+    own = np.array(mirror.matrix_world @ origin_matrix(mirror).inverted_safe())
+    size = max(1.0, np.abs(np.array(mirror.matrix_world)[:3, 3]).max())
+    if np.abs(own - np.identity(4)).max() <= 1e-6 * size:
+        own = np.identity(4)   # not moved: only float32 rounding, which would part the halves
+    return own @ reflection(settings_of(mirror), units)
+
+
+def welded(across, matrix, geometry):
+    """`geometry`, drawn under `matrix`, reflected by `across` (world) and joined to it along the mirror plane
+    (Geometry.welded), or None when the halves do not touch. The gap it closes is only what float32 coordinates
+    leave: a few millionths of the size and position."""
+    placed = np.array(matrix, dtype=np.float64)
+    scale = np.linalg.norm(placed[:3, :3], axis=0).min()
+    if not geometry.triangles or scale < 1e-9:
+        return None
+    extent = max(max(abs(low), abs(high)) for low, high in geometry.bounds)
+    reach = 2e-6 * (extent + max(np.abs(placed[:3, 3]).max(), np.abs(across[:3, 3]).max()) / scale)
+    return geometry.welded(np.linalg.inv(placed) @ across @ placed, reach)
+
+
+def same_body(matrix, geometry, twin_matrix, twin):
+    """Whether `twin` shows the body `geometry` holds, with the same face, edge and point numbers. Not while the
+    copy still waits to be recomputed after a change of the original."""
+    if (list(geometry.types) != list(twin.types) or len(geometry.edges) != len(twin.edges)
+            or len(geometry.points) != len(twin.points)
+            or [list(edges) for edges in geometry.face_edges] != [list(edges) for edges in twin.face_edges]):
+        return False
+
+    def world(placement, points):
+        placed = np.array(placement, dtype=np.float64)
+        return np.asarray(points, dtype=np.float64).reshape((-1, 3)) @ placed[:3, :3].T + placed[:3, 3]
+
+    def ends(model, last):
+        return [edge[last] for edge in model.edges if edge]
+
+    first, second = world(matrix, geometry.points), world(twin_matrix, twin.points)
+    if not len(first):
+        return False
+    near = 1e-4 * np.ptp(first, axis=0).max() + 1e-6 * np.abs(first).max()
+    if np.abs(first - second).max() > near:
+        return False
+    if [len(edge) > 0 for edge in geometry.edges] != [len(edge) > 0 for edge in twin.edges]:
+        return False
+    a, b = world(matrix, ends(geometry, 0)), world(matrix, ends(geometry, -1))
+    c, d = world(twin_matrix, ends(twin, 0)), world(twin_matrix, ends(twin, -1))
+    if not len(a):
+        return True
+    along = np.maximum(np.abs(a - c).max(axis=1), np.abs(b - d).max(axis=1))
+    against = np.maximum(np.abs(a - d).max(axis=1), np.abs(b - c).max(axis=1))
+    return bool(np.minimum(along, against).max() <= near)
+
+
+def checked_twin(across, matrix, geometry, own_matrix, own):
+    """The welded twin of the original's mesh when it can stand in for the copy's mesh `own`, else None."""
+    if (twin := welded(across, matrix, geometry)) is None:
+        return None
+    # Points and edges are compared once for a pair of meshes, not on every redraw.
+    stamp = tuple(tuple(row) for row in own_matrix), tuple(tuple(row) for row in matrix)
+    kept = getattr(twin, "stands_for", None)
+    if kept is None or kept[0] is not own or kept[1] != stamp:
+        kept = twin.stands_for = own, stamp, same_body(own_matrix, own, matrix, twin)
+    return twin if kept[2] else None
+
+
+def resting_copies(context, objects, replaced, previews):
+    """What visible mirror copies that touch their original are drawn as while nothing is being changed: session
+    uid -> (matrix, geometry), the original's own mesh reflected and joined to it. The copy's own mesh serves
+    picking, and drawing when the halves stand apart or the original is hidden."""
+    drawn = {obj.session_uid: obj for obj in objects if obj.type == "EMPTY" and obj.session_uid not in replaced
+             and obj.session_uid not in previews}
+    units = millimeters_per_unit(context.scene)
+    result, visited = {}, set()
+
+    def placed(obj):
+        """(matrix, geometry) `obj` is drawn with. A mirror of a mirror joins on to the first one as drawn."""
+        uid = obj.session_uid
+        if uid not in visited:
+            visited.add(uid)
+            if MIRROR_KEY in obj and (found := twin_of(obj)) is not None:
+                result[uid] = found
+        return result.get(uid) or (obj.matrix_world, viewport.display_geometry(context, obj))
+
+    def twin_of(obj):
+        source = obj.cad_workbench_operand_a
+        if (source is None or source.session_uid not in drawn or settings_of(obj)["mode"] == "MERGE"
+                or any(viewport.deformation(item) is not None or viewport.get_feature_preview(item) is not None
+                       for item in (obj, source))):
+            return None
+        own = viewport.geometry(context, obj)
+        matrix, geometry = placed(source)
+        if own is None or geometry is None:
+            return None
+        twin = checked_twin(copy_reflection(obj, units), matrix, geometry, obj.matrix_world, own)
+        return (matrix, twin) if twin is not None else None
+
+    for obj in drawn.values():
+        if MIRROR_KEY in obj:
+            placed(obj)
+    return result
+
+
+def welded_operation(context, operation, objects, resting):
+    """The Mirror tool's own preview, joined to the original like the finished copy (see resting_copies)."""
+    if not operation or (mirrors := operation_preview.mirrored(context)) is None:
+        return operation
+    source, settings = mirrors
+    if source not in objects or source.session_uid in operation[2]:
+        return operation
+    matrix, geometry = resting.get(source.session_uid) or (source.matrix_world,
+                                                           viewport.display_geometry(context, source))
+    if geometry is None:
+        return operation
+    across = reflection(settings, millimeters_per_unit(context.scene))
+    twin = checked_twin(across, matrix, geometry, operation[0], operation[1])
+    return (matrix, twin, operation[2]) if twin is not None else operation
+
+
+def live_previews(context, objects, replaced, operation, extrusion):
+    """What the visible Live mirrors show while their original is being changed: session uid -> (matrix, geometry).
+
+    The preview of the original (`operation`, `extrusion`, a drag's feature preview, a move) is drawn a second
+    time, reflected: the engine computes nothing for the copy, and a cancelled tool leaves nothing to undo.
+    After OK the copy goes on showing the new step until _follow_timer has rebuilt it."""
+    from . import cad_move
+
+    mirrors = [obj for obj in objects if is_live(obj) and obj.session_uid not in replaced]
+    if not mirrors:
+        return {}
+    shown = {}
+    if operation:
+        shown.update(dict.fromkeys(operation_preview.continued(context), operation[:2]))
+    if extrusion and extrusion[2] is not None:
+        shown[extrusion[2]] = extrusion[:2]
+    moving = cad_move.moving(context.area)
+    consumers = history_consumers(context.scene) if bpy.app.timers.is_registered(_follow_timer) else None
+
+    def changed(mirror):
+        """(matrix, geometry) of the original as it is being changed, or None while nothing happens to it."""
+        source = mirror.cad_workbench_operand_a
+        if source is None:
+            return None
+        if source.session_uid in shown:
+            return shown[source.session_uid]
+        if (geometry := viewport.get_feature_preview(source)) is not None:
+            return source.matrix_world, geometry
+        if consumers is not None:
+            tip = live_tip(mirror, consumers)
+            if tip is not None and tip != source and (geometry := viewport.geometry(context, tip)) is not None:
+                return placement(tip), geometry
+        if source.session_uid in moving and source.matrix_world != moving[source.session_uid]:
+            if (geometry := viewport.geometry(context, source)) is not None:
+                return source.matrix_world, geometry
+        return None
+
+    units = millimeters_per_unit(context.scene)
+    result = {}
+    # A mirror of a mirror follows the first one, so go round until nothing more changes.
+    for _ in mirrors:
+        waiting = [mirror for mirror in mirrors if mirror.session_uid not in result]
+        for mirror in waiting:
+            if (found := changed(mirror)) is None:
+                continue
+            matrix, geometry = found
+            across = copy_reflection(mirror, units)
+            if (twin := welded(across, matrix, geometry)) is not None:
+                found = matrix, twin   # the halves touch: one matrix and shared points leave no gap
+            else:
+                found = Matrix(across.tolist()) @ matrix, geometry.mirrored()
+            result[mirror.session_uid] = shown[mirror.session_uid] = found
+        if len(waiting) == sum(mirror.session_uid not in result for mirror in mirrors):
+            break
+    return result
 
 
 # ---------------------------------------------------------------- plane picking and drawing
@@ -366,9 +559,9 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
             from .offset_interaction import OffsetControls
 
             self.controls = OffsetControls(context, self, source, obj)
-            # Engine results are in world millimetres: no object matrix.
+            # The plane's handle is in world millimetres: no object matrix. The copy is drawn from its own origin.
             self.controls.matrix = Matrix.Identity(4)
-            self.preview.matrix = Matrix.Identity(4)
+            self.preview.matrix = Matrix.Identity(4) if obj is None else origin_matrix(obj)
             self.check(context)
             self.plane_handle = bpy.types.SpaceView3D.draw_handler_add(draw_plane, (self,), "WINDOW", "POST_VIEW")
             context.window_manager.modal_handler_add(self)
@@ -490,7 +683,8 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
             if settings["mode"] == "MERGE":
                 replace += (source,)
             self.preview.replace = frozenset(item.session_uid for item in replace if item is not None)
-            self.preview.queue(mirror_request(context, source, settings))
+            self.preview.mirrors = (source, settings) if settings["mode"] != "MERGE" else None
+            self.preview.queue(with_origin(obj, mirror_request(context, source, settings)))
         except curves.ERRORS as error:
             self.preview.queue(None)
             self.preview.error = str(error)
@@ -511,11 +705,11 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
                 follow_live(context)
             source = self.source_object(context, obj)
             settings = self.settings(context, previous)
-            request = mirror_request(context, source, settings)
+            request = with_origin(obj, mirror_request(context, source, settings))
             result = (self.preview.take(request, wait=True) if self.preview is not None else None) \
                 or run_engine(context, request)
             if obj is None:
-                obj = apply_solid(context, "CAD Mirror", result)
+                obj = apply_solid(context, "CAD Mirror", result, center=True)
                 obj.cad_workbench_operand_a = source
             else:
                 rebuild_history(context, {obj: result})
@@ -553,7 +747,7 @@ class CADWORKBENCH_OT_mirror_apply(bpy.types.Operator):
                 follow_live(context)
             source = obj.cad_workbench_operand_a
             settings["mode"] = "MERGE"
-            result = build_mirror(context, source, settings)
+            result = run_engine(context, with_origin(obj, mirror_request(context, source, settings)))
             rebuild_history(context, {obj: result})
             obj[MIRROR_KEY] = json.dumps(settings)
             hide_history_source(context, source)

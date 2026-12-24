@@ -8,8 +8,8 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 from mathutils import Vector
 
-from . import (BREP_KEY, apply_solid, cad_matrix, hide_history_source, millimeters_per_unit, operands, rebuild_history,
-               run_engine, show_history_source, solid_payload)
+from . import (BREP_KEY, apply_solid, cad_matrix, hide_history_source, millimeters_per_unit, operands, placement,
+               rebuild_history, run_engine, show_history_source, solid_payload, with_origin)
 from .curves import is_profile, profile_payload
 from . import operation_preview, viewport
 from . import viewport_dialog
@@ -257,7 +257,7 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
         self.stretch = self.stretch_hover = None
         if operation_preview.available(context):
             self.preview = operation_preview.OperationPreview(
-                context, replace=(obj,) if obj is not None else (), matrix=obj.matrix_world if obj is not None else None,
+                context, replace=(obj,) if obj is not None else (), matrix=placement(obj) if obj is not None else None,
             )
             self.check(context)
         title = dict((key, label) for key, label, _ in ARRAY_TYPES)[self.kind]
@@ -452,7 +452,9 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
             else:
                 show_face(preview.area)
             try:
-                preview.queue(array_request(context, self.source_object, self.target_object, self.settings()))
+                step = bpy.data.objects.get(self.target) if self.target else None
+                preview.queue(with_origin(step, array_request(context, self.source_object, self.target_object,
+                                                              self.settings())))
             except ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
@@ -524,12 +526,12 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
             self.report({"ERROR"}, "Select the CAD object to copy, then make the path or surface active.")
             return {"CANCELLED"}
         try:
-            request = array_request(context, source, target, settings)
+            request = with_origin(obj, array_request(context, source, target, settings))
             preview = getattr(self, "preview", None)
             result = (preview.take(request) if preview is not None else None) or run_engine(context, request)
             if obj is None:
                 name = "CAD " + dict((key, label) for key, label, _ in ARRAY_TYPES)[self.kind]
-                obj = apply_solid(context, name, result)
+                obj = apply_solid(context, name, result, center=True)
                 obj.cad_workbench_operand_a = source
                 obj.cad_workbench_operand_b = target
                 if self.kind in SPATIAL_ARRAYS and not self.instances:
@@ -635,17 +637,19 @@ class CADWORKBENCH_OT_pick_radial_center(bpy.types.Operator):
     def update_header(self):
         mode = "On Surface" if self.on_surface else "Free"
         shortcut = " · S switches placement" if self.target else ""
-        self.area.header_text_set(f"Radial Array · {mode} · Pick center or Enter for cursor{shortcut}")
+        self.area.header_text_set(f"Radial Array · {mode} · Pick center or Enter for cursor{shortcut}"
+                                  + ("" if self.on_surface else " · Alt places freely"))
 
     def cancel(self, context):
-        from . import snapping
+        from . import primitive_draw, snapping
 
         show_face(self.area)
+        primitive_draw.clear_grid(self.area.as_pointer())
         snapping.show_axis_cue(context)
         self.area.header_text_set(None)
 
     def modal(self, context, event):
-        from . import cad_interaction, curves, snapping
+        from . import cad_interaction, curves, primitive_draw, sketch_editor, snapping
 
         pressed = event.value == "PRESS"
         if (context.area != self.area or context.scene != self.scene
@@ -656,6 +660,7 @@ class CADWORKBENCH_OT_pick_radial_center(bpy.types.Operator):
             self.on_surface = not self.on_surface
             self.update_header()
             show_face(self.area)
+            primitive_draw.clear_grid(self.area.as_pointer())
             return {"RUNNING_MODAL"}
         if context.region_data is None:
             return {"PASS_THROUGH"}
@@ -680,15 +685,27 @@ class CADWORKBENCH_OT_pick_radial_center(bpy.types.Operator):
             # The copied object itself is never the center: its own corners and faces sat under the pointer.
             exclude = (self.source,) if self.source is not None else ()
             hit = snapping.spatial_hit(context, event, exact=accept, visible_only=True, exclude=exclude,
-                                       active=snapping.GEOMETRY_MODES | {"FACE"})
-            if hit and hit[1] != "Face":
+                                       active=snapping.GEOMETRY_MODES | {"FACE"}, curved_face=True)
+            plane = self.plane
+            if (circle := circle_center_snap(context, pixel, exclude, hit)) is not None:
+                point, label = circle, "Circle Center"
+            elif hit and hit[1] != "Face":
                 point, label = hit[0], f"Array Center · {hit[1]}"
             elif (snapped := body_face_center(context, pixel, exclude)) is not None:
                 point, label = snapped, "Face Center"
             elif hit:
-                point = hit[0]
+                point, _, normal, surface = hit
+                # On a flat face the grid lies in the face, measured from the world origin; a curved one has none.
+                plane = (sketch_editor.face_plane(normal * normal.dot(point), normal)
+                         if surface is None and normal is not None else None)
             elif (raw := curves.plane_point(context, event, self.plane)) is not None:
                 point = self.plane @ (Vector(raw) / scale)
+            if event.alt:
+                primitive_draw.clear_grid(self.area.as_pointer())
+            elif plane is not None:
+                frame, step = primitive_draw.show_grid(context, plane)
+                if point is not None and label == "Array Center":
+                    point, label = primitive_draw.grid_point(frame, step, point), "Array Center · Grid"
         snapping.show_axis_cue(context, point, label)
         self.area.tag_redraw()   # the cue only moves when the view redraws
         if accept and event.type != "LEFTMOUSE":
@@ -715,6 +732,34 @@ def face_center_snap(context, obj, model, face, pixel):
     screen = location_3d_to_region_2d(context.region, context.region_data, world)
     reach = FACE_CENTER_REACH * max(1.0, context.preferences.system.ui_scale)
     return world if screen is not None and (screen - pixel).length <= reach else None
+
+
+def circle_center_snap(context, pixel, exclude, hit):
+    """The visible center of a round edge or curve near the pointer, unless the snap `hit` on geometry is nearer."""
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+
+    from . import cad_interaction, snapping
+
+    region, view = context.region, context.region_data
+    reach = FACE_CENTER_REACH * max(1.0, context.preferences.system.ui_scale)
+    if hit and hit[1] != "Face" and (screen := location_3d_to_region_2d(region, view, hit[0])) is not None:
+        reach = min(reach, (screen - pixel).length)
+    found = []
+    for obj in context.visible_objects:
+        if (obj in exclude or obj.hide_select or not cad_interaction.is_cad(obj)
+                or not obj.visible_get(viewport=context.space_data)):
+            continue
+        model = viewport.geometry(context, obj)
+        for center in model.circle_centers() if model is not None else ():
+            world = obj.matrix_world @ center
+            screen = location_3d_to_region_2d(region, view, world)
+            if screen is not None and (gap := (screen - pixel).length) <= reach:
+                found.append((gap, obj, world, screen))
+    if not found:
+        return None
+    visibility = snapping.SnapVisibility(context, exclude)
+    return next((world for _, obj, world, screen in sorted(found, key=lambda item: item[0])
+                 if visibility.exposed(obj, world, screen)), None)
 
 
 def body_face_center(context, pixel, exclude):

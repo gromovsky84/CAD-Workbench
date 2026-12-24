@@ -865,6 +865,8 @@ class CADWORKBENCH_OT_extrude_sketch_region(viewport_dialog.ViewportDialog, bpy.
     bl_label = "Extrude Sketch Region"
     bl_options = {"UNDO"}
     distance: FloatProperty(name="Distance (mm)", default=25, precision=3)
+    symmetric: curves.symmetric_property(options={"SKIP_SAVE"})
+    back: curves.back_property(options={"SKIP_SAVE"})
     join: BoolProperty(name="Join", description="Add the extrusion to the sketch's host body", options={"SKIP_SAVE"})
 
     @classmethod
@@ -889,6 +891,7 @@ class CADWORKBENCH_OT_extrude_sketch_region(viewport_dialog.ViewportDialog, bpy.
 
     def draw(self, context):
         self.layout.prop(self, "distance")
+        curves.draw_sides(self.layout, self)
         editing = session(context)
         if editing is not None and sketch_ops.extrusion_base(editing.anchor, anchor=editing.anchor) is not None:
             self.layout.prop(self, "join")
@@ -904,14 +907,17 @@ class CADWORKBENCH_OT_extrude_sketch_region(viewport_dialog.ViewportDialog, bpy.
                 self.report({"INFO"}, "The sketch has changed. Select the current region and press E.")
                 return {"CANCELLED"}
             base = sketch_ops.extrusion_base(editing.anchor, anchor=editing.anchor) if self.join else None
+            sides = {"symmetric": self.symmetric, "back": self.back}
             result = run_engine(context, sketch_ops.face_extrusion_request(
                 context, editing.anchor, face, self.distance, brep=regions["brep"], join_target=base,
+                **sides,
             ))
             region = save_regions(context, editing, regions)
         except curves.ERRORS as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
-        sketch_ops.add_face_extrusion(context, region, face, self.distance, result, sketch=True, join_target=base)
+        sketch_ops.add_face_extrusion(context, region, face, self.distance, result, sketch=True, join_target=base,
+                                      **sides)
         end(context)
         return {"FINISHED"}
 
@@ -1025,7 +1031,10 @@ def draw_view(context, editing):
                     curves.draw_control_polygon(obj, model)
                 model.draw_points(("sketch_points", obj.select_get()), model.shown_points(obj.select_get()),
                                   (0.93, 0.96, 1, 1), 6)
-                model.draw_selected_points(selection.selected_points(obj))
+                picked = selection.selected_points(obj)
+                if not picked and selection.body == obj and selection.kind == "POINT" and selection.index:
+                    picked = (selection.index,)   # a point that can be picked but not moved
+                model.draw_selected_points(picked)
 
 
 def draw_tools(layout, context):

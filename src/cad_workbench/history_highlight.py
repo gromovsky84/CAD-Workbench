@@ -10,8 +10,8 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
-from . import (HISTORY_FACES_KEY, PRIMITIVE_KEY, direct_features, direct_steps, face_tools, history_inputs,
-               move_topology, operands, placement, sketch_ops, surface_edit, viewport)
+from . import (HISTORY_FACES_KEY, ORIGIN_KEY, PRIMITIVE_KEY, direct_features, direct_steps, face_tools, history_inputs,
+               move_topology, operands, origin_matrix, placement, sketch_ops, surface_edit, viewport)
 
 
 COLOR = (0.25, 0.78, 1.0)
@@ -44,7 +44,9 @@ def history_path(root, node):
 
 def geometry_frame(step):
     """The world frame a step's B-rep was computed in: its source's for a step that edits one body (it is
-    parented to the source), the world itself for steps that join placed bodies."""
+    parented to the source), the world for steps that join placed bodies, from the origin their B-rep is kept from."""
+    if ORIGIN_KEY in step:
+        return origin_matrix(step)
     parent = step.parent
     if parent is not None and (parent in operands(step) or parent in history_inputs(step)):
         return placement(parent)
