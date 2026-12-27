@@ -1,0 +1,1329 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 480095f..e67d11e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -37,6 +37,8 @@ rerun = { version = "0.36", default-features = false }
+ 
+ [profile.release]
+ debug = 1
++lto = "fat"
++codegen-units = 1
+ 
+ # Line numbers for our own code only: with those of the dependencies, the
+ # viewer of Rerun weighs a gigabyte and a half.
+diff --git a/crates/openclare-cli/src/stages.rs b/crates/openclare-cli/src/stages.rs
+index 05aebca..8555466 100644
+--- a/crates/openclare-cli/src/stages.rs
++++ b/crates/openclare-cli/src/stages.rs
+@@ -332,7 +332,13 @@ impl ChainOptions {
+ 
+     /// The request of the map, for quads of `edge_length`.
+     fn map_request(&self, edge_length: f64) -> parametrization::Request {
+-        parametrization::Request { edge_length, stiffening_rounds: self.rounds, draft: false }
++        parametrization::Request {
++            edge_length,
++            stiffening_rounds: self.rounds,
++            draft: false,
++            on_lines_only: false,
++            stop: Default::default(),
++        }
+     }
+ }
+ 
+diff --git a/crates/openclare/src/parametrization/integer.rs b/crates/openclare/src/parametrization/integer.rs
+index 7194e78..021de73 100644
+--- a/crates/openclare/src/parametrization/integer.rs
++++ b/crates/openclare/src/parametrization/integer.rs
+@@ -19,6 +19,8 @@
+ //! coarse, where halves are allowed, and the map is doubled at the end: the
+ //! free choices then land on even lines, the forced ones on any line.
+ 
++use rayon::prelude::*;
++
+ use super::problem::{Constraint, Problem, Row, Solver, evaluate};
+ use super::seamless::untangle;
+ use super::{Kind, Parametrization, Parametrizer, Report, Request};
+@@ -47,6 +49,9 @@ impl Default for IntegerGrid {
+ /// a contradiction halving it as for the others.
+ const DRAFT_BATCH: (f64, f64) = (1.0, 0.5);
+ 
++/// Most trials made side by side: each fills the memory bus as much as a core.
++const SIDE_BY_SIDE: usize = 6;
++
+ /// Distance below which a quantity is taken to be a whole number already,
+ /// because the ones fixed so far imply it.
+ const SETTLED: f64 = 1e-6;
+@@ -90,7 +95,7 @@ impl IntegerGrid {
+             Report { seam_edges: problem.cut.seam_edges(), wedges: problem.cut.wedge_count, ..Default::default() };
+ 
+         // Start from the continuous solution, already rid of its folds.
+-        untangle(&problem, &constraints, &mut weights, &self.solver, request.stiffening_rounds, &mut report)?;
++        untangle(&problem, &constraints, &mut weights, &self.solver, request, &mut report)?;
+         report.flipped_first = report.flipped_before_stiffening;
+         let (mut x, _) = problem.solve(&weights, &constraints, &self.solver)?;
+ 
+@@ -113,23 +118,41 @@ impl IntegerGrid {
+             let mut take = settled + wanted.min(in_reach.max(1)).min(free.len() - settled);
+ 
+             // Quantities rounded together may contradict one another; if so,
+-            // fall back to rounding the closest one alone.
+-            let rounded = loop {
++            // fall back to fewer of them, down to the closest one alone. Most
++            // rounds take several of these trials, so they are made side by
++            // side, and the first that holds is kept.
++            let mut takes = vec![take];
++            while take > 1 {
++                take = if take > settled + 1 { settled + (take - settled) / 2 } else { 1 };
++                takes.push(take);
++            }
++            let trial = |&take: &usize| {
++                request.stop.check()?;
+                 let batch: Vec<Constraint> = ranked[..take]
+                     .iter()
+                     .map(|&(_, i)| Constraint { row: free[i].clone(), target: evaluate(&free[i], &x).round() })
+                     .collect();
+                 let mut trial = constraints.clone();
+                 trial.extend(batch.iter().cloned());
+-                match problem.solve(&weights, &trial, &self.solver) {
+-                    Ok((solution, _)) => break Some((solution, batch)),
+-                    Err(Error::Numerical(_)) if take > settled + 1 => take = settled + (take - settled) / 2,
+-                    Err(Error::Numerical(_)) if take > 1 => take = 1,
+-                    Err(Error::Numerical(_)) => break None,
+-                    Err(other) => return Err(other),
++                match problem.solve_alone(&weights, &trial, &self.solver) {
++                    Ok((solution, _)) => Ok(Some((take, solution, batch))),
++                    Err(Error::Numerical(_)) => Ok(None),
++                    Err(other) => Err(other),
+                 }
+             };
+-            let Some((solution, batch)) = rounded else {
++            let mut rounded = None;
++            for some in takes.chunks(rayon::current_num_threads().clamp(1, SIDE_BY_SIDE)) {
++                let tried: Vec<Result<_>> = some.par_iter().map(trial).collect();
++                for outcome in tried {
++                    if rounded.is_none() {
++                        rounded = outcome?;
++                    }
++                }
++                if rounded.is_some() {
++                    break;
++                }
++            }
++            let Some((take, solution, batch)) = rounded else {
+                 // What is left cannot be rounded: fine if the choices made so
+                 // far pin every one of them on a half.
+                 let on_halves = ranked.iter().all(|(distance, _)| (distance - 0.5).abs() <= SETTLED);
+@@ -154,8 +177,7 @@ impl IntegerGrid {
+         }
+ 
+         // Whole numbers bend the map: folds may be back.
+-        let mut uv =
+-            untangle(&problem, &constraints, &mut weights, &self.solver, request.stiffening_rounds, &mut report)?;
++        let mut uv = untangle(&problem, &constraints, &mut weights, &self.solver, request, &mut report)?;
+         for point in &mut uv {
+             *point = [2.0 * point[0], 2.0 * point[1]];
+         }
+diff --git a/crates/openclare/src/parametrization/mod.rs b/crates/openclare/src/parametrization/mod.rs
+index 5d3e2f9..0fe2e98 100644
+--- a/crates/openclare/src/parametrization/mod.rs
++++ b/crates/openclare/src/parametrization/mod.rs
+@@ -14,6 +14,7 @@ use std::str::FromStr;
+ use crate::crossfield::CrossField;
+ use crate::error::{Error, Result};
+ use crate::preprocess::WorkMesh;
++use crate::stop::Stop;
+ pub use cut::CutMesh;
+ 
+ #[derive(Clone, Debug)]
+@@ -27,6 +28,11 @@ pub struct Request {
+     /// quarter of them at a time within a fifth of one. On a map that folds,
+     /// a head of 230 000 triangles, 13 solves instead of 283.
+     pub draft: bool,
++    /// The map is only wanted with its lines on grid lines: where that
++    /// cannot be, the one given instead is not rid of its folds.
++    pub on_lines_only: bool,
++    /// Set once the map is no longer wanted.
++    pub stop: Stop,
+ }
+ 
+ /// What a parametrizer achieved.
+diff --git a/crates/openclare/src/parametrization/problem.rs b/crates/openclare/src/parametrization/problem.rs
+index 7ae27b9..73a2d1d 100644
+--- a/crates/openclare/src/parametrization/problem.rs
++++ b/crates/openclare/src/parametrization/problem.rs
+@@ -366,6 +366,22 @@ impl<'a> Problem<'a> {
+     /// Minimises the energy under the constraints. Returns the unknowns and
+     /// the worst mismatch left on a constraint.
+     pub fn solve(&self, weights: &[f64], constraints: &[Constraint], solver: &Solver) -> Result<(Vec<f64>, f64)> {
++        self.solve_reusing(weights, constraints, solver, &self.reuse)
++    }
++
++    /// [`Self::solve`] beside others on other threads: it leaves nothing for
++    /// the next, nor waits for what they leave.
++    pub fn solve_alone(&self, weights: &[f64], constraints: &[Constraint], solver: &Solver) -> Result<(Vec<f64>, f64)> {
++        self.solve_reusing(weights, constraints, solver, &Reuse::default())
++    }
++
++    fn solve_reusing(
++        &self,
++        weights: &[f64],
++        constraints: &[Constraint],
++        solver: &Solver,
++        reuse: &Reuse,
++    ) -> Result<(Vec<f64>, f64)> {
+         let mut matrix = SymmetricBuilder::new(self.unknowns);
+         let mut rhs = vec![0.0; self.unknowns];
+         let mut diagonal_sum = 0.0;
+@@ -405,7 +421,7 @@ impl<'a> Problem<'a> {
+         for i in 0..self.unknowns {
+             matrix.add(i, i, 1e-12 * penalty);
+         }
+-        let factorization = matrix.factorize_reusing(&self.reuse)?;
++        let factorization = matrix.factorize_reusing(reuse)?;
+ 
+         let mut multipliers = vec![0.0; constraints.len()];
+         let mut worst = f64::INFINITY;
+diff --git a/crates/openclare/src/parametrization/seamless.rs b/crates/openclare/src/parametrization/seamless.rs
+index 9dbf659..801aeb4 100644
+--- a/crates/openclare/src/parametrization/seamless.rs
++++ b/crates/openclare/src/parametrization/seamless.rs
+@@ -93,8 +93,11 @@ impl Seamless {
+         let locked: HashSet<[u32; 2]> = work.locked_guide_edges.iter().copied().collect();
+         let drawn = work.guide_edges.iter().any(|edge| !shape.contains(edge));
+         let spare_shape: &[bool] = if drawn && !shape.is_empty() { &[true, false] } else { &[false] };
++        // Whether the map was already found to fold with no guide line left.
++        let mut folds_without_any = false;
+         if !work.guide_edges.is_empty() {
+             let neighbors = Topology::build(&work.mesh).neighbors;
++            let all = work.guide_edges.len();
+             for &spared in spare_shape {
+                 let mut folds = folds.clone();
+                 let mut lighter = work.clone();
+@@ -130,6 +133,10 @@ impl Seamless {
+                         }
+                         Err(still) => folds = still,
+                     }
++                    if loose.len() == all {
++                        folds_without_any = true;
++                        break;
++                    }
+                 }
+             }
+         }
+@@ -177,6 +184,9 @@ impl Seamless {
+             }
+             trials.push(vec![true; curves.len()]);
+             for dropping in trials {
++                if folds_without_any && !dropping.contains(&false) {
++                    continue;
++                }
+                 let dropped: Vec<&Vec<[u32; 2]>> =
+                     (0..curves.len()).filter(|&k| dropping[k]).map(|k| &curves[k]).collect();
+                 let (lighter, mut loose) = without(&dropped);
+@@ -190,6 +200,8 @@ impl Seamless {
+         }
+         // A map that only follows the lines through the field is better
+         // than none.
++        let rounds = if request.on_lines_only { 0 } else { request.stiffening_rounds };
++        let request = &Request { stiffening_rounds: rounds, ..request.clone() };
+         let mut map = self.solve(work, field, request, false)?.expect("without lines a map is always given");
+         map.report.features_off_grid = true;
+         map.report.guides_off_grid = !work.guide_edges.is_empty();
+@@ -215,7 +227,7 @@ impl Seamless {
+         let mut weights = vec![1.0; work.mesh.triangles.len()];
+         let mut report =
+             Report { seam_edges: problem.cut.seam_edges(), wedges: problem.cut.wedge_count, ..Default::default() };
+-        let uv = untangle(&problem, &constraints, &mut weights, &self.solver, request.stiffening_rounds, &mut report)?;
++        let uv = untangle(&problem, &constraints, &mut weights, &self.solver, request, &mut report)?;
+         report.flipped_first = report.flipped_before_stiffening;
+         if on_lines && report.flipped > 0 {
+             return Ok(None);
+@@ -237,7 +249,7 @@ impl Seamless {
+         let mut weights = vec![1.0; work.mesh.triangles.len()];
+         let mut report =
+             Report { seam_edges: problem.cut.seam_edges(), wedges: problem.cut.wedge_count, ..Default::default() };
+-        let uv = untangle(&problem, &constraints, &mut weights, &self.solver, request.stiffening_rounds, &mut report)?;
++        let uv = untangle(&problem, &constraints, &mut weights, &self.solver, request, &mut report)?;
+         report.flipped_first = report.flipped_before_stiffening;
+         if report.flipped > 0 {
+             return Ok(Err(problem.quality(&uv).flipped));
+@@ -290,14 +302,15 @@ pub(super) fn untangle(
+     constraints: &[Constraint],
+     weights: &mut [f64],
+     solver: &Solver,
+-    rounds: usize,
++    request: &Request,
+     report: &mut Report,
+ ) -> Result<Vec<[f64; 2]>> {
+     // Stiffening can make things worse where a fold has no cure (two
+     // singularities rounded onto the same point, say): keep the best map
+     // seen, and give up once the weights have grown past any use.
+     let mut best: Option<(usize, Vec<[f64; 2]>, Report)> = None;
+-    for round in 0..=rounds {
++    for round in 0..=request.stiffening_rounds {
++        request.stop.check()?;
+         let (x, mismatch) = problem.solve(weights, constraints, solver)?;
+         let uv = problem.uv(&x);
+         let quality = problem.quality(&uv);
+diff --git a/crates/openclare/src/pipeline.rs b/crates/openclare/src/pipeline.rs
+index a3d2c0f..44b294c 100644
+--- a/crates/openclare/src/pipeline.rs
++++ b/crates/openclare/src/pipeline.rs
+@@ -156,6 +156,8 @@ pub struct Report {
+     /// Pieces on which the guide curves could not be kept as lines of edges:
+     /// there the edges only run along them, or not at all.
+     pub guides_let_go: usize,
++    /// The share of the edges along lines that the map let go of.
++    pub share_let_go: f64,
+     /// While one piece is meshed, the curves drawn on it that the map let
+     /// go of, by their index among its own: what tells a locked curve let
+     /// go from a free one. Not kept across pieces.
+diff --git a/crates/openclare/src/quantization/mod.rs b/crates/openclare/src/quantization/mod.rs
+index 71bc955..9c6f23d 100644
+--- a/crates/openclare/src/quantization/mod.rs
++++ b/crates/openclare/src/quantization/mod.rs
+@@ -452,7 +452,7 @@ mod tests {
+         let field = crossfield::create(crossfield::Kind::Power)
+             .solve(&work, &crossfield::Request { alignment, ..Default::default() })
+             .unwrap();
+-        let request = tmesh::Request { edge_length };
++        let request = tmesh::Request { edge_length, stop: Default::default() };
+         tmesh::create(tmesh::Kind::Motorcycle).build(&work, &field, &request).unwrap().tmesh
+     }
+ 
+@@ -602,7 +602,8 @@ mod tests {
+         let field = crossfield::create(crossfield::Kind::Power)
+             .solve(&work, &crossfield::Request { alignment: 0.05, ..Default::default() })
+             .unwrap();
+-        let request = tmesh::Request { edge_length: (piece.surface_area() / quads as f64).sqrt() };
++        let request =
++            tmesh::Request { edge_length: (piece.surface_area() / quads as f64).sqrt(), stop: Default::default() };
+         (tmesh::create(tmesh::Kind::Motorcycle).build(&work, &field, &request).unwrap().tmesh, closed)
+     }
+ 
+diff --git a/crates/openclare/src/remesher/integer_grid.rs b/crates/openclare/src/remesher/integer_grid.rs
+index 411b8cf..fc12bba 100644
+--- a/crates/openclare/src/remesher/integer_grid.rs
++++ b/crates/openclare/src/remesher/integer_grid.rs
+@@ -12,6 +12,8 @@ use super::hard_edges::HardEdgeFinder;
+ use super::piece::Corners;
+ use super::settle::settle;
+ use super::sizes::{Fields, WorkSize, fields, sharp_request};
++use crate::stop::Stop;
++
+ use super::{Guides, Method, Remesher, Stopwatch};
+ 
+ /// Tuning of the integer-grid chain: what the configuration does not cover.
+@@ -27,6 +29,8 @@ pub struct IntegerGrid {
+     pub stiffening_rounds: usize,
+     /// Smoothing passes on the final mesh.
+     pub relax_iterations: usize,
++    /// Set once the mesh is no longer wanted.
++    pub stop: Stop,
+ }
+ 
+ impl Default for IntegerGrid {
+@@ -37,6 +41,7 @@ impl Default for IntegerGrid {
+             max_triangles: 120_000,
+             stiffening_rounds: 40,
+             relax_iterations: 2,
++            stop: Stop::default(),
+         }
+     }
+ }
+@@ -58,13 +63,15 @@ impl Remesher for IntegerGrid {
+         let size = WorkSize { per_quad: self.triangles_per_quad, least: self.min_triangles, most: self.max_triangles };
+         // Its extraction counts on quads of one size: no sizing.
+         let Fields { work, field, edge_length, .. } =
+-            fields(input, config, &size, None, true, Corners::Free, 0.0, &mut report, &mut clock, recorder)?;
++            fields(input, config, &size, None, true, Corners::Free, 0.0, None, &mut report, &mut clock, recorder)?;
+ 
+         recorder.begin("parametrization")?;
+         let map_request = parametrization::Request {
+             edge_length,
+             stiffening_rounds: self.stiffening_rounds,
+             draft: config.drafting(),
++            on_lines_only: false,
++            stop: self.stop.clone(),
+         };
+         let map =
+             parametrization::create(parametrization::Kind::IntegerGrid).parametrize(&work, &field, &map_request)?;
+@@ -111,10 +118,11 @@ pub(super) fn fall_back(
+     config: &RemeshConfig,
+     least: usize,
+     cause: &'static str,
++    stop: Stop,
+     recorder: &mut dyn Recorder,
+ ) -> Result<(PolyMesh, Report)> {
+     recorder.record("notes/fallback", Shape::Note(&format!("meshed by the integer-grid chain instead: {cause}")));
+-    let chain = IntegerGrid { min_triangles: least, ..Default::default() };
++    let chain = IntegerGrid { min_triangles: least, stop, ..Default::default() };
+     let (mesh, mut report) = chain.remesh_recorded(input, &Guides::default(), config, recorder)?;
+     report.fell_back = true;
+     report.fallback_causes = vec![(cause, 1)];
+diff --git a/crates/openclare/src/remesher/piece.rs b/crates/openclare/src/remesher/piece.rs
+index 6fa2c8e..222edce 100644
+--- a/crates/openclare/src/remesher/piece.rs
++++ b/crates/openclare/src/remesher/piece.rs
+@@ -1,6 +1,7 @@
+ use crate::clock::Instant;
+ use std::collections::HashSet;
+ use std::ops::ControlFlow;
++use std::sync::Mutex;
+ 
+ use crate::config::RemeshConfig;
+ use crate::error::{Error, Result};
+@@ -13,12 +14,13 @@ use crate::quantization;
+ use crate::recorder::{self, Recorder, Shape};
+ use crate::relax::{Features, Squaring};
+ use crate::spatial::Bvh;
++use crate::stop::Stop;
+ use crate::tmesh;
+ 
+ use super::integer_grid::fall_back;
+ use super::quad_layout::QuadLayout;
+ use super::settle::{Lines, breaks_a_hard_edge, lines_of, lost_curves, settle, turned_over, unfold};
+-use super::sizes::{Fields, WorkSize, fields};
++use super::sizes::{Fields, Shared, WorkSize, fields};
+ use super::{Guides, OTHER_TIME, Stopwatch};
+ 
+ /// Rectangles from which a layout of more rectangles than quads asked for is
+@@ -85,6 +87,13 @@ const TIPS_LET_GO: &str = "let go round tips where two lines meet at an acute an
+ /// Why hard edges of the shape are let go, with lines drawn on it.
+ const EDGE_LET_GO: &str = "a hard edge is let go of or broken";
+ 
++/// The share of the edges along its lines a mesh may let go of and still be
++/// kept by a host in a hurry.
++const FEW_LET_GO: f64 = 0.02;
++
++/// The stack of the thread a try runs on, as large as that of a main thread.
++const TRY_STACK: usize = 8 << 20;
++
+ /// Why the curves are let go when a piece is done again without its lines.
+ const LINES_DROPPED: &str = "the map folds over with them, and with the hard edges near them";
+ 
+@@ -173,6 +182,8 @@ struct Piece<'a> {
+     guides: &'a Guides<'a>,
+     config: &'a RemeshConfig,
+     least: usize,
++    /// Where the tries of one piece on one work mesh leave what they share.
++    shared: Option<&'a [Mutex<Option<Shared>>; 2]>,
+ }
+ 
+ impl Piece<'_> {
+@@ -371,6 +382,7 @@ fn read_map(work: &WorkMesh, layout: &tmesh::Layout, report: &mut Report) -> usi
+     let map = &layout.map.report;
+     report.map_inversions = layout.tmesh.report.map_inversions;
+     report.guides_let_go = map.guides_off_grid as usize;
++    report.share_let_go = map.loose_guides.len() as f64 / work.guide_edges.len().max(1) as f64;
+     let shape_let_go = if work.shape_guide_edges.is_empty() {
+         0
+     } else {
+@@ -566,7 +578,8 @@ impl QuadLayout {
+         recorder: &mut dyn Recorder,
+     ) -> Result<(PolyMesh, Report)> {
+         let began = Instant::now();
+-        let (mesh, mut report) = self.remesh_piece_on_some(Piece { input, guides, config, least }, recorder)?;
++        let (mesh, mut report) =
++            self.remesh_piece_on_some(Piece { input, guides, config, least, shared: None }, recorder)?;
+         // The stages are those of the run kept: the time of the runs thrown
+         // away (done again without the lines, or on another work mesh) and
+         // of the work between the stages is told apart, so that the stages
+@@ -678,17 +691,18 @@ impl QuadLayout {
+     /// all of them or the last alone as `tries` says (see [`Tries`]); only a
+     /// map that lets go of nothing more is taken from those tries.
+     fn remesh_piece_once(&self, piece: Piece, hold: Hold, tries: Tries, recorder: &mut dyn Recorder) -> Run {
++        let shared = [Mutex::new(None), Mutex::new(None)];
++        let piece = Piece { shared: Some(&shared), ..piece };
+         let mut outcome = self.first_layout(piece, hold, recorder)?;
+-        if piece.drawn() && !piece.config.drafting() {
+-            if tries == Tries::All {
+-                outcome = self.without_held_corners(piece, outcome, recorder)?;
+-                outcome = self.without_cancelling_across_lines(piece, outcome, recorder)?;
+-            }
+-            outcome = self.with_corners_released(piece, outcome, recorder)?;
+-        }
+         // A piece that must hold its lines is not done again without them;
+         // without retries, no piece is.
+         let finishing = hold == Hold::Any;
++        if piece.drawn() && !piece.config.drafting() {
++            match self.with_other_tries(piece, outcome, tries, finishing, recorder)? {
++                ControlFlow::Break(run) => return run,
++                ControlFlow::Continue(other) => outcome = other,
++            }
++        }
+         match outcome {
+             LayoutOutcome::Done(mesh, report, 0) => Ok((mesh, report)),
+             LayoutOutcome::LetGo(..) => Err(Error::Numerical("the map lets go of a line that must be held".into())),
+@@ -710,13 +724,13 @@ impl QuadLayout {
+     /// [`singularity::lock_acute_corners`]: crate::singularity::lock_acute_corners
+     fn first_layout(&self, piece: Piece, hold: Hold, recorder: &mut dyn Recorder) -> Result<LayoutOutcome> {
+         let attempt = |corners| Attempt { across_lines: true, corners, hold };
+-        match self.layout_piece(piece, attempt(Corners::Held), recorder) {
++        match self.layout_piece(piece, attempt(Corners::Held), Stop::default(), recorder) {
+             Err(Error::Numerical(cause)) if piece.drawn() && !piece.config.drafting() => {
+                 again(recorder, &format!("done again without its acute corners held: {cause}"))?;
+-                match self.layout_piece(piece, attempt(Corners::Free), recorder) {
++                match self.layout_piece(piece, attempt(Corners::Free), Stop::default(), recorder) {
+                     Err(Error::Numerical(cause)) => {
+                         again(recorder, &format!("done again with its curves let go round acute corners: {cause}"))?;
+-                        self.layout_piece(piece, attempt(Corners::Released), recorder)
++                        self.layout_piece(piece, attempt(Corners::Released), Stop::default(), recorder)
+                     }
+                     again => again,
+                 }
+@@ -725,82 +739,112 @@ impl QuadLayout {
+         }
+     }
+ 
+-    /// Where the map of `outcome` lets go of a line with its acute corners
+-    /// held, the chain is run without: of the two, the one that lets go of
+-    /// less is kept. Without, the map may not be made either: the first is
+-    /// kept then.
+-    fn without_held_corners(
+-        &self,
+-        piece: Piece,
+-        outcome: LayoutOutcome,
+-        recorder: &mut dyn Recorder,
+-    ) -> Result<LayoutOutcome> {
+-        if !(outcome.misses() && outcome.held_corners()) {
+-            return Ok(outcome);
++    /// The tries that may hold the lines the map of `outcome` lets go of,
++    /// each with what is told of it, the best first.
++    ///
++    /// Its acute corners held, the chain is run without. Cancelling
++    /// singularities across a line drawn changes how the field turns inside
++    /// it, and the map may then fold with the line: a loop drawn on the flat
++    /// face of a box, between singularities half a quad on either side of it
++    /// (#195). Before any line is let go, the chain is run with no
++    /// cancellation across the lines. Last, the curves are let go round the
++    /// acute corners, and that is told: better than letting go of all of
++    /// them. With singularities cancelled across the lines, then without.
++    /// What was let go round the tips is told with the rest (see
++    /// [`Self::remesh_piece`]).
++    fn other_tries(piece: Piece, outcome: &LayoutOutcome, tries: Tries) -> Vec<(Attempt, &'static str)> {
++        let mut others = Vec::new();
++        if !outcome.misses() {
++            return others;
+         }
+-        again(recorder, "done again without its acute corners held: the map let go")?;
+-        self.if_it_holds_more(piece, outcome, Attempt::strict(true, Corners::Free), recorder)
+-    }
+-
+-    /// `piece` laid out as `attempt` says, if that can be done and lets go
+-    /// of no line; else `outcome`, what there was before.
+-    fn if_it_holds_more(
+-        &self,
+-        piece: Piece,
+-        outcome: LayoutOutcome,
+-        attempt: Attempt,
+-        recorder: &mut dyn Recorder,
+-    ) -> Result<LayoutOutcome> {
+-        match self.layout_piece(piece, attempt, recorder) {
+-            Err(Error::Cancelled) => Err(Error::Cancelled),
+-            Ok(again) if !again.misses() => Ok(again),
+-            _ => Ok(outcome),
++        let cancelling = piece.config.singularity_reach > 0.0;
++        if tries == Tries::All && outcome.held_corners() {
++            others.push((
++                Attempt::strict(true, Corners::Free),
++                "done again without its acute corners held: the map let go",
++            ));
+         }
+-    }
+-
+-    /// Cancelling singularities across a line drawn changes how the field
+-    /// turns inside it, and the map may then fold with the line: a loop
+-    /// drawn on the flat face of a box, between singularities half a quad on
+-    /// either side of it (#195). Before any line is let go, the chain is run
+-    /// again with no cancellation across the lines.
+-    fn without_cancelling_across_lines(
+-        &self,
+-        piece: Piece,
+-        outcome: LayoutOutcome,
+-        recorder: &mut dyn Recorder,
+-    ) -> Result<LayoutOutcome> {
+-        if !(outcome.misses() && piece.config.singularity_reach > 0.0) {
+-            return Ok(outcome);
++        if tries == Tries::All && cancelling {
++            others.push((
++                Attempt::strict(false, Corners::Held),
++                "done again with no singularities cancelled across its lines",
++            ));
++        }
++        if outcome.near_acute_corners() {
++            others.push((Attempt::strict(true, Corners::Released), RELEASED));
++            if cancelling {
++                others.push((Attempt::strict(false, Corners::Released), RELEASED_NOT_CANCELLED));
++            }
+         }
+-        again(recorder, "done again with no singularities cancelled across its lines")?;
+-        self.if_it_holds_more(piece, outcome, Attempt::strict(false, Corners::Held), recorder)
++        others
+     }
+ 
+-    /// Last, the curves are let go round the acute corners, and that is
+-    /// told: better than letting go of all of them. With singularities
+-    /// cancelled across the lines, then without. What was let go round the
+-    /// tips is told with the rest (see [`Self::remesh_piece`]).
+-    fn with_corners_released(
++    /// `outcome`, or that of the first of [`Self::other_tries`] that lets go
++    /// of no line. They do not depend on one another and are made side by
++    /// side, each on a thread of its own.
++    ///
++    /// Where none may hold and the host is in a hurry, the other chain is
++    /// what is left ([`Self::with_less`]): it is run beside them, and its
++    /// mesh comes out if none did.
++    fn with_other_tries(
+         &self,
+         piece: Piece,
+         outcome: LayoutOutcome,
++        tries: Tries,
++        finishing: bool,
+         recorder: &mut dyn Recorder,
+-    ) -> Result<LayoutOutcome> {
+-        if !(outcome.near_acute_corners() && outcome.misses()) {
+-            return Ok(outcome);
++    ) -> Result<ControlFlow<Run, LayoutOutcome>> {
++        let others = Self::other_tries(piece, &outcome, tries);
++        if others.is_empty() {
++            return Ok(ControlFlow::Continue(outcome));
+         }
+-        for across_lines in [true, false] {
+-            if !across_lines && piece.config.singularity_reach <= 0.0 {
+-                break;
++        again(recorder, others[0].1)?;
++        // In a hurry, a mesh that only lets go of its lines round a few
++        // corners is good enough: seldom does another try hold every one.
++        if piece.config.drafting()
++            && matches!(&outcome, LayoutOutcome::Done(_, report, _) if report.share_let_go <= FEW_LET_GO)
++        {
++            return Ok(ControlFlow::Continue(outcome));
++        }
++        for (_, note) in &others[1..] {
++            again(recorder, note)?;
++        }
++        let last = match &outcome {
++            LayoutOutcome::FallBack { cause, .. } if finishing && piece.config.drafting() => Some(*cause),
++            _ => None,
++        };
++        let stops: Vec<Stop> = others.iter().map(|_| Stop::new()).collect();
++        let last_stop = Stop::new();
++        std::thread::scope(|scope| {
++            let mut running = Vec::new();
++            for (index, &(attempt, _)) in others.iter().enumerate() {
++                let (stops, last_stop) = (&stops, &last_stop);
++                let make = move || {
++                    let made = self.layout_piece(piece, attempt, stops[index].clone(), &mut recorder::Silent).ok()?;
++                    let holds = !made.misses()
++                        && (attempt.corners != Corners::Released || matches!(made, LayoutOutcome::Done(..)));
++                    holds.then(|| {
++                        stops[index + 1..].iter().chain([last_stop]).for_each(Stop::set);
++                        made
++                    })
++                };
++                let thread = std::thread::Builder::new().stack_size(TRY_STACK).spawn_scoped(scope, make);
++                running.push(thread.map_err(|error| Error::Numerical(format!("no thread for a try: {error}")))?);
+             }
+-            again(recorder, if across_lines { RELEASED } else { RELEASED_NOT_CANCELLED })?;
+-            match self.layout_piece(piece, Attempt::strict(across_lines, Corners::Released), recorder) {
+-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+-                Ok(again) if matches!(again, LayoutOutcome::Done(..)) && !again.misses() => return Ok(again),
+-                _ => {}
++            let fallen = last.map(|cause| {
++                fall_back(piece.input, piece.config, piece.least, cause, last_stop.clone(), &mut *recorder)
++            });
++            let mut held = None;
++            for thread in running {
++                let made = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
++                held = held.or(made);
+             }
+-        }
+-        Ok(outcome)
++            Ok(match (held, fallen) {
++                (Some(made), _) => ControlFlow::Continue(made),
++                (None, Some(run)) => ControlFlow::Break(run),
++                (None, None) => ControlFlow::Continue(outcome),
++            })
++        })
+     }
+ 
+     /// A mesh whose map let go of hard edges of the shape with the lines
+@@ -823,7 +867,7 @@ impl QuadLayout {
+             let free = Guides { curves: &[], lines: &held, ..*piece.guides };
+             let note = "done again without its lines: letting go of them took hard edges with them";
+             if let Some((mesh, mut report, 0)) =
+-                self.again_with_less(Piece { guides: &free, ..piece }, note, recorder)?
++                self.again_with_less(Piece { guides: &free, shared: None, ..piece }, note, recorder)?
+             {
+                 piece.let_go_of_all(&mut report, LINES_DROPPED);
+                 return Ok((mesh, report));
+@@ -853,7 +897,7 @@ impl QuadLayout {
+             let kept = Guides { curves: &[], lines: &held, ..*piece.guides };
+             let kept_config = RemeshConfig { edge_angle: None, ..config.clone() };
+             let note = format!("done again with its held lines only: {cause}");
+-            let fewer = Piece { guides: &kept, config: &kept_config, ..piece };
++            let fewer = Piece { guides: &kept, config: &kept_config, shared: None, ..piece };
+             if let Some((mesh, mut report, _)) = self.again_with_less(fewer, &note, recorder)? {
+                 piece.let_go_of_all(&mut report, cause);
+                 return Ok((mesh, report));
+@@ -863,7 +907,7 @@ impl QuadLayout {
+             let free = Guides { curves: &[], lines: &held, ..*piece.guides };
+             let note = format!("done again without its lines, with its hard edges: {cause}");
+             if let Some((mesh, mut report, _)) =
+-                self.again_with_less(Piece { guides: &free, ..piece }, &note, recorder)?
++                self.again_with_less(Piece { guides: &free, shared: None, ..piece }, &note, recorder)?
+             {
+                 piece.let_go_of_all(&mut report, cause);
+                 return Ok((mesh, report));
+@@ -873,7 +917,7 @@ impl QuadLayout {
+             let free = Guides { curves: &[], lines: &[], ..*piece.guides };
+             let free_config = RemeshConfig { edge_angle: None, ..config.clone() };
+             let note = format!("done again without its lines: {cause}");
+-            let fewer = Piece { guides: &free, config: &free_config, ..piece };
++            let fewer = Piece { guides: &free, config: &free_config, shared: None, ..piece };
+             if let Some((mesh, mut report, _)) = self.again_with_less(fewer, &note, recorder)? {
+                 piece.let_go_of_all(&mut report, cause);
+                 if piece.drawn() && config.edge_angle.is_some() {
+@@ -882,7 +926,7 @@ impl QuadLayout {
+                 return Ok((mesh, report));
+             }
+         }
+-        fall_back(piece.input, config, piece.least, cause, recorder)
++        fall_back(piece.input, config, piece.least, cause, Stop::default(), recorder)
+     }
+ 
+     /// `piece` laid out again, with less than was asked of it, as `note`
+@@ -895,7 +939,7 @@ impl QuadLayout {
+         recorder: &mut dyn Recorder,
+     ) -> Result<Option<(PolyMesh, Report, usize)>> {
+         again(recorder, note)?;
+-        match self.layout_piece(piece, Attempt::PLAIN, recorder)? {
++        match self.layout_piece(piece, Attempt::PLAIN, Stop::default(), recorder)? {
+             LayoutOutcome::Done(mesh, report, shape) => Ok(Some((mesh, report, shape))),
+             _ => Ok(None),
+         }
+@@ -903,8 +947,14 @@ impl QuadLayout {
+ 
+     /// Runs the layout and quantization chain on one connected piece, or
+     /// tells why the provisional chain must take over.
+-    fn layout_piece(&self, piece: Piece, attempt: Attempt, recorder: &mut dyn Recorder) -> Result<LayoutOutcome> {
+-        let Piece { input, guides, config, least } = piece;
++    fn layout_piece(
++        &self,
++        piece: Piece,
++        attempt: Attempt,
++        stop: Stop,
++        recorder: &mut dyn Recorder,
++    ) -> Result<LayoutOutcome> {
++        let Piece { input, guides, config, least, shared } = piece;
+         let mut clock = Stopwatch::start();
+         let mut report = Report::default();
+         let size = WorkSize { per_quad: self.triangles_per_quad, least, most: self.max_triangles };
+@@ -916,13 +966,15 @@ impl QuadLayout {
+             attempt.across_lines,
+             attempt.corners,
+             self.locked_clearance,
++            shared,
+             &mut report,
+             &mut clock,
+             recorder,
+         )?;
+ 
+         recorder.begin("layout")?;
+-        let layout = tmesh::create(tmesh::Kind::Motorcycle).build(&work, &field, &tmesh::Request { edge_length })?;
++        let layout =
++            tmesh::create(tmesh::Kind::Motorcycle).build(&work, &field, &tmesh::Request { edge_length, stop })?;
+         let mut shape_let_go = read_map(&work, &layout, &mut report);
+         clock.lap(&mut report, "layout");
+         recorder.count(recorder::RECTANGLES, layout.tmesh.patches.len());
+@@ -960,8 +1012,8 @@ impl QuadLayout {
+         recorder.record("meshing/quads", Shape::Polygons(&mesh));
+         let mut settled = meshing.settle(mesh, meshed, recorder)?;
+         clock.lap(&mut report, "relaxation");
+-        // Hurried, the run keeps what it has.
+-        if quantized.report.turns_held > 0 && !config.drafting() {
++        // Hurried too: loops closed in a hurry are the likelier to fold.
++        if quantized.report.turns_held > 0 && !config.draft {
+             settled = meshing.fewest_folds(settled, &quantized, recorder)?;
+             clock.lap(&mut report, "folds");
+         }
+diff --git a/crates/openclare/src/remesher/sizes.rs b/crates/openclare/src/remesher/sizes.rs
+index 2220dbc..202019c 100644
+--- a/crates/openclare/src/remesher/sizes.rs
++++ b/crates/openclare/src/remesher/sizes.rs
+@@ -1,7 +1,7 @@
+-use std::sync::Mutex;
++use std::sync::{Mutex, PoisonError};
+ 
+ use crate::config::RemeshConfig;
+-use crate::crossfield;
++use crate::crossfield::{self, CrossField};
+ use crate::error::{Error, Result};
+ use crate::math::Vec3;
+ use crate::mesh::TriMesh;
+@@ -333,12 +333,96 @@ pub(super) fn fields(
+     across_lines: bool,
+     corners: Corners,
+     locked_clearance: f64,
++    shared: Option<&[Mutex<Option<Shared>>; 2]>,
+     report: &mut Report,
+     clock: &mut Stopwatch,
+     recorder: &mut dyn Recorder,
+ ) -> Result<Fields> {
+     config.validate()?;
+     input.validate()?;
++    let released = corners == Corners::Released;
++    // Held while the mesh is made: a try beside this one waits for it rather
++    // than make the same.
++    let mut kept = shared.map(|shared| shared[released as usize].lock().unwrap_or_else(PoisonError::into_inner));
++    let made = match kept.as_ref().and_then(|kept| (**kept).clone()) {
++        Some(made) => {
++            report.clone_from(&made.report);
++            clock.lap(report, "preprocess");
++            made
++        }
++        None => {
++            let (work, field, edge_length, quads) =
++                crossed(input, config, size, guides, released, locked_clearance, report, clock, recorder)?;
++            let made = Shared { work, field, edge_length, quads, report: report.clone() };
++            if let Some(kept) = &mut kept {
++                **kept = Some(made.clone());
++            }
++            made
++        }
++    };
++    drop(kept);
++    let Shared { work, mut field, edge_length, quads, .. } = made;
++
++    if config.singularity_reach > 0.0 {
++        recorder.begin("singularities")?;
++        let request = singularity::Request {
++            alignment: config.alignment,
++            tolerance: config.singularity_tolerance,
++            reach: Some(config.singularity_reach * edge_length),
++            across_lines,
++        };
++        field = singularity::create(singularity::Kind::PairCancellation).optimize(&work, &field, &request)?.0;
++    }
++    if corners == Corners::Held {
++        let (locked, locks) = singularity::lock_acute_corners(&work, &field, config.alignment)?;
++        if locks.found > 0 {
++            recorder.record(
++                "notes/lines",
++                Shape::Note(&format!(
++                    "acute corners of curves drawn: {} with no quarter turn, {} given one",
++                    locks.found, locks.locked
++                )),
++            );
++        }
++        report.corners_held += locks.locked;
++        report.acute_corners += locks.found;
++        field = locked;
++    }
++    let (positive, negative, _) = field.singularities();
++    report.singularities = (positive, negative);
++    clock.lap(report, "singularities");
++    recorder.count(recorder::POLES, positive + negative);
++    recorder::show_field(recorder, "singularities", &work, &field);
++    Ok(Fields { work, field, edge_length, quads })
++}
++
++/// The work mesh of a piece and the cross field on it, before anything is
++/// done to its singularities: the tries of one run differ only after it,
++/// and by whether lines are let go round acute tips, which changes the mesh.
++#[derive(Clone)]
++pub(super) struct Shared {
++    work: WorkMesh,
++    field: CrossField,
++    edge_length: f64,
++    quads: f64,
++    /// The report as it was then.
++    report: Report,
++}
++
++/// Preprocessing, sizing and cross field: the part of [`fields`] that the
++/// tries of a run share.
++#[allow(clippy::too_many_arguments)]
++fn crossed(
++    input: &TriMesh,
++    config: &RemeshConfig,
++    size: &WorkSize,
++    guides: Option<&Guides>,
++    released: bool,
++    locked_clearance: f64,
++    report: &mut Report,
++    clock: &mut Stopwatch,
++    recorder: &mut dyn Recorder,
++) -> Result<(WorkMesh, CrossField, f64, f64)> {
+     let QuadSize { quads, edge_length, bounds, analysis } = quad_size(input, config, size, guides, recorder)?;
+     if let Some((largest, smallest, wanted, below)) = analysis {
+         (report.largest_edge, report.smallest_edge) = (largest, smallest);
+@@ -354,7 +438,7 @@ pub(super) fn fields(
+         curves: guides.map_or(&[], |guides| guides.curves),
+         lines: guides.map_or(&[], |guides| guides.lines),
+         refinement: None,
+-        release_tips: corners == Corners::Released,
++        release_tips: released,
+         locked_clearance: locked_clearance * edge_length,
+         ..sharp_request(config, edge_length)
+     };
+@@ -411,41 +495,11 @@ pub(super) fn fields(
+ 
+     recorder.begin("cross field")?;
+     let field_request = crossfield::Request { alignment: config.alignment, seed: config.seed };
+-    let mut field = crossfield::create(crossfield::Kind::Power).solve(&work, &field_request)?;
++    let field = crossfield::create(crossfield::Kind::Power).solve(&work, &field_request)?;
+     clock.lap(report, "cross field");
+     recorder::show_field(recorder, "cross-field", &work, &field);
+ 
+-    if config.singularity_reach > 0.0 {
+-        recorder.begin("singularities")?;
+-        let request = singularity::Request {
+-            alignment: config.alignment,
+-            tolerance: config.singularity_tolerance,
+-            reach: Some(config.singularity_reach * edge_length),
+-            across_lines,
+-        };
+-        field = singularity::create(singularity::Kind::PairCancellation).optimize(&work, &field, &request)?.0;
+-    }
+-    if corners == Corners::Held {
+-        let (locked, locks) = singularity::lock_acute_corners(&work, &field, config.alignment)?;
+-        if locks.found > 0 {
+-            recorder.record(
+-                "notes/lines",
+-                Shape::Note(&format!(
+-                    "acute corners of curves drawn: {} with no quarter turn, {} given one",
+-                    locks.found, locks.locked
+-                )),
+-            );
+-        }
+-        report.corners_held += locks.locked;
+-        report.acute_corners += locks.found;
+-        field = locked;
+-    }
+-    let (positive, negative, _) = field.singularities();
+-    report.singularities = (positive, negative);
+-    clock.lap(report, "singularities");
+-    recorder.count(recorder::POLES, positive + negative);
+-    recorder::show_field(recorder, "singularities", &work, &field);
+-    Ok(Fields { work, field, edge_length, quads })
++    Ok((work, field, edge_length, quads))
+ }
+ 
+ /// The size of the quads a chain makes of `input` under `config`.
+diff --git a/crates/openclare/src/singularity/angle_field.rs b/crates/openclare/src/singularity/angle_field.rs
+index 679a606..f7bad55 100644
+--- a/crates/openclare/src/singularity/angle_field.rs
++++ b/crates/openclare/src/singularity/angle_field.rs
+@@ -359,7 +359,13 @@ mod tests {
+         assert_eq!((index - jumps).rem_euclid(4), 0);
+         assert_ne!((old - jumps).rem_euclid(4), 0);
+ 
+-        let request = parametrization::Request { edge_length: 0.25, stiffening_rounds: 40, draft: false };
++        let request = parametrization::Request {
++            edge_length: 0.25,
++            stiffening_rounds: 40,
++            draft: false,
++            on_lines_only: false,
++            stop: Default::default(),
++        };
+         let map =
+             parametrization::create(parametrization::Kind::Seamless).parametrize(&work, &field, &request).unwrap();
+         println!("centre: index {index}, with the drift {old}, drift {drift:.3}");
+diff --git a/crates/openclare/src/tmesh/mod.rs b/crates/openclare/src/tmesh/mod.rs
+index 95f6e15..81b87d0 100644
+--- a/crates/openclare/src/tmesh/mod.rs
++++ b/crates/openclare/src/tmesh/mod.rs
+@@ -13,7 +13,7 @@ mod motorcycle;
+ pub(crate) mod walk;
+ mod walls;
+ 
+-use std::collections::{HashSet, VecDeque};
++use std::collections::{HashMap, HashSet, VecDeque};
+ use std::fmt;
+ use std::str::FromStr;
+ 
+@@ -23,6 +23,7 @@ use crate::math::{INVALID, Vec3};
+ use crate::mesh::Topology;
+ use crate::parametrization::{self, Parametrization};
+ use crate::preprocess::WorkMesh;
++use crate::stop::Stop;
+ 
+ /// One direction of an arc: `2 * arc` runs from its first node to its
+ /// second, `2 * arc + 1` back.
+@@ -304,6 +305,23 @@ impl TMesh {
+         tmesh
+     }
+ 
++    /// The corners that keep `patch` from being a rectangle, as far as they
++    /// can be told: those that are no quarter turn, and the ends of arcs of
++    /// no length.
++    fn spoiling(&self, patch: &Patch) -> Vec<Vec3> {
++        if patch.sides.is_some() {
++            return Vec::new();
++        }
++        let mut points = Vec::new();
++        for (&half, &angle) in patch.boundary.iter().zip(&patch.angles) {
++            let arc = &self.arcs[half as usize / 2];
++            if arc.length <= walk::EPSILON || !matches!(angle, 1 | 2) {
++                points.push(self.nodes[arc.nodes[1 - half as usize % 2] as usize].position);
++            }
++        }
++        points
++    }
++
+     /// Nodes, arcs and patches from the traces of a race, the singularities
+     /// with their `indices` in the field.
+     fn assemble(outcome: &motorcycle::Outcome, indices: &[i8]) -> TMesh {
+@@ -600,6 +618,8 @@ fn faces_reached_from(topology: &Topology, mesh: &crate::mesh::TriMesh, flagged:
+ pub struct Request {
+     /// Edge length of the quads to come: one unit of the map on the surface.
+     pub edge_length: f64,
++    /// Set once the layout is no longer wanted.
++    pub stop: Stop,
+ }
+ 
+ /// The global structure of the quad mesh, with real lengths, and the map it
+@@ -683,6 +703,8 @@ impl LayoutBuilder for Motorcycle {
+             edge_length: request.edge_length,
+             stiffening_rounds: self.stiffening_rounds,
+             draft: false,
++            on_lines_only: false,
++            stop: request.stop.clone(),
+         };
+         let map = parametrizer.parametrize(work, field, &map_request)?;
+         let side = (work.mesh.surface_area().sqrt() / request.edge_length).max(1.0);
+@@ -694,11 +716,38 @@ impl LayoutBuilder for Motorcycle {
+             // then of the rest if need be. The lines drawn go before the
+             // hard edges of the shape (#195), as in the map.
+             // A curve drawn locked is never let go of here (#389).
++            let map_request = parametrization::Request { on_lines_only: true, ..map_request };
+             let shape: HashSet<[u32; 2]> = work.shape_guide_edges.iter().copied().collect();
+             let locked: HashSet<[u32; 2]> = work.locked_guide_edges.iter().copied().collect();
+             let drawn = work.guide_edges.iter().any(|edge| !shape.contains(edge));
+             let spare_shape: &[bool] = if drawn && !shape.is_empty() { &[true, false] } else { &[false] };
+             let reach = 2.0 * request.edge_length;
++            // Mostly it takes a few corners to spoil a patch, such as the tip
++            // of a blend that thins out to nothing: lines are first let go of
++            // round those alone, so that the rest keep theirs.
++            for reach in [0.5 * reach, reach] {
++                let points: Vec<Vec3> = tmesh.patches.iter().flat_map(|patch| tmesh.spoiling(patch)).collect();
++                let mut dropped: HashSet<[u32; 2]> = map.report.loose_guides.iter().copied().collect();
++                let before = dropped.len();
++                dropped.extend(work.guide_edges.iter().filter(|edge| !locked.contains(*edge)).filter(|edge| {
++                    edge.iter().any(|&v| points.iter().any(|&p| p.distance(work.mesh.positions[v as usize]) <= reach))
++                }));
++                if points.is_empty() || dropped.len() == before {
++                    continue;
++                }
++                let mut lighter = work.clone();
++                lighter.feature_edges.retain(|edge| !dropped.contains(edge));
++                lighter.guide_edges.retain(|edge| !dropped.contains(edge));
++                let mut retry_map = parametrizer.parametrize(&lighter, field, &map_request)?;
++                let retry_tmesh = TMesh::trace(&lighter, field, &retry_map, max_trace);
++                if retry_tmesh.report.is_valid() {
++                    retry_map.report.guides_off_grid = true;
++                    retry_map.report.loose_guides.extend(dropped);
++                    retry_map.report.loose_guides.sort_unstable();
++                    retry_map.report.loose_guides.dedup();
++                    return Ok(Layout { tmesh: retry_tmesh, map: retry_map });
++                }
++            }
+             for &spared in spare_shape {
+                 let mut dropped: HashSet<[u32; 2]> = map.report.loose_guides.iter().copied().collect();
+                 let mut current_tmesh = &tmesh;
+@@ -715,13 +764,32 @@ impl LayoutBuilder for Motorcycle {
+                             })
+                         })
+                         .collect();
++                    // Sorted into cells as wide as the reach: a layout of a
++                    // body with many faces has these points by the hundred
++                    // thousand, and guide edges by the ten thousand.
++                    let cell = |p: Vec3| (p / reach).floor().to_array().map(|c| c as i64);
++                    let mut cells: HashMap<[i64; 3], Vec<Vec3>> = HashMap::new();
++                    for p in bad_points {
++                        cells.entry(cell(p)).or_default().push(p);
++                    }
++                    let mut known: HashMap<u32, bool> = HashMap::new();
++                    let mut is_near = |v: u32| {
++                        *known.entry(v).or_insert_with(|| {
++                            let end = work.mesh.positions[v as usize];
++                            let [x, y, z] = cell(end);
++                            (0..27).any(|k| {
++                                cells
++                                    .get(&[x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1])
++                                    .is_some_and(|points| points.iter().any(|&p| p.distance(end) <= reach))
++                            })
++                        })
++                    };
+                     let before = dropped.len();
+                     for &edge in &work.guide_edges {
+-                        if (spared && shape.contains(&edge)) || locked.contains(&edge) {
++                        if (spared && shape.contains(&edge)) || locked.contains(&edge) || dropped.contains(&edge) {
+                             continue;
+                         }
+-                        let [a, b] = edge.map(|v| work.mesh.positions[v as usize]);
+-                        if bad_points.iter().any(|&p| p.distance(a) <= reach || p.distance(b) <= reach) {
++                        if edge.into_iter().any(&mut is_near) {
+                             dropped.insert(edge);
+                         }
+                     }
+diff --git a/crates/openclare/src/tmesh/motorcycle.rs b/crates/openclare/src/tmesh/motorcycle.rs
+index d471095..d705e8f 100644
+--- a/crates/openclare/src/tmesh/motorcycle.rs
++++ b/crates/openclare/src/tmesh/motorcycle.rs
+@@ -76,6 +76,8 @@ pub(super) struct Trace {
+     /// that no singularity may be brought onto (#360).
+     pub guide: bool,
+     pub(super) face: usize,
++    /// The edge of `face` it came in by, if it did by one.
++    entered: Option<usize>,
+     pub(super) point: [f64; 2],
+     pub(super) axis: Axis,
+     pub(super) running: bool,
+@@ -107,6 +109,7 @@ impl Trace {
+             border,
+             guide,
+             face: 0,
++            entered: None,
+             point: [0.0; 2],
+             axis: 0,
+             running: false,
+@@ -284,6 +287,7 @@ impl Race<'_> {
+             border: false,
+             guide: false,
+             face,
++            entered: None,
+             point: self.map.uv[3 * face + corner],
+             axis,
+             running: true,
+@@ -296,10 +300,10 @@ impl Race<'_> {
+     /// still running.
+     fn step(&mut self, id: usize) -> bool {
+         let map = self.map;
+-        let (face, point, axis, length, first) = {
++        let (face, point, axis, entered, length, first) = {
+             let trace = &mut self.outcome.traces[id];
+             trace.steps += 1;
+-            (trace.face, trace.point, trace.axis, trace.length, trace.steps == 1)
++            (trace.face, trace.point, trace.axis, trace.entered, trace.length, trace.steps == 1)
+         };
+         // A trace that long is going round in circles between two others it
+         // never quite meets, or the map is broken where it is.
+@@ -309,7 +313,7 @@ impl Race<'_> {
+         if length > self.max_length || self.outcome.traces[id].steps > budget {
+             return self.lose(id, "too long");
+         }
+-        let Some((exit, target, distance)) = map.exit(face, point, axis) else {
++        let Some((exit, target, distance)) = map.exit(face, point, axis, entered) else {
+             return self.lose(id, "no way out of the triangle");
+         };
+ 
+@@ -342,6 +346,7 @@ impl Race<'_> {
+                     Some((next, point, axis)) => {
+                         let trace = &mut self.outcome.traces[id];
+                         (trace.face, trace.point, trace.axis) = (next, point, axis);
++                        trace.entered = Some(map.topology.opposite[3 * face + edge] as usize % 3);
+                         true
+                     }
+                     None => self.lose(id, "no triangle across the edge"),
+@@ -481,7 +486,7 @@ impl Race<'_> {
+         };
+         let trace = &mut self.outcome.traces[id];
+         self.passages[vertex as usize] = Some(Passage { trace: id as u32, time: trace.length, departure });
+-        (trace.face, trace.axis) = (departure.0, departure.2);
++        (trace.face, trace.axis, trace.entered) = (departure.0, departure.2, None);
+         trace.point = map.uv[3 * departure.0 + departure.1];
+         true
+     }
+diff --git a/crates/openclare/src/tmesh/walk.rs b/crates/openclare/src/tmesh/walk.rs
+index 4b1a067..65d9e3e 100644
+--- a/crates/openclare/src/tmesh/walk.rs
++++ b/crates/openclare/src/tmesh/walk.rs
+@@ -107,7 +107,23 @@ impl<'a> Map<'a> {
+     /// Where the line through `p` along `axis` leaves face `f`: how, the
+     /// point, and how far from `p` that is. `p` is in the triangle or on its
+     /// rim. `None` for a triangle squashed flat along the line.
+-    pub fn exit(&self, f: usize, p: [f64; 2], axis: Axis) -> Option<(Exit, [f64; 2], f64)> {
++    ///
++    /// `entered` is the edge the line came in by, if it did by one. In a
++    /// triangle the map lays flat across the line, that edge and the way out
++    /// are at the same place but for rounding, and the line could go back and
++    /// forth between two triangles for ever: it goes on by another edge.
++    pub fn exit(&self, f: usize, p: [f64; 2], axis: Axis, entered: Option<usize>) -> Option<(Exit, [f64; 2], f64)> {
++        let found = self.exit_but(f, p, axis, None);
++        match (&found, entered) {
++            (Some((Exit::Edge { edge, .. }, ..)), Some(entered)) if *edge == entered => {
++                self.exit_but(f, p, axis, Some(entered)).or(found)
++            }
++            _ => found,
++        }
++    }
++
++    /// [`Self::exit`], by any edge but `barred`.
++    fn exit_but(&self, f: usize, p: [f64; 2], axis: Axis, barred: Option<usize>) -> Option<(Exit, [f64; 2], f64)> {
+         let corners = self.corners(f);
+         let along = (axis % 2) as usize;
+         let across = 1 - along;
+@@ -116,7 +132,7 @@ impl<'a> Map<'a> {
+         // The line meets the rim of the triangle twice; the way out is the
+         // further of the two along the direction.
+         let mut best: Option<(Exit, [f64; 2], f64)> = None;
+-        for edge in 0..3 {
++        for edge in (0..3).filter(|&edge| Some(edge) != barred) {
+             let (a, b) = (corners[edge], corners[(edge + 1) % 3]);
+             let rise = b[across] - a[across];
+             if rise == 0.0 {
+@@ -156,18 +172,23 @@ impl<'a> Map<'a> {
+     /// point reached. `None` if the way leaves the surface or gets stuck.
+     pub fn walk(&self, f: usize, p: [f64; 2], axis: Axis, distance: f64) -> Option<(usize, [f64; 2])> {
+         let (mut face, mut point, mut axis, mut left) = (f, p, axis, distance);
++        let mut entered = None;
+         // Far more triangles than any straight way crosses.
+         for _ in 0..self.mesh.triangles.len().max(64) {
+-            let (exit, _, reach) = self.exit(face, point, axis)?;
++            let (exit, _, reach) = self.exit(face, point, axis, entered)?;
+             if reach >= left {
+                 let direction = axis_vector(axis);
+                 return Some((face, [point[0] + left * direction[0], point[1] + left * direction[1]]));
+             }
+             left -= reach;
+             match exit {
+-                Exit::Edge { edge, t } => (face, point, axis) = self.cross_edge(face, edge, t, axis)?,
++                Exit::Edge { edge, t } => {
++                    entered = Some(self.topology.opposite[3 * face + edge] as usize % 3);
++                    (face, point, axis) = self.cross_edge(face, edge, t, axis)?;
++                }
+                 Exit::Vertex { corner } => {
+                     let (next, at, carried) = self.enter_from_vertex(face, corner, axis)?;
++                    entered = None;
+                     (face, point, axis) = (next, self.uv[3 * next + at], carried);
+                 }
+             }
+diff --git a/crates/openclare/src/tmesh/walls.rs b/crates/openclare/src/tmesh/walls.rs
+index db0acb7..db6b49e 100644
+--- a/crates/openclare/src/tmesh/walls.rs
++++ b/crates/openclare/src/tmesh/walls.rs
+@@ -382,7 +382,7 @@ fn corner_angle(map: &Map, face: usize, corner: usize) -> f64 {
+     let (to_next, to_previous) = ([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]]);
+     let turn = to_next[0] * to_previous[1] - to_next[1] * to_previous[0];
+     let reach = to_next[0] * to_previous[0] + to_next[1] * to_previous[1];
+-    let flat = turn.abs() <= 1e-9 * to_next[0].hypot(to_next[1]) * to_previous[0].hypot(to_previous[1]);
++    let flat = turn.abs() <= EPSILON * to_next[0].hypot(to_next[1]) * to_previous[0].hypot(to_previous[1]);
+     if flat { turn.abs() } else { turn }.atan2(reach)
+ }
+ 
+diff --git a/crates/openclare/tests/guide_curves.rs b/crates/openclare/tests/guide_curves.rs
+index cd5caf9..f5fbd13 100644
+--- a/crates/openclare/tests/guide_curves.rs
++++ b/crates/openclare/tests/guide_curves.rs
+@@ -919,7 +919,8 @@ fn a_draft_lays_its_map_out_once_where_it_folds() {
+     };
+     let (_, laid_out, told) = run(false);
+     assert!(laid_out > 1, "laid out {laid_out} times: the case no longer tries again");
+-    assert_eq!(told, laid_out - 1, "every layout after the first is told as a try");
++    // (Tries made side by side are told, but not the stages of each.)
++    assert!(told >= laid_out - 1, "every layout after the first is told as a try");
+     let (mesh, laid_out, told) = run(true);
+     assert_eq!((laid_out, told), (1, 0));
+     assert!(measure(&source, &mesh, Some(550)).is_valid());
+diff --git a/crates/openclare/tests/integer_grid.rs b/crates/openclare/tests/integer_grid.rs
+index 41f65c1..ee9a639 100644
+--- a/crates/openclare/tests/integer_grid.rs
++++ b/crates/openclare/tests/integer_grid.rs
+@@ -21,7 +21,8 @@ fn field(work: &WorkMesh, alignment: f64) -> CrossField {
+ }
+ 
+ fn integer_map(work: &WorkMesh, field: &CrossField, edge_length: f64) -> Parametrization {
+-    let request = Request { edge_length, stiffening_rounds: 40, draft: false };
++    let request =
++        Request { edge_length, stiffening_rounds: 40, draft: false, on_lines_only: false, stop: Default::default() };
+     create(Kind::IntegerGrid).parametrize(work, field, &request).unwrap()
+ }
+ 
+diff --git a/crates/openclare/tests/parametrization.rs b/crates/openclare/tests/parametrization.rs
+index 080880f..e28fd9a 100644
+--- a/crates/openclare/tests/parametrization.rs
++++ b/crates/openclare/tests/parametrization.rs
+@@ -15,7 +15,8 @@ fn field(work: &WorkMesh, alignment: f64) -> CrossField {
+ }
+ 
+ fn parametrize(work: &WorkMesh, field: &CrossField, edge_length: f64) -> Parametrization {
+-    let request = Request { edge_length, stiffening_rounds: 40, draft: false };
++    let request =
++        Request { edge_length, stiffening_rounds: 40, draft: false, on_lines_only: false, stop: Default::default() };
+     create(Kind::Seamless).parametrize(work, field, &request).unwrap()
+ }
+ 
+@@ -191,7 +192,8 @@ fn parametrizers_are_reachable_by_name_deterministic_and_check_their_input() {
+     let (first, second) = (parametrize(&work, &cross, 0.15), parametrize(&work, &cross, 0.15));
+     assert_eq!(first.uv, second.uv);
+     for edge_length in [0.0, -1.0, f64::NAN] {
+-        let request = Request { edge_length, stiffening_rounds: 0, draft: false };
++        let request =
++            Request { edge_length, stiffening_rounds: 0, draft: false, on_lines_only: false, stop: Default::default() };
+         assert!(create(Kind::Seamless).parametrize(&work, &cross, &request).is_err());
+     }
+ }
+diff --git a/crates/openclare/tests/quad_layout.rs b/crates/openclare/tests/quad_layout.rs
+index bb470de..49adeab 100644
+--- a/crates/openclare/tests/quad_layout.rs
++++ b/crates/openclare/tests/quad_layout.rs
+@@ -106,8 +106,9 @@ fn vertices_are_read_off_the_map_onto_the_surface() {
+     let work = preprocess::create(preprocess::Kind::Isotropic).preprocess(&source, &request).unwrap();
+     let field_request = crossfield::Request { alignment: 0.0, ..Default::default() };
+     let field = crossfield::create(crossfield::Kind::Power).solve(&work, &field_request).unwrap();
+-    let layout =
+-        tmesh::create(tmesh::Kind::Motorcycle).build(&work, &field, &tmesh::Request { edge_length: 0.1 }).unwrap();
++    let layout = tmesh::create(tmesh::Kind::Motorcycle)
++        .build(&work, &field, &tmesh::Request { edge_length: 0.1, stop: Default::default() })
++        .unwrap();
+     assert!(layout.tmesh.report.is_valid());
+     let wanted = quantization::Request { quads: Some(1500), ..Default::default() };
+     let quantized = quantization::create(quantization::Kind::WalkCancelling).quantize(&layout.tmesh, &wanted).unwrap();
+diff --git a/crates/openclare/tests/quantization.rs b/crates/openclare/tests/quantization.rs
+index 2d1f81d..99d7a25 100644
+--- a/crates/openclare/tests/quantization.rs
++++ b/crates/openclare/tests/quantization.rs
+@@ -24,8 +24,10 @@ fn field(work: &WorkMesh, alignment: f64) -> CrossField {
+ fn layout(source: &TriMesh, crease_angle: Option<f64>, alignment: f64, edge_length: f64) -> TMesh {
+     let work = work_mesh(source, crease_angle);
+     let cross = field(&work, alignment);
+-    let tmesh =
+-        tmesh::create(tmesh::Kind::Motorcycle).build(&work, &cross, &tmesh::Request { edge_length }).unwrap().tmesh;
++    let tmesh = tmesh::create(tmesh::Kind::Motorcycle)
++        .build(&work, &cross, &tmesh::Request { edge_length, stop: Default::default() })
++        .unwrap()
++        .tmesh;
+     assert!(tmesh.report.is_valid(), "{:?}", tmesh.report);
+     tmesh
+ }
+diff --git a/crates/openclare/tests/tmesh.rs b/crates/openclare/tests/tmesh.rs
+index c006803..32f5168 100644
+--- a/crates/openclare/tests/tmesh.rs
++++ b/crates/openclare/tests/tmesh.rs
+@@ -19,7 +19,13 @@ fn field(work: &WorkMesh, alignment: f64) -> CrossField {
+ }
+ 
+ fn seamless(work: &WorkMesh, field: &CrossField, edge_length: f64) -> Parametrization {
+-    let request = parametrization::Request { edge_length, stiffening_rounds: 40, draft: false };
++    let request = parametrization::Request {
++        edge_length,
++        stiffening_rounds: 40,
++        draft: false,
++        on_lines_only: false,
++        stop: Default::default(),
++    };
+     parametrization::create(parametrization::Kind::Seamless).parametrize(work, field, &request).unwrap()
+ }
+ 
+@@ -202,7 +208,7 @@ fn the_builder_from_the_factory_gives_the_same_layout_every_time() {
+     let work = work_mesh(&primitives::icosphere(4), 8000, None);
+     let cross = field(&work, 0.05);
+     let builder = tmesh::create(Kind::Motorcycle);
+-    let request = tmesh::Request { edge_length: 0.15 };
++    let request = tmesh::Request { edge_length: 0.15, stop: Default::default() };
+     let (first, second) =
+         (builder.build(&work, &cross, &request).unwrap().tmesh, builder.build(&work, &cross, &request).unwrap().tmesh);
+     check_structure(&first);

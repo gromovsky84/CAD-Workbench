@@ -51,4 +51,4 @@ The release ZIP bundles third-party components under their own licenses (texts i
 - [Open CASCADE Technology 8.0.1](https://github.com/Open-Cascade-SAS/OCCT): LGPL-2.1 with the OCCT exception
 - [CadQuery OCP 8.0.1.1](https://github.com/CadQuery/OCP): Apache-2.0
 - [CPython 3.12](https://www.python.org/): PSF License
-- [openclare 1.0.0-beta.4](https://github.com/marcgardent/openclare): GPL-3.0-or-later. The quad remeshing engine behind **Quad Topology** in **Create Mesh Copy**. Built from commit [`a9bd2bc`](https://github.com/marcgardent/openclare/tree/a9bd2bc09448765c8213a9a1b85d1eeadc03e68c) with our changes; the patch is in the release ZIP as `runtime/openclare/cad-workbench.patch`.
+- [openclare 1.0.0-beta.4](https://github.com/marcgardent/openclare): GPL-3.0-or-later. The quad remeshing engine behind **Quad Topology** in **Create Mesh Copy**. Built from commit [`a9bd2bc`](https://github.com/marcgardent/openclare/tree/a9bd2bc09448765c8213a9a1b85d1eeadc03e68c) with our changes: the patch, the license and build notes are in [third_party/openclare](third_party/openclare).
