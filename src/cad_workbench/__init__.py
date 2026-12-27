@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Blender workspace, CAD operators, and the local Open CASCADE bridge."""
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,8 @@ FROZEN_KEY = "cad_workbench_history_frozen"
 STALE_KEY = "cad_workbench_history_stale"
 # A step made of placed bodies or curves (Loft, Boolean, Array...) is computed in the world, and its B-rep is kept
 # from this world point (mm): the place its object's origin had when it was computed. Missing: the world's origin.
+# On any other step (Fillet, Extrude, a primitive...) it is the origin's place (mm) in the space the step is computed
+# in, its source's: Center Origin sets it, and kept_from_origin() takes every new result there.
 ORIGIN_KEY = "cad_workbench_body_origin"
 FACE_ATTRIBUTE = "cad_workbench_face_index"
 FACE_TYPES_KEY = "cad_workbench_surface_types"
@@ -167,7 +170,7 @@ def warm_mode(context):
 # ask for the B-rep only, without the viewport mesh, which costs as much as the operation on a heavy body.
 # The viewport meshes the body on demand if it is shown again.
 _brep_only = False
-# The ORIGIN_KEY of the step History recomputes now: its result comes back from the same origin as before.
+# The ORIGIN_KEY of the placed step History recomputes now: its result comes back from the same origin as before.
 _body_origin = None
 
 
@@ -177,8 +180,21 @@ def brep_only_request(request):
     return {**request, "brep_only": True} if _brep_only else request
 
 
+@contextlib.contextmanager
+def step_output(context, obj):
+    """Requests inside recompute the History step `obj`, not the one being visited."""
+    global _brep_only, _body_origin
+    before = _brep_only, _body_origin
+    _body_origin = placed_origin(obj)
+    _brep_only = obj.type == "EMPTY" and not obj.visible_get(view_layer=context.view_layer)
+    try:
+        yield
+    finally:
+        _brep_only, _body_origin = before
+
+
 def with_origin(obj, request):
-    """A request that recomputes the step `obj` (None: a new one), for a result in the object's own space."""
+    """A request that recomputes the placed step `obj` (None: a new one), for a result in the object's own space."""
     if obj is None or ORIGIN_KEY not in obj:
         return request
     return {**request, "body_origin": list(obj[ORIGIN_KEY])}
@@ -215,6 +231,9 @@ def run_payloads(context, payloads):
     return engine_pool.run_detached(python, ENGINE, payloads, count)
 
 
+ABANDONED_WAIT = 3.0   # seconds to let an abandoned preview finish before a fresh engine process is started
+
+
 def run_engine(context, request, source=None, destination=None, *, mesh_output=False, resolution=None):
     request = brep_only_request(request)
     batch = engine_pool.active()
@@ -226,6 +245,7 @@ def run_engine(context, request, source=None, destination=None, *, mesh_output=F
     if (not bpy.app.background and context.workspace and context.workspace.get(WORKSPACE_KEY)
             and source is None and destination is None):
         try:
+            warm_engine(context).settle(ABANDONED_WAIT)
             job = start_engine_request(context, request, mesh_output=mesh_output, resolution=resolution)
         except OSError:
             job = None
@@ -348,7 +368,29 @@ def copy_materials(source, destination):
         destination.materials.append(material)
 
 
+def is_sketch_item(obj):
+    """What belongs in the Sketch collection: a sketch, a CAD curve or a sketch's regions."""
+    if obj.type != "EMPTY":
+        return False
+    if obj.get(sketch_editor.SKETCH_GROUP) or curves.REGION_KEY in obj:
+        return True
+    return BREP_KEY not in obj and any(
+        key in obj for key in (curves.SKETCH_KEY, curves.CIRCLE_KEY, curves.SPIRAL_KEY, curves.TRIMMED_KEY))
+
+
+def gather_sketch_items(context, collection):
+    """Move sketches and curves lying in the scene's own collection to the Sketch collection, which must be shown.
+    Earlier versions left them there while it was hidden."""
+    root = context.scene.collection
+    for obj in [obj for obj in root.objects if is_sketch_item(obj)]:
+        if obj.name not in collection.objects:
+            collection.objects.link(obj)
+        root.objects.unlink(obj)
+
+
 def creation_collection(context, role=None, *, reveal=True):
+    """The collection new objects of `role` go to. `reveal` shows it when it is unchecked or hidden, so that the
+    new object is seen."""
     root = context.scene.collection
     active = context.collection or root
     if not context.scene.cad_workbench_auto_collections:
@@ -364,15 +406,18 @@ def creation_collection(context, role=None, *, reveal=True):
         context.view_layer.update()
     if reveal:
         layer = context.view_layer.layer_collection.children[collection.name]
-        if role == "SKETCH" and (layer.exclude or layer.hide_viewport or collection.hide_viewport):
-            # Revealing a hidden Sketch collection would bring back every curve the user hid there:
-            # new curves go to the scene's own collection instead and show on their own.
-            return root
         if layer.exclude or layer.hide_viewport or collection.hide_viewport:
             collection.hide_viewport = False
             layer.exclude = False
             layer.hide_viewport = False
             context.view_layer.update()
+            # Blender forgets the hidden state of single objects while their collection is unchecked.
+            for obj in collection.objects:
+                if ((obj.get(curves.TRIM_REMOVED_KEY) or sketch_ops.REGION_EMPTY_KEY in obj)
+                        and obj.name in context.view_layer.objects):
+                    obj.hide_set(True)
+        if role == "SKETCH":
+            gather_sketch_items(context, collection)
     return collection
 
 
@@ -383,6 +428,81 @@ def origin_matrix(obj):
     scene = obj.users_scene[0] if obj.users_scene else bpy.context.scene
     units = millimeters_per_unit(scene)
     return Matrix.Translation(Vector([value / units for value in obj[ORIGIN_KEY]]))
+
+
+def placed_origin(obj):
+    """The origin the engine returns a placed step from. Other steps are moved afterwards (kept_from_origin): their
+    blends reuse the source's mesh, which a moved shape would lose."""
+    return list(obj[ORIGIN_KEY]) if ORIGIN_KEY in obj and is_placed_step(obj) else None
+
+
+def step_frame(obj):
+    """The world frame in which a tool that edits the step `obj` gets its results: the source's space, moved along
+    with the body. The same as the object's own unless its origin was centered."""
+    return obj.matrix_world @ origin_matrix(obj).inverted_safe()
+
+
+def shifted_mesh(result, origin):
+    """An engine result with its viewport mesh in coordinates measured from `origin` (mm)."""
+    x, y, z = origin
+
+    def shifted(points):
+        return [(point[0] - x, point[1] - y, point[2] - z) for point in points]
+
+    moved = {**result, **{key: shifted(result[key]) for key in ("vertices", "points") if key in result}}
+    if "edges" in result:
+        moved["edges"] = [shifted(edge) for edge in result["edges"]]
+    if "cylinder" in result:
+        moved["cylinder"] = {**result["cylinder"], "base": shifted([result["cylinder"]["base"]])[0]}
+    return moved
+
+
+def kept_from_origin(context, obj, result):
+    """A new result of the step `obj`, computed in its source's space, in the space of its object (see ORIGIN_KEY)."""
+    if ORIGIN_KEY not in obj or is_placed_step(obj) or not result.get("brep"):
+        return result
+    origin = list(obj[ORIGIN_KEY])
+    brep = run_engine(context, {"action": "SHIFT_BODY", "brep": result["brep"], "origin": origin})["brep"]
+    return {**shifted_mesh(result, origin), "brep": brep}
+
+
+def chain_origin(step, source):
+    """How far (mm) the space of `step` is from that of `source`, an earlier step of the same body."""
+    offset, seen = (0.0, 0.0, 0.0), set()   # plain numbers: a Vector keeps seven digits only
+    while step is not None and step != source and step not in seen:
+        seen.add(step)
+        if ORIGIN_KEY in step and not is_placed_step(step):
+            offset = tuple(a + b for a, b in zip(offset, step[ORIGIN_KEY]))
+        step = step.cad_workbench_operand_a
+    return offset if step == source else (0.0, 0.0, 0.0)
+
+
+def follow_source_origin(step, source, offset):
+    """The B-rep of `source` is measured from a new origin now, `offset` (mm) in its old space: the points `step`
+    keeps in that space follow, so that it gives the same body at the same place when it is recomputed."""
+    if step.cad_workbench_operand_a != source or not step.get(BREP_KEY):
+        return   # a tool, a path or a target is placed by its own object
+    if arrays.ARRAY_KEY in step:
+        arrays.move_pivot(step, offset)   # copies turn about, or lie on, the place the source's origin had
+        return
+    if is_placed_step(step):
+        return
+
+    def moved(point):
+        return [float(a - b) for a, b in zip(point, offset)]
+
+    step[ORIGIN_KEY] = moved(step.get(ORIGIN_KEY, (0.0, 0.0, 0.0)))
+    for key in (face_tools.SPLIT_KEY, move_topology.KEY):
+        if key not in step:
+            continue
+        settings = json.loads(step[key])
+        if "plane" in settings:
+            settings["plane"] = [moved(settings["plane"][0]), settings["plane"][1]]
+        if "endpoints" in settings:
+            settings["endpoints"] = [[edge, moved(point)] for edge, point in settings["endpoints"]]
+        if settings.get("vertex_points"):
+            settings["vertex_points"] = [moved(point) for point in settings["vertex_points"]]
+        step[key] = json.dumps(settings)
 
 
 def move_origin(context, obj, brep, middle):
@@ -411,16 +531,8 @@ def centered_result(context, obj, result):
         return result
     if moved is None:
         return result
-    brep, (x, y, z) = moved
-
-    def shifted(points):
-        return [(point[0] - x, point[1] - y, point[2] - z) for point in points]
-
-    result = {**result, "brep": brep, "vertices": shifted(result["vertices"]), "points": shifted(result["points"]),
-              "edges": [shifted(edge) for edge in result["edges"]]}
-    if "cylinder" in result:
-        result["cylinder"] = {**result["cylinder"], "base": shifted([result["cylinder"]["base"]])[0]}
-    return result
+    brep, offset = moved
+    return {**shifted_mesh(result, offset), "brep": brep}
 
 
 def is_placed_step(obj):
@@ -430,25 +542,31 @@ def is_placed_step(obj):
 
 
 def can_center_body(obj):
-    """Bodies whose origin can move: a step that edits one body is kept in that body's space."""
-    return (obj.type == "EMPTY" and bool(obj.get(BREP_KEY)) and not obj.get(PRIMITIVE_KEY)
-            and curves.REGION_KEY not in obj and (is_placed_step(obj) or not history_inputs(obj)))
+    """Bodies whose origin can move: all but a sketch's fill, which lies in the sketch, and linked ones."""
+    return (obj.type == "EMPTY" and bool(obj.get(BREP_KEY)) and curves.REGION_KEY not in obj
+            and obj.library is None and obj.override_library is None)
 
 
 def center_body(context, obj):
-    """Move an existing body's origin to its middle; the body and its children keep their place in the world.
-    Bodies a history step is built from must not be passed. Returns True when the origin moved."""
+    """Move an existing body's origin to its middle; the body, its children and the History steps built from it
+    keep their place in the world. Returns True when the origin moved."""
     model = viewport.geometry(context, obj)
     if model is None or not model.vertices:
         return False
     units = millimeters_per_unit(context.scene)
-    children = [(child, placement(child).copy()) for child in obj.children]
     moved = move_origin(context, obj, obj[BREP_KEY], [(low + high) / 2 * units for low, high in model.bounds])
     if moved is None:
         return False
-    obj[BREP_KEY] = moved[0]
-    for child, matrix in children:
-        child.matrix_world = matrix
+    obj[BREP_KEY], offset = moved
+    back = Vector([-value / units for value in offset])
+    for child in obj.children:
+        # Only the location changes: setting matrix_world would round the rotation, and it does not work out
+        # for a child or parent that is hidden.
+        child.location += child.matrix_parent_inverse.to_3x3().inverted_safe() @ back
+    for step in context.scene.objects:
+        if step != obj:
+            follow_source_origin(step, obj, offset)
+    context.view_layer.update()
     return True
 
 
@@ -549,13 +667,34 @@ def build_boolean(context, kind, *bodies, pending=None, cut_phase=0.0):
     return run_engine(context, boolean_request(context, kind, *bodies, pending=pending, cut_phase=cut_phase))
 
 
+def remap_rims(context, source, settings, pending):
+    """The settings after a change of size upstream. The faces and edges keep their numbers, except the rims of round
+    holes: a wider hole can run over the seam of a ball, which numbers its rims anew."""
+    old, new = source.get(BREP_KEY), pending[source].get("brep")
+    if BOOLEAN_KEY not in source or not (old and new) or "edge" not in settings or settings.get("loop"):
+        return settings
+
+    def mapped(edge):
+        try:
+            return run_engine(context, {"action": "REMAP_TOPOLOGY", "old": old, "new": new, "shift": (0, 0, 0),
+                                        "edges": [edge], "rims_only": True})["edges"][0]
+        except ValueError:
+            return edge
+
+    numbers = {edge: mapped(edge) for edge in dict.fromkeys([settings["edge"], *settings.get("edges", ())])}
+    updated = {**settings, "edge": numbers[settings["edge"]]}
+    if "edges" in settings:
+        updated["edges"] = list(dict.fromkeys(numbers[edge] for edge in settings["edges"]))
+    return updated
+
+
 def remap_step(context, source, settings, pending, shift):
     if source is None or source not in pending or pending[source].get("brep") == source.get(BREP_KEY):
         return settings
     if shift is None:
         if (face_tools.SPLIT_KEY not in source and curve_cut.CURVE_CUT_KEY not in source
                 and not pending[source].get("aligned_push")):
-            return settings
+            return remap_rims(context, source, settings, pending)
         # Reconnecting or merging faces can change face and edge numbering.
         shift = (0, 0, 0)
     if not pending[source].get("brep") or not source.get(BREP_KEY):
@@ -569,7 +708,8 @@ def remap_step(context, source, settings, pending, shift):
         mapped = dict(zip(numbers, result))
         updated = {**settings, "edge": mapped[settings["edge"]]}
         if "edges" in settings:
-            updated["edges"] = [mapped[edge] for edge in settings["edges"]]
+            # Pieces of one rim can come back as one edge: each edge once.
+            updated["edges"] = list(dict.fromkeys(mapped[edge] for edge in settings["edges"]))
         if settings.get("loop") and settings.get("faces"):
             # Loop Split limited to selected faces keeps its faces too.
             updated["faces"] = [run_engine(context, {**request, "face": face})["face"] for face in settings["faces"]]
@@ -596,6 +736,35 @@ def remap_step(context, source, settings, pending, shift):
                                     for edge, point in settings["endpoints"]]
         return updated
     return settings
+
+
+CUT_TURNS = (1.6, 3.5)   # further turns of a cutter about its axis, when a blend does not build on the cut
+
+
+def build_on_cut(context, source, settings, pending, shift, only_user, build):
+    """The settings mapped to the rebuilt `source` and the blend `build` makes with them. Open CASCADE sometimes
+    cannot blend the rim of a round cut because of where the seam of the cutter meets it: the cut is then made again
+    with the cylinder turned about its axis, which gives the same body. `only_user`: no other step uses `source`."""
+    try:
+        mapped = remap_step(context, source, settings, pending, shift)
+        return mapped, build(mapped, pending)
+    except ValueError:
+        if not (only_user and source in pending and source.get(BOOLEAN_KEY) == "CUT"
+                and any(body is not None and body.get(PRIMITIVE_KEY) == "CYLINDER" for body in boolean_operands(source)[1:])):
+            raise
+        for turn in CUT_TURNS:
+            try:
+                with step_output(context, source):
+                    cut = build_boolean(context, "CUT", *boolean_operands(source), pending=pending,
+                                        cut_phase=pending[source].get("cut_phase", 0.0) + turn)
+                trial = {**pending, source: cut}
+                mapped = remap_step(context, source, settings, trial, shift)
+                result = build(mapped, trial)
+            except ValueError:
+                continue
+            pending[source] = cut
+            return mapped, result
+        raise
 
 
 def history_inputs(obj):
@@ -716,6 +885,7 @@ def history_upstream(obj):
 
 def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=None, skip_pending=(), force=()):
     changed_profiles = changed_profiles or {}
+    pending = {obj: kept_from_origin(context, obj, result) for obj, result in pending.items()}
     moved = set(moved)
     force = set(force)
     updated_settings = {}
@@ -761,7 +931,7 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
             needed = False
         if needed or obj in force:
             global _brep_only, _body_origin
-            _body_origin = list(obj[ORIGIN_KEY]) if ORIGIN_KEY in obj else None
+            _body_origin = placed_origin(obj)
             _brep_only = obj.type == "EMPTY" and not obj.visible_get(view_layer=context.view_layer)
             try:
                 if curves.FACE_EXTRUSION_KEY in obj:
@@ -830,16 +1000,17 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                         updated_settings[obj] = arrays.ARRAY_KEY, mapped
                 elif chamfers.CHAMFER_KEY in obj:
                     settings = chamfers.settings_for(obj)
-                    mapped = remap_step(context, inputs[0], settings, pending, shift)
-                    pending[obj] = chamfers.build_chamfer(context, inputs[0], mapped, pending)
+                    mapped, pending[obj] = build_on_cut(
+                        context, inputs[0], settings, pending, shift, consumers[inputs[0]] == {obj},
+                        lambda mapped, built: chamfers.build_chamfer(context, inputs[0], mapped, built))
                     if mapped != settings:
                         updated_settings[obj] = chamfers.CHAMFER_KEY, mapped
                 elif direct_features.FEATURE_KEY in obj:
                     settings = direct_features.settings_for(obj)
-                    mapped = remap_step(context, inputs[0], settings, pending, shift)
-                    pending[obj] = direct_features.build_feature(
-                        context, inputs[0], mapped, pending, updated_settings=updated_settings, moving=bool(moved),
-                    )
+                    mapped, pending[obj] = build_on_cut(
+                        context, inputs[0], settings, pending, shift, consumers[inputs[0]] == {obj},
+                        lambda mapped, built: direct_features.build_feature(
+                            context, inputs[0], mapped, built, updated_settings=updated_settings, moving=bool(moved)))
                     if pending[obj].get("trimmed_fillet"):
                         mapped = {**mapped, "trim_intersections": True}
                     if mapped != settings:
@@ -887,8 +1058,11 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                         raise ValueError("Missing source solid.")
                     pending[obj] = build_boolean(context, obj[BOOLEAN_KEY], *inputs, pending=pending,
                                                  cut_phase=obj.get(CUT_PHASE_KEY, 0.0))
+                if obj in pending:
+                    pending[obj] = kept_from_origin(context, obj, pending[obj])
             except engine_pool.Deferred:
                 # Builders only read state before their engine call: replaying the step later is safe.
+                pending.pop(obj, None)
                 waiting.add(obj)
                 visiting.remove(obj)
                 return
@@ -1551,7 +1725,7 @@ class CADWORKBENCH_PT_tools(bpy.types.Panel):
                 modeling.operator("cad_workbench.face_offset", text=label, icon="EMPTY_ARROWS")
         if modeling is not None:
             mesh = modeling.row()
-            mesh.operator_context = "INVOKE_DEFAULT"
+            mesh.operator_context = "INVOKE_REGION_WIN"   # its panel opens in the 3D view, not in the sidebar
             mesh.operator("cad_workbench.mesh_copy", icon="MESH_DATA")
             direct_features.draw_fillet_options(layout, context, direct_features.selected_feature(context))
 
@@ -1581,6 +1755,8 @@ class CADWORKBENCH_PT_history(bpy.types.Panel):
         draw_history(column, context, obj, set())
         if history_inputs(obj) and curves.REGION_KEY not in obj:
             self.layout.operator("cad_workbench.history_accept", icon="CHECKMARK").target = obj.name
+        if arrays.separable(context, obj):
+            self.layout.operator("cad_workbench.separate_bodies", icon="OUTLINER_OB_EMPTY").target = obj.name
         history_ui.draw_settings(context, self.layout)
 
 
@@ -1675,7 +1851,7 @@ def draw_history(layout, context, obj, seen, depth=0):
         for source in operands(obj):
             draw_history(layout, context, source, seen, depth + 1)
     elif move_topology.KEY in obj:
-        choose(context, row, obj, obj.name, "VERTEXSEL" if not move_topology.settings_of(obj).get("edges") else "EDGESEL")
+        choose(context, row, obj, obj.name, move_topology.icon(obj))
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
     elif mirror.MIRROR_KEY in obj:
         choose(context, row, obj, mirror.history_label(obj), "MOD_MIRROR")
@@ -1745,11 +1921,11 @@ CLASSES = (
 
 from . import arrays, chamfers, curves, direct, sketch_ops, viewport, sketch_editor
 from . import cad_interaction as cad_mode
-from . import cad_feedback, cad_ui, curve_cut, direct_features, face_tools, mirror, sketch_extrusion, snapping, surfaces
+from . import cad_feedback, cad_ui, curve_cut, direct_features, face_tools, mirror, mirror_curves, sketch_extrusion, snapping, surfaces
 from . import primitive_draw, cad_move, surface_edit, history_ui, operation_preview, snap_state
 from . import offset_tools, revolve, spiral
 from . import move_topology
-from . import cursor_snap
+from . import cursor_snap, mesh_snap
 from . import bridge, bridge_surface
 from . import diagnostics
 
@@ -1828,6 +2004,7 @@ def register():
     bpy.utils.register_class(surface_edit.CADWORKBENCH_OT_edit_surface)
     bpy.utils.register_class(surface_edit.CADWORKBENCH_OT_move_vertex)
     mirror.register()
+    mirror_curves.register()
     move_topology.register()
     revolve.register()
     spiral.register()
@@ -1839,6 +2016,7 @@ def register():
     cad_ui.register()
     cad_feedback.register()
     cursor_snap.register()
+    mesh_snap.register()
     bpy.types.VIEW3D_HT_header.prepend(draw_cad_button)
 
 
@@ -1847,6 +2025,7 @@ def unregister():
     viewport_dialog.clear()
     primitive_draw.clear_sessions()
     bpy.types.VIEW3D_HT_header.remove(draw_cad_button)
+    mesh_snap.unregister()
     cursor_snap.unregister()
     cad_feedback.unregister()
     cad_ui.unregister()
@@ -1858,6 +2037,7 @@ def unregister():
     spiral.unregister()
     revolve.unregister()
     move_topology.unregister()
+    mirror_curves.unregister()
     mirror.unregister()
     bpy.utils.unregister_class(surface_edit.CADWORKBENCH_OT_move_vertex)
     bpy.utils.unregister_class(surface_edit.CADWORKBENCH_OT_edit_surface)

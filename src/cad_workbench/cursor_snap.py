@@ -4,11 +4,17 @@
 view3d.cursor3d reads the depth buffer of Blender's own objects, and the cursor drag snaps to meshes only; CAD bodies
 are drawn by the add-on and are invisible to both. The operator here runs ahead of Blender's items for the Cursor tool
 and Shift + right-click, takes the point from the CAD geometry under the pointer, and leaves the rest to Blender.
+
+Blender's Snap pie (Shift + S) knows only whole objects here, so Cursor to Selected went to the body's origin. The pie
+of the CAD workspace is the same one, except that both cursor items go to the picked vertices, edges and faces.
 """
+
+from itertools import pairwise
 
 import bpy
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Vector
+from mathutils.geometry import closest_point_on_tri
 
 from . import arrays, cad_interaction, snapping, viewport
 
@@ -156,8 +162,151 @@ class CADWORKBENCH_OT_snap_cursor(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
+def edge_middle(lines):
+    """The middle (local) of one contour: halfway along a single open edge, the center of anything else."""
+    if len(lines) == 1:
+        path = lines[0]
+        if (path[0] - path[-1]).length > 1e-5 * sum((b - a).length for a, b in pairwise(path)):
+            return snapping.path_midpoint(path)
+        if (center := viewport.circle_center(path)) is not None:
+            return center
+    spans = [((a + b) / 2, (b - a).length) for path in lines for a, b in pairwise(path)]
+    total = sum(length for _, length in spans)
+    return sum((middle * length for middle, length in spans), Vector()) / total if total else lines[0][0].copy()
+
+
+def contours(lines):
+    """The edges grouped into runs that share end points, so a rim split into arcs counts as one contour."""
+    size = max((abs(value) for path in lines for point in (path[0], path[-1]) for value in point), default=0)
+    reach = max(1e-6, 1e-5 * size)
+    groups = []   # (edges, their end points)
+    for path in lines:
+        run, ends, apart = [path], [path[0], path[-1]], []
+        for group in groups:
+            if any((a - b).length <= reach for a in (path[0], path[-1]) for b in group[1]):
+                run += group[0]
+                ends += group[1]
+            else:
+                apart.append(group)
+        groups = [*apart, (run, ends)]
+    return [run for run, _ in groups]
+
+
+def face_middle(context, obj, model, face):
+    """The middle (world space) of a face: the center of a flat one, also over a hole in it, the point on the axis of
+    one that wraps around (a hole's wall), and the nearest point of the surface for any other curved face."""
+    triangles = [tuple(model.vertices[index] for index in triangle)
+                 for triangle, owner in zip(model.triangles, model.faces) if owner == face]
+    weights = [(b - a).cross(c - a).length for a, b, c in triangles]
+    total = sum(weights)
+    if not total:
+        return None
+    center = sum(((a + b + c) * (weight / 3) for (a, b, c), weight in zip(triangles, weights)), Vector()) / total
+    flat = face <= len(model.types) and model.types[face - 1] == "Plane"
+    if flat or model.extrusion_normal(face) is None:
+        return obj.matrix_world @ center
+    nearest = min((closest_point_on_tri(center, *triangle) for triangle in triangles),
+                  key=lambda point: (point - center).length_squared)
+    world = obj.matrix_world @ nearest
+    exact = snapping.exact_surface(context, (obj, face), world)
+    return exact[0] if exact is not None else world
+
+
+def picked_elements(context, *, active=False):
+    """The picked CAD elements as [(body, kind, numbers)]; with `active`, only the one picked last."""
+    picked = cad_interaction.selection_snapshot(context)
+    if active:
+        index = context.window_manager.cad_workbench_selection.index
+        return [(picked.body, picked.kind, (index,))] if picked.body is not None and picked.kind and index else []
+    objects = {str(obj.session_uid): obj for obj in picked.objects}
+    found = [(objects[uid], kind, numbers) for kind, groups in (("EDGE", picked.edges), ("POINT", picked.points))
+             for uid, numbers in groups.items() if uid in objects and numbers]
+    if picked.body is not None and picked.faces:
+        found.append((picked.body, "FACE", picked.faces))
+    return found
+
+
+def picked_middle(context, *, active=False):
+    """The world point in the middle of the picked CAD vertices, edges and faces, or None."""
+    points = []
+    for obj, kind, numbers in picked_elements(context, active=active):
+        model = viewport.geometry(context, obj)
+        if model is None:
+            continue
+        if kind == "POINT":
+            points += [obj.matrix_world @ model.points[index - 1] for index in numbers if index <= len(model.points)]
+        elif kind == "EDGE":
+            lines = [model.edges[index - 1] for index in numbers
+                     if index <= len(model.edges) and len(model.edges[index - 1]) > 1]
+            points += [obj.matrix_world @ edge_middle(contour) for contour in contours(lines)]
+        elif kind == "FACE":
+            points += [point for index in numbers
+                       if (point := face_middle(context, obj, model, index)) is not None]
+    return sum(points, Vector()) / len(points) if points else None
+
+
+class CADWORKBENCH_OT_cursor_to_picked(bpy.types.Operator):
+    bl_idname = "cad_workbench.cursor_to_picked"
+    bl_label = "Cursor to Selected"
+    bl_options = {"INTERNAL", "UNDO"}
+    active: bpy.props.BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.active:
+            return "Place the 3D cursor on the CAD vertex, edge or face picked last"
+        return "Place the 3D cursor in the middle of the picked CAD vertices, edges or faces"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and cad_interaction.in_workspace(context)
+
+    def execute(self, context):
+        point = picked_middle(context, active=self.active)
+        if point is None:
+            self.report({"WARNING"}, "Select CAD vertices, edges or faces first")
+            return {"CANCELLED"}
+        context.scene.cursor.location = point
+        return {"FINISHED"}
+
+
+class CADWORKBENCH_MT_snap_pie(bpy.types.Menu):
+    """Shift + S in the CAD workspace: Blender's Snap pie, item for item, with the cursor going to picked CAD elements.
+    Elsewhere, and in Edit Mode, poll fails and Shift + S opens Blender's own pie."""
+    bl_label = "Snap"
+
+    @classmethod
+    def poll(cls, context):
+        return CADWORKBENCH_OT_cursor_to_picked.poll(context)
+
+    def draw(self, context):
+        pie = self.layout.menu_pie()
+
+        def cursor_item(text, native, active):
+            if picked_elements(context, active=active):
+                pie.operator("cad_workbench.cursor_to_picked", text=text, icon="CURSOR").active = active
+            else:
+                pie.operator(native, text=text, icon="CURSOR")
+
+        # Left, right, bottom, top, then the corners: the places Blender's own pie gives them.
+        pie.operator("view3d.snap_cursor_to_grid", text="Cursor to Grid", icon="CURSOR")
+        pie.operator("view3d.snap_selected_to_grid", text="Selection to Grid", icon="RESTRICT_SELECT_OFF")
+        cursor_item("Cursor to Selected", "view3d.snap_cursor_to_selected", False)
+        pie.operator("view3d.snap_selected_to_cursor", text="Selection to Cursor",
+                     icon="RESTRICT_SELECT_OFF").use_offset = False
+        pie.operator("view3d.snap_selected_to_cursor", text="Selection to Cursor (Keep Offset)",
+                     icon="RESTRICT_SELECT_OFF").use_offset = True
+        pie.operator("view3d.snap_selected_to_active", text="Selection to Active", icon="RESTRICT_SELECT_OFF")
+        pie.operator("view3d.snap_cursor_to_center", text="Cursor to World Origin", icon="CURSOR")
+        cursor_item("Cursor to Active", "view3d.snap_cursor_to_active", True)
+
+
+CLASSES = CADWORKBENCH_OT_snap_cursor, CADWORKBENCH_OT_cursor_to_picked, CADWORKBENCH_MT_snap_pie
+
+
 def register():
-    bpy.utils.register_class(CADWORKBENCH_OT_snap_cursor)
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
     keyconfig = None if bpy.app.background else bpy.context.window_manager.keyconfigs.addon
     if keyconfig is None:
         return
@@ -166,6 +315,11 @@ def register():
         item = keymap.keymap_items.new(CADWORKBENCH_OT_snap_cursor.bl_idname, button, "PRESS", shift=shift, head=True)
         item.properties.tool = name == TOOL_KEYMAP
         _keymaps.append((keymap, item))
+    # The menu's poll limits it to the CAD workspace: elsewhere the key goes on to Blender's pie.
+    keymap = keyconfig.keymaps.new(name=VIEW_KEYMAP, space_type="VIEW_3D")
+    item = keymap.keymap_items.new("wm.call_menu_pie", "S", "PRESS", shift=True, head=True)
+    item.properties.name = CADWORKBENCH_MT_snap_pie.__name__
+    _keymaps.append((keymap, item))
 
 
 def unregister():
@@ -175,4 +329,5 @@ def unregister():
         except (ReferenceError, RuntimeError):
             pass
     _keymaps.clear()
-    bpy.utils.unregister_class(CADWORKBENCH_OT_snap_cursor)
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)

@@ -4,7 +4,7 @@
 from collections import Counter
 import json
 from itertools import pairwise
-from math import cos, degrees, radians, sin, tau
+from math import cos, degrees, floor, log10, radians, sin, tau
 import subprocess
 from time import monotonic
 from types import SimpleNamespace
@@ -20,7 +20,7 @@ from . import (
     BREP_KEY, FACE_ATTRIBUTE, FACE_TYPES_KEY, WORKSPACE_KEY, copy_materials,
     millimeters_per_unit, preview_mesh, preview_resolution, run_engine, viewport,
 )
-from . import curves, direct, sketch_editor
+from . import curves, direct, mesh_copy, sketch_editor, viewport_dialog
 
 
 MODES = (
@@ -40,7 +40,7 @@ GROUP_SELECTION_MODES = (
     ("SURFACE_TYPE", "Same Surface Type", "Select all faces of this surface type on the body"),
     ("FACE_BOUNDARIES", "Face Boundary Edges", "Select the boundary edges of the selected faces"),
     ("SIMILAR_EDGES", "Similar Edges", "Select edges like the selected ones: same curve, length, neighbouring surfaces and angle. With several edges picked, select the same group of edges on every copy"),
-    ("REPEAT_CUTOUT_EDGES", "Repeat Cutout Edges", "Select the corresponding edges on matching inner contours of the same face"),
+    ("REPEAT_CUTOUT_EDGES", "Repeat Cutout Edges", "Select the corresponding edges on the other cutouts of the same shape on this side of the body, also where they run over the rounds beside the face"),
 )
 EDGE_GROUP_MODES = {"SIMILAR_EDGES", "REPEAT_CUTOUT_EDGES"}
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
@@ -53,6 +53,8 @@ _curve_cycles = {}
 _hidden_tool_gizmos = set()
 _box_before = None
 SMART_GIZMO_INTERVAL = 0.15
+MOST_SEGMENTS = 256    # of one side of a face in Create Mesh Copy
+MOST_BADGES = 24       # on the edges of a face without four sides, the longest first
 
 
 def body_double_click(context, event, extend):
@@ -581,8 +583,9 @@ class CADWORKBENCH_OT_select_group(bpy.types.Operator):
                 request = {"action": "MATCH_TOPOLOGY", "brep": obj[BREP_KEY], "mode": self.mode, "index": index}
                 request["edges"] = list(selection.edge_indices)
                 edges = set(run_engine(context, request)["indices"]) - model.seam_edges
-                if self.mode == "REPEAT_CUTOUT_EDGES" and edges.issubset(selection.edge_indices):
-                    self.report({"INFO"}, "No other matching inner contours on this face.")
+                if edges.issubset(selection.edge_indices):
+                    self.report({"INFO"}, "No other matching cutouts on this side of the body."
+                                if self.mode == "REPEAT_CUTOUT_EDGES" else "No other similar edges on this body.")
                 selection.mode = "EDGE"
                 selection.edge_set = json.dumps(sorted(edges)) if len(edges) > 1 else ""
             else:
@@ -910,17 +913,27 @@ class CADWORKBENCH_OT_select_curve_points_box(bpy.types.Operator):
         pick_edge_groups(context, groups, owner)
 
     def select_panel_edges(self, context, operator, body):
-        """With a Fillet or Chamfer panel open, the box changes the edges it works on."""
-        from . import direct_features
+        """With a Fillet or Chamfer panel open, the box changes the edges it works on, on every body in it."""
+        from . import direct_features, edge_group
 
         if body not in self.models:
             return
-        old = direct_features.panel_edges(operator)
+        old = direct_features.panel_groups(operator, body)
         visible = edge_visibility(context, self.objects, self.clamp)[1]
-        edges = sorted(self.combine(old, self.edge_hits(context, body, visible)) & self.models[body].fillet_edges)
-        pick_edge_groups(context, {body: edges or old}, body)
-        if edges and edges != sorted(old):
-            direct_features.set_panel_edges(context, operator, edges)
+        groups = {}
+        for obj, model in self.objects:
+            if not is_body(obj) or curves.REGION_KEY in obj:
+                continue
+            edges = self.combine(old.get(obj, ()), self.edge_hits(context, obj, visible)) & model.fillet_edges
+            if edges:
+                groups[obj] = sorted(edges)
+        if not groups:
+            groups = old   # a panel keeps edges to work on
+        groups.setdefault(body, old[body])   # and the body it was opened for
+        groups = {body: groups[body], **dict(edge_group.independent(body, groups))}
+        pick_edge_groups(context, groups, body)
+        if groups != old:
+            direct_features.set_panel_edges(context, operator, groups.pop(body), groups)
 
     def select_faces(self, context):
         """Faces of one body, as Push Face, Extrude and the like take them."""
@@ -1065,7 +1078,7 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
             clear_selection(context)
             if kept_edges:
                 retain_edge_groups(context, selection, kept_edges)
-            if sketch_editor.select_region(context, event):
+            if sketch_editor.select_region(context, event, self.extend):
                 return {"FINISHED"}
         objects = [
             (obj, data) for obj in visible_cad_objects(context) if not obj.hide_select
@@ -1301,73 +1314,595 @@ def apply_surface_normals(mesh, result):
         mesh.normals_split_custom_set(loop_normals)
 
 
-class CADWORKBENCH_OT_mesh_copy(bpy.types.Operator):
+class SegmentCount:
+    """The number on a badge in Create Mesh Copy: the segments of one direction of a CAD face, or of a line of
+    CAD edges."""
+
+    def __init__(self, operator, what, number, direction, shown):
+        self.operator, self.key, self.direction, self.shown = operator, (what, number), direction, shown
+
+    @property
+    def count(self):
+        # Until the mesh has caught up, the number asked for: quick clicks add up.
+        asked = self.operator.asked.get(self.key, ())
+        waiting = not self.operator.preview.ready() and len(asked) > self.direction
+        return asked[self.direction] or self.shown if waiting else self.shown
+
+    @count.setter
+    def count(self, value):
+        self.operator.ask(*self.key, self.direction, value)
+
+
+class CADWORKBENCH_OT_mesh_copy(viewport_dialog.ViewportDialog, bpy.types.Operator):
     bl_idname = "cad_workbench.mesh_copy"
     bl_label = "Create Mesh Copy"
     bl_description = "Create an editable Blender mesh from the current CAD body"
     bl_options = {"UNDO"}
 
     density: EnumProperty(name="Density", default="MEDIUM", items=(
-        ("LOW", "Coarse", "Use fewer vertices and faces on curved surfaces"),
-        ("MEDIUM", "Standard", "Use the standard mesh-copy density"),
-        ("HIGH", "Fine", "Use more samples to follow curves and rounded faces"),
-        ("CUSTOM", "Custom", "Set the curve tolerance and angular tolerance"),
+        ("LOW", "Coarse", "Few faces on curved surfaces, in proportion to the size of the body"),
+        ("MEDIUM", "Standard", "The usual density, in proportion to the size of the body"),
+        ("HIGH", "Fine", "Follow curves and rounded faces closely, in proportion to the size of the body"),
+        ("CUSTOM", "Custom", "Choose triangles, quads or n-gons and set the density and tolerances"),
+        ("ROWS", "CAD Rows", "Even rows on cylinders, fillets and other curved faces, one polygon for each flat face"),
+        ("QUADS", "Quad Topology", "Cover the body with an even mesh of quads"),
     ))
+    turn_segments: IntProperty(
+        name="Segments per Turn", default=32, min=8, max=256,
+        description="Segments around a full circle of a large radius. Smaller circles get fewer, but no fewer than "
+                    "Rows per Fillet on each quarter",
+    )
+    fillet_rows: IntProperty(
+        name="Rows per Fillet", default=3, min=1, max=32,
+        description="Fewest rows across a fillet or another quarter turn. Larger radii get more, up to Segments per "
+                    "Turn",
+    )
+    u_segments: IntProperty(
+        name="U", default=1, min=1, max=MOST_SEGMENTS, options={"SKIP_SAVE"},
+        description="Segments along the green sides of the chosen face (A and C)",
+    )
+    v_segments: IntProperty(
+        name="V", default=1, min=1, max=MOST_SEGMENTS, options={"SKIP_SAVE"},
+        description="Segments along the orange sides of the chosen face (B and D)",
+    )
+    sync_loops: BoolProperty(
+        name="Sync Loops", default=True,
+        description="Carry the segments of a face on through the whole strip of four-sided faces. Turned off, the "
+                    "faces beside it keep their own and take up the difference with triangles",
+    )
+    edge_numbers: BoolProperty(
+        name="Edge Numbers", default=False, options={"SKIP_SAVE"},
+        description="Show the segments of each line of edges around a face without four sides as well, to change "
+                    "them one by one",
+    )
+    topology: EnumProperty(name="Faces", default="TRIS", items=(
+        ("TRIS", "Tris", "Triangles only"),
+        ("QUADS", "Quads", "Rows of quads along the CAD faces, with a few triangles where rows meet slanted or "
+                           "round borders"),
+        ("NGONS", "Ngons", "One polygon for each flat face, rows of quads along curved ones"),
+    ))
+    mesh_density: FloatProperty(
+        name="Density", default=0.5, min=0, max=1, precision=2, step=5,
+        description="How closely the mesh follows the body, in proportion to its size. It scales the tolerances left "
+                    "at 0 and the angles. 0.5 is the Standard density and keeps the angles as they are set",
+    )
     curve_tolerance: FloatProperty(
-        name="Curve Tolerance (mm)", default=0.1, min=0.001, soft_max=10, precision=3,
-        description="Allow a larger deviation from the CAD curves to create fewer segments",
+        name="Edge Tolerance", default=0, min=0, soft_max=100, precision=3,
+        description="Largest distance in mm between the mesh and the CAD edges. 0 takes it from Density",
     )
     angle_tolerance: FloatProperty(
-        name="Angle Tolerance", default=0.25, min=radians(1), max=radians(90), subtype="ANGLE",
-        description="Allow a larger angle between samples to create fewer segments on rounded faces",
+        name="Edge Angle", default=radians(15), min=radians(1), max=radians(90), subtype="ANGLE",
+        description="Largest turn between neighboring segments of a CAD edge at Density 0.5. Another Density scales "
+                    "it, and the line below the settings shows the angle in use",
     )
+    link_faces: BoolProperty(
+        name="Same for Faces", default=True,
+        description="Use the edge tolerance and angle inside the faces as well",
+    )
+    face_tolerance: FloatProperty(
+        name="Face Tolerance", default=0, min=0, soft_max=100, precision=3,
+        description="Largest distance in mm between the mesh and the CAD faces. 0 takes it from Density",
+    )
+    face_angle: FloatProperty(
+        name="Face Angle", default=radians(15), min=radians(1), max=radians(90), subtype="ANGLE",
+        description="Largest turn between neighboring polygons on a curved face at Density 0.5. Another Density scales "
+                    "it, and the line below the settings shows the angle in use",
+    )
+    min_width: FloatProperty(
+        name="Min Width", default=0, min=0, soft_max=1000, precision=3,
+        description="Do not divide the mesh into pieces shorter than this many mm. 0 for no limit",
+    )
+    max_width: FloatProperty(
+        name="Max Width", default=0, min=0, soft_max=10_000, precision=3,
+        description="Divide polygons wider than this many mm. 0 for no limit. Flat n-gons get points on their edges",
+    )
+    max_length: FloatProperty(
+        name="Edge Max Length", default=0, min=0, soft_max=10_000, precision=3,
+        description="Divide the CAD edges into segments no longer than this many mm. 0 for no limit",
+    )
+    convex: BoolProperty(
+        name="Convex Ngons Only", default=False,
+        description="Divide n-gons with notches or holes into convex ones",
+    )
+    quads: IntProperty(
+        name="Quads", default=3000, min=50, max=100_000, step=100,
+        description="About how many quads to cover the body with",
+    )
+    ask_for: EnumProperty(name="Ask For", default="NUMBER", items=(
+        ("NUMBER", "Number", "Ask for a number of quads"),
+        ("SIZES", "Sizes", "Ask for the lengths of the largest and smallest quads"),
+    ))
+    largest_quad: FloatProperty(
+        name="Largest", default=0, min=0, soft_max=100_000, precision=3,
+        description="Edge length in mm of the quads where the body is flat. 0 takes it from the size of the body",
+    )
+    smallest_quad: FloatProperty(
+        name="Smallest", default=0, min=0, soft_max=100_000, precision=3,
+        description="Edge length in mm below which no quad goes, however much the body bends. 0: a quarter of Largest",
+    )
+    quads_a_turn: IntProperty(
+        name="Quads per Turn", default=24, min=0, max=256,
+        description="Quads that go round a cylinder of any radius, within the two sizes. 0 ignores how the body bends",
+    )
+    adaptive_size: FloatProperty(
+        name="Adaptive Size", default=0.5, min=0, max=1, precision=2, step=10,
+        description="Smaller quads where the body bends and larger ones where it is flat, for the same number. "
+                    "0 keeps them all one size",
+    )
+    quads_around: IntProperty(
+        name="Quads Around Thin Parts", default=6, min=0, max=64,
+        description="Fewest quads that go round a thin part, such as a rod, so it keeps its shape. 0 ignores "
+                    "thickness",
+    )
+    symmetry: EnumProperty(name="Symmetry", default="NONE", items=(
+        ("NONE", "None", "Do not mirror the quads"),
+        ("X", "X", "The same quads on both sides of the middle of the body along its X axis"),
+        ("Y", "Y", "The same quads on both sides of the middle of the body along its Y axis"),
+        ("Z", "Z", "The same quads on both sides of the middle of the body along its Z axis"),
+    ))
+    show_advanced: BoolProperty(name="Advanced", default=False, description="Show the settings of the line flow")
+    follow_curvature: FloatProperty(
+        name="Follow Curvature", default=0.02, min=0, max=1, precision=3, step=1,
+        description="How strongly the lines turn towards the directions the body bends in. High values can add "
+                    "irregular vertices",
+    )
+    fewer_irregular: FloatProperty(
+        name="Fewer Irregular Vertices", default=2, min=0, max=5, precision=1, step=50,
+        description="Merge irregular vertices closer than this many quads. High values can distort quads",
+    )
+    follow: EnumProperty(name="Edges Follow", default="FACES", items=(
+        ("FACES", "CAD Faces", "Quads run along every border between CAD faces, smooth ones included"),
+        ("ANGLE", "Angle", "Quads run only along edges at least as sharp as Edge Angle"),
+    ))
+    edge_angle: FloatProperty(
+        name="Edge Angle", default=radians(30), min=radians(1), max=radians(179), subtype="ANGLE",
+        description="Follow the edges where the surface turns by at least this angle",
+    )
+
+    relax: FloatProperty(
+        name="Relax", default=0, min=0, max=1, precision=2, step=10,
+        description="Even out the lines and sizes of the quads. The vertices slide over the body, so its shape stays",
+    )
+    keep_smooth: BoolProperty(
+        name="Keep Smooth Borders", default=True,
+        description="Relaxed lines stay on the borders between CAD faces that meet smoothly, as at a fillet. "
+                    "Turn it off for a freer flow; sharp edges are always kept",
+    )
+
+    preview = timer = None
+    waiting = False           # Create Mesh was pressed before the mesh was ready
+    asked = {}                # own segments in CAD Rows: ("FACE", number): (U, V) or ("EDGE", numbers): (count,)
+    badges_apart = True
+    counts = (0, 0)           # U and V of the chosen face as last shown, 0 where it has none
+    followed = None           # the result they are from
+    face_press = False        # a click on a face goes on: its release is not for Blender
+    panel_width = 630
+    confirm_text = "Create Mesh"
 
     @classmethod
     def poll(cls, context):
         return context.mode == "OBJECT" and is_cad(context.active_object)
 
-    def resolution(self, context):
-        if self.density == "CUSTOM":
-            return self.curve_tolerance, self.angle_tolerance
-        return preview_resolution(context, quality=self.density)
+    def settings(self, context):
+        size = self.preview.size if self.preview is not None else mesh_copy.body_size(context, context.active_object)
+        body = is_body(context.active_object)
+        if self.density == "QUADS" and body:
+            by_angle = self.follow == "ANGLE"
+            return mesh_copy.Settings(
+                mesh_copy.source_resolution(size), self.remesh_settings(size),
+                degrees(self.edge_angle) if by_angle else None, round(self.relax, 3), by_angle or not self.relax or self.keep_smooth)
+        if self.density == "ROWS" and body:
+            options = {"topology": "ROWS", "turn": self.turn_segments, "rows": self.fillet_rows}
+            if self.max_length:
+                options["max_length"] = self.max_length
+            if self.asked:
+                options["asked"] = tuple((*key, *counts) for key, counts in self.asked.items())
+                options["sync"] = self.sync_loops
+            return mesh_copy.Settings(mesh_copy.resolution(size, "LOW"), options=tuple(options.items()))
+        if self.density != "CUSTOM":
+            return mesh_copy.Settings(mesh_copy.resolution(size, "MEDIUM" if self.density in {"QUADS", "ROWS"} else self.density))
+        factor = 10 ** (1 - 2 * self.mesh_density)
+        chord = max(0.0001, mesh_copy.resolution(size, "MEDIUM")[0] * factor)
+
+        def scaled(angle):
+            return min(max(angle * factor ** 0.5, radians(1)), radians(90))
+
+        limits = self.curve_tolerance or chord, scaled(self.angle_tolerance)
+        if not body:
+            return mesh_copy.Settings(limits)
+        options = {"topology": self.topology}
+        if not self.link_faces:
+            options.update(interior=self.face_tolerance or chord, interior_angle=scaled(self.face_angle))
+        for key, value in (("min_size", self.min_width), ("max_width", self.max_width), ("max_length", self.max_length),
+                           ("convex", self.convex and self.topology == "NGONS")):
+            if value:
+                options[key] = value
+        return mesh_copy.Settings(limits, options=tuple(options.items()))
+
+    def quad_sizes(self, size):
+        """(largest, smallest) edge of the quads in mm."""
+        largest = self.largest_quad or float(f"{(size or 100) / 20:.2g}")
+        return largest, min(self.smallest_quad or largest / 4, largest)
+
+    def remesh_settings(self, size):
+        """openclare's settings by its own names."""
+        if self.ask_for == "SIZES":
+            largest, smallest = self.quad_sizes(size)
+            asked = {"largest_quad": f"{largest:.6g}", "smallest_quad": f"{smallest:.6g}",
+                     "quads_a_turn": self.quads_a_turn, "most_quads": 100_000}
+        else:
+            asked = {"quads": self.quads, "adaptivity": f"{self.adaptive_size:.3g}"}
+        asked.update(quads_around=self.quads_around, alignment=f"{self.follow_curvature:.3g}",
+                     singularity_reach=f"{self.fewer_irregular:.3g}")
+        if self.symmetry != "NONE":
+            asked["symmetry"] = self.symmetry.lower()
+        return tuple(asked.items())
 
     def invoke(self, context, event):
-        if not self.properties.is_property_set("curve_tolerance"):
-            self.curve_tolerance = preview_resolution(context, mesh_output=True)[0]
-        return context.window_manager.invoke_props_dialog(self, width=360, confirm_text="Create Mesh")
+        # The other settings are remembered, but lengths that suited one body can be far off for the next, and the next
+        # one may not be symmetric.
+        for name in ("curve_tolerance", "face_tolerance", "min_width", "max_width", "max_length", "largest_quad",
+                     "smallest_quad", "symmetry"):
+            self.properties.property_unset(name)
+        self.largest_quad, self.smallest_quad = self.quad_sizes(mesh_copy.body_size(context, context.active_object))
+        if not (viewport_dialog.available(context) and in_workspace(context)):
+            self.leave_quads(context)
+            return context.window_manager.invoke_props_dialog(self, width=630, confirm_text="Create Mesh")
+        try:
+            self.start_preview(context)
+        except ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        started = viewport_dialog.start(self, context)
+        self.viewport_panel.on_confirm = self.confirmed
+        self.timer = context.window_manager.event_timer_add(0.1, window=context.window)
+        return started
+
+    def leave_quads(self, context):
+        """The operator remembers its last settings, but a curve has no faces."""
+        if self.density in {"QUADS", "ROWS"} and not is_body(context.active_object):
+            self.density = "MEDIUM"
+
+    def start_preview(self, context):
+        self.leave_quads(context)
+        self.asked, self.counts, self.followed, self.face_press = {}, (0, 0), None, False
+        self.preview = mesh_copy.MeshCopyPreview(context, context.active_object)
+        self.check(context)
+
+    def check(self, context):
+        self.waiting = False
+        if self.preview is not None:
+            if self.density != "ROWS":
+                self.preview.mark(0)
+            elif self.preview.marked:
+                for direction, value in enumerate((self.u_segments, self.v_segments)):
+                    if self.counts[direction] and value != self.counts[direction]:
+                        self.ask("FACE", self.preview.marked, direction, value)
+            self.preview.want(self.settings(context))
+        return True
+
+    # ----- own segments of single faces (CAD Rows) -----
+    def ask(self, what, number, direction, count):
+        """Give a face (or a line of edges around one) its own segments; the last one asked for wins."""
+        counts = list(self.asked.pop((what, number), (0, 0) if what == "FACE" else (0,)))
+        counts[direction] = count
+        self.asked[what, number] = tuple(counts)
+        if what == "FACE" and number == self.preview.marked:
+            self.show_counts([count if k == direction else shown for k, shown in enumerate(self.counts)])
+
+    def show_counts(self, counts):
+        self.counts = tuple(counts)
+        self.u_segments, self.v_segments = (max(1, count) for count in counts)
+
+    def follow_result(self):
+        """The fields show what the mesh has: a number that did not fit has changed."""
+        result = self.preview.result
+        if self.preview.ready() and result is not self.followed:
+            self.followed = result
+            self.read_counts()
+
+    def read_counts(self):
+        handle = self.preview.handle()
+        if "lines" in handle:
+            self.show_counts(handle["lines"])
+            return
+        sides = handle.get("sides")
+        self.show_counts([max(len(sides[k]), len(sides[k + 2])) - 1 if sides and len(sides[k]) + len(sides[k + 2]) > 3
+                          else 0 for k in (0, 1)])
+
+    def pick_face(self, context, face):
+        self.preview.mark(face)
+        self.read_counts()
+
+    def reset_face(self, context):
+        face, handle = self.preview.marked, self.preview.handle()
+        for key in (("FACE", face), *(("EDGE", tuple(numbers)) for numbers, _ in handle.get("edges", ()))):
+            self.asked.pop(key, None)
+        self.read_counts()
+        self.check(context)
+
+    def reset_faces(self, context):
+        self.asked = {}
+        self.read_counts()
+        self.check(context)
+
+    def viewport_badges(self, context):
+        """The segments of the chosen face at its sides: a click on the left half takes one away, on the right half
+        adds one."""
+        if self.preview is None or self.density != "ROWS" or (shown := self.preview.shown()) is None:
+            return []
+        matrix, geometry = shown
+        handle, face, found = self.preview.handle(), self.preview.marked, []
+        if "sides" in handle:
+            seen = []
+            for k, line in enumerate(handle["sides"]):
+                if len(line) > 1 and sorted(line) not in seen:      # the seam of a cylinder is two sides at once
+                    seen.append(sorted(line))
+                    found.append((f"{'ABCD'[k]} ", line, SegmentCount(self, "FACE", face, k % 2, len(line) - 1)))
+        else:
+            def size(line):
+                return sum((geometry.vertices[a] - geometry.vertices[b]).length for a, b in pairwise(line))
+
+            for direction, lines in enumerate(handle.get("borders", ())):
+                if lines and handle["lines"][direction]:
+                    found.append((f"{'UV'[direction]} ", max(lines, key=size),
+                                  SegmentCount(self, "FACE", face, direction, handle["lines"][direction])))
+            if self.edge_numbers or "lines" not in handle:
+                edges = sorted(handle.get("edges", ()), key=lambda edge: -size(edge[1]))[:MOST_BADGES]
+                found += [("", line, SegmentCount(self, "EDGE", tuple(numbers), 0, len(line) - 1))
+                          for numbers, line in edges]
+        badges, values = [], range(1, MOST_SEGMENTS + 1)
+        for name, line, target in found:
+            half = len(line) // 2
+            points = [geometry.vertices[vertex] for vertex in line]
+            point = points[half] if len(line) % 2 else (points[half - 1] + points[half]) / 2
+            badges.append((matrix @ point, f"−  {name}{target.count}  +", (target, "count"), values))
+        return badges
+
+    def face_event(self, context, event):
+        """A click on a face chooses it, Ctrl + wheel changes its U and Ctrl + Shift + wheel its V. True: handled."""
+        from . import cad_ui
+
+        panel = self.viewport_panel
+        if self.face_press and event.type == "LEFTMOUSE" and event.value != "PRESS":
+            self.face_press = event.value != "RELEASE"
+            return True
+        if (self.density != "ROWS" or context.area != panel.area or context.region != panel.region
+                or context.region_data is None or not self.preview.handles):
+            return False
+        if event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"} and event.ctrl and self.preview.marked:
+            direction = int(event.shift)
+            if self.counts[direction]:
+                count = self.counts[direction] + (1 if event.type == "WHEELUPMOUSE" else -1)
+                self.ask("FACE", self.preview.marked, direction, min(max(count, 1), MOST_SEGMENTS))
+                self.check(context)
+            return True
+        if event.type != "LEFTMOUSE" or event.value not in {"PRESS", "DOUBLE_CLICK"}:
+            return False
+        if any(region.type != "WINDOW" and region.width > 1 and region.height > 1
+               and cad_ui.inside_box((event.mouse_x, event.mouse_y), (region.x, region.y, region.width, region.height))
+               for region in context.area.regions):
+            return False
+        mouse = Vector((event.mouse_x - context.region.x, event.mouse_y - context.region.y))
+        if (any(cad_ui.inside_box(mouse, other.layout(context)[0]) for other in viewport_dialog.open_panels(context))
+                or panel.badge_at(context, mouse) is not None or cad_ui.menu_is_open(context)
+                or cad_ui.dock_action(context, mouse) is not None):
+            return False
+        face = self.preview.face_at(context.region, context.region_data, mouse)
+        if not face:
+            return False
+        panel.commit_typed(context)
+        self.pick_face(context, face)
+        self.face_press = event.value == "PRESS"
+        return True
+
+    def modal(self, context, event):
+        panel = self.viewport_panel
+        if panel is not None and self.preview is not None and self.preview.closed and context.area == panel.area:
+            # Another body was clicked while the panel is open: it goes on with that one.
+            if not (in_workspace(context) and is_cad(context.active_object)):
+                return panel.cancel(context)
+            try:
+                self.start_preview(context)
+            except ERRORS as error:
+                self.report({"ERROR"}, str(error))
+                return panel.cancel(context)
+        if panel is not None and self.waiting:
+            if self.preview.ready():
+                return self.confirmed(context)
+            self.waiting = not self.preview.error
+        if panel is not None and self.preview is not None:
+            self.follow_result()
+            if self.face_event(context, event):
+                panel.area.tag_redraw()
+                return {"RUNNING_MODAL"}
+        return super().modal(context, event)
+
+    def confirmed(self, context):
+        """Create Mesh: at once when the mesh shown is the one asked for, else as soon as it is ready."""
+        panel = self.viewport_panel
+        if self.preview.ready():
+            panel.on_confirm = None
+            return panel.confirm(context)
+        self.waiting = not self.preview.error
+        panel.area.tag_redraw()
+        return {"RUNNING_MODAL"}
+
+    def cancel(self, context):
+        if self.timer is not None:
+            context.window_manager.event_timer_remove(self.timer)
+            self.timer = None
+        if self.preview is not None:
+            self.preview.close()
+            self.preview = None
 
     def draw(self, context):
         layout = self.layout
-        layout.row(align=True).prop(self, "density", expand=True)
         body = is_body(context.active_object)
-        if self.density == "CUSTOM":
-            layout.prop(self, "curve_tolerance")
-            if body:
-                layout.prop(self, "angle_tolerance")
+        row = layout.row(align=True)
+        for value in ("LOW", "MEDIUM", "HIGH", "CUSTOM", *(("ROWS", "QUADS") if body else ())):
+            row.prop_enum(self, "density", value)
+        if self.density == "ROWS":
+            layout.prop(self, "turn_segments")
+            layout.prop(self, "fillet_rows")
+            layout.prop(self, "max_length")
+            if self.viewport_panel is not None and self.preview is not None:
+                self.draw_face(layout)
+        elif self.density == "QUADS":
+            row = layout.row(align=True)
+            row.label(text="Ask For")
+            row.prop_enum(self, "ask_for", "NUMBER")
+            row.prop_enum(self, "ask_for", "SIZES")
+            if self.ask_for == "SIZES":
+                row = layout.row(align=True)
+                row.prop(self, "largest_quad")
+                row.prop(self, "smallest_quad")
+                layout.prop(self, "quads_a_turn")
+            else:
+                layout.prop(self, "quads")
+                layout.prop(self, "adaptive_size")
+            layout.prop(self, "quads_around")
+            row = layout.row(align=True)
+            row.label(text="Symmetry")
+            for value in ("NONE", "X", "Y", "Z"):
+                row.prop_enum(self, "symmetry", value)
+            row = layout.row(align=True)
+            row.label(text="Edges Follow")
+            row.prop_enum(self, "follow", "FACES")
+            row.prop_enum(self, "follow", "ANGLE")
+            if self.follow == "ANGLE":
+                layout.prop(self, "edge_angle")
+            layout.prop(self, "relax")
+            if self.relax and self.follow == "FACES":
+                layout.prop(self, "keep_smooth")
+            layout.prop(self, "show_advanced")
+            if self.show_advanced:
+                layout.prop(self, "follow_curvature")
+                layout.prop(self, "fewer_irregular")
         else:
-            linear, angular = self.resolution(context)
+            if self.density == "CUSTOM":
+                self.draw_custom(layout, body)
+            settings = self.settings(context)
+            linear, angular = settings.resolution
+            text = f"{linear:.4g} mm" + (f", {degrees(angular):.1f}°" if body else "")
+            options = dict(settings.options)
+            if "interior" in options:
+                text = (f"Edges {text}  Faces {options['interior']:.4g} mm, "
+                        f"{degrees(options['interior_angle']):.1f}°")
+            else:
+                text = f"Tolerance {text}"
+            if self.density == "CUSTOM" and body and abs(self.mesh_density - 0.5) > 0.005:
+                text += f" (Density: angle x{10 ** (0.5 - self.mesh_density):.2g})"
+            viewport_dialog.note(layout, text)
+        if self.preview is not None:
+            text, done = self.preview.status()
+            layout.progress(text=f"{text}, then Create Mesh" if self.waiting else text, factor=done)
+
+    def draw_face(self, layout):
+        """The chosen face's own segments, in the viewport panel."""
+        handle = self.preview.handle()
+        if not handle:
+            viewport_dialog.note(layout, "Click a face of the body to set its own segments")
+        elif "sides" in handle or "lines" in handle:
             row = layout.row()
-            row.label(text=f"Curve Tolerance   {linear:.4g} mm")
-            if body:
-                row.label(text=f"Angle   {degrees(angular):.1f}°")
+            for direction, name in enumerate(("u_segments", "v_segments")):
+                if self.counts[direction]:
+                    row.prop(self, name)
+        elif handle["edges"]:
+            viewport_dialog.note(layout, "This face has no four sides: set the numbers on its borders")
+        else:
+            viewport_dialog.note(layout, "This face has no edges to divide")
+        if handle or self.asked:
+            row = layout.row()
+            row.prop(self, "sync_loops")
+            if "lines" in handle:
+                row.prop(self, "edge_numbers")
+            row = layout.row()
+            if handle:
+                row.action("Reset Face", "reset_face")
+            row.action("Reset All Faces", "reset_faces")
+
+    def panel_size(self):
+        return (self.preview.size if self.preview is not None else 0) or 100
+
+    def drag_rates(self, context):
+        """How much a pixel of dragging changes a field of the viewport panel: lengths follow the body's size."""
+        size = self.panel_size()
+        return {"mesh_density": 0.005, "relax": 0.005, "adaptive_size": 0.005, "follow_curvature": 0.002,
+                "fewer_irregular": 0.02, "quads_around": 0.05, "turn_segments": 0.1, "fillet_rows": 0.03,
+                "u_segments": 0.05, "v_segments": 0.05,
+                **dict.fromkeys(("largest_quad", "smallest_quad"), size * 0.0002),
+                **dict.fromkeys(("curve_tolerance", "face_tolerance"), size * 0.00001),
+                **dict.fromkeys(("min_width", "max_width", "max_length"), size * 0.001)}
+
+    def arrow_steps(self, context):
+        """The same for a click on a field's arrows, in round numbers."""
+        power = floor(log10(self.panel_size()))
+        return {"mesh_density": 0.05, "relax": 0.1, "adaptive_size": 0.1, "follow_curvature": 0.01,
+                "fewer_irregular": 0.5, "largest_quad": 10.0 ** (power - 2), "smallest_quad": 10.0 ** (power - 3),
+                **dict.fromkeys(("curve_tolerance", "face_tolerance"), 10.0 ** (power - 4)),
+                **dict.fromkeys(("min_width", "max_width", "max_length"), 10.0 ** (power - 2))}
+
+    def draw_custom(self, layout, body):
+        if not body:
+            layout.prop(self, "mesh_density")
+            layout.prop(self, "curve_tolerance")
+            return
+        row = layout.row(align=True)
+        for value in ("TRIS", "QUADS", "NGONS"):
+            row.prop_enum(self, "topology", value)
+        layout.prop(self, "mesh_density")
+        pairs = [("min_width", "max_width"), ("curve_tolerance", "angle_tolerance")]
+        if not self.link_faces:
+            pairs.append(("face_tolerance", "face_angle"))
+        for pair in pairs:
+            row = layout.row(align=True)
+            for name in pair:
+                row.prop(self, name)
+        layout.prop(self, "link_faces")
+        if self.topology == "NGONS":
+            layout.prop(self, "convex")
+        layout.prop(self, "max_length")
 
     def execute(self, context):
         source = context.active_object
         name = f"{source.name} Mesh"
-        resolution = self.resolution(context)
         try:
-            if is_body(source):
-                request = {**viewport.preview_request(source), "action": "MESH_COPY"}
-                result = run_engine(context, request, resolution=resolution)
+            settings = self.settings(context)
+            if self.preview is not None and self.preview.ready() and self.preview.wanted == settings:
+                result = self.preview.result
+            else:
+                result = mesh_copy.compute(context, source, settings)
+            if settings.remesh is not None:
+                mesh = mesh_copy.quad_mesh(context, name, result)
+            elif is_body(source):
+                result = mesh_copy.as_polygons(result)
                 mesh = preview_mesh(context, name, result)
                 apply_surface_normals(mesh, result)
                 mesh.attributes.remove(mesh.attributes[FACE_ATTRIBUTE])
                 del mesh[FACE_TYPES_KEY]
-                if source.type == "MESH":
-                    copy_materials(source.data, mesh)
             else:
-                data = viewport.Geometry(curves.wire_preview(context, source, resolution=resolution),
-                                         millimeters_per_unit(context.scene))
+                data = viewport.Geometry({"edges": result["edges"], "points": []}, millimeters_per_unit(context.scene))
                 vertices, segments = [], []
                 for line in data.edges:
                     start = len(vertices)
@@ -1376,9 +1911,13 @@ class CADWORKBENCH_OT_mesh_copy(bpy.types.Operator):
                 mesh = bpy.data.meshes.new(name)
                 mesh.from_pydata(vertices, segments, [])
                 mesh.update()
+            if source.type == "MESH" and is_body(source):
+                copy_materials(source.data, mesh)
         except ERRORS as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        finally:
+            self.cancel(context)
         obj = bpy.data.objects.new(name, mesh)
         (context.collection or context.scene.collection).objects.link(obj)
         obj.matrix_world = source.matrix_world
@@ -1474,6 +2013,7 @@ class CADWORKBENCH_WST_face(bpy.types.WorkSpaceTool):
         ("cad_workbench.scale_curve_points", {"type": "S", "value": "PRESS"}, None),
         ("cad_workbench.move_vertex", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.move_topology", {"type": "G", "value": "PRESS"}, None),
+        ("cad_workbench.move_cutout", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.move_body", {"type": "G", "value": "PRESS"}, None),
         *(("cad_workbench.point_axis", {"type": axis, "value": "PRESS"}, {"properties": [("axis", axis)]})
           for axis in curves.WORLD_AXES),
@@ -1658,7 +2198,8 @@ def draw_viewport():
                 kind = selection.picked_kind if selection.picked_kind in {"POINT", "EDGE"} else "POINT"
                 shown = SimpleNamespace(mode=kind, index=0, edges=(), faces=(), points=(), control_profile=None,
                                         surface_curve=False)
-            drawables.append((matrix, geometry, shown, True, None))
+            for placed in operation_preview.copies(context) or (matrix,):
+                drawables.append((placed, geometry, shown, True, None))
         if anchor is not None and (preview := viewport.get_feature_preview(anchor)) is not None:
             drawables.append((anchor.matrix_world, preview, SimpleNamespace(mode="BODY", index=0, edges=()), False, None))
 
@@ -1681,7 +2222,7 @@ def draw_viewport():
                 bodies = [(matrix, geometry, temporary) for matrix, geometry, _, _, temporary in drawables
                           if geometry.triangles]
                 if bodies:
-                    viewport.draw_cavity(context.region, bodies, cavity, context.preferences.system.ui_scale)
+                    viewport.draw_cavity(context.region, bodies, cavity, context.preferences.system.pixel_size)
         # A selected body's outline follows only its outer silhouette (a screen-space mask), not the
         # contours of cutouts and pockets inside it.
         silhouette = [] if wireframe or transparent else [
@@ -1815,8 +2356,11 @@ def draw_tools(layout, context, obj):
                        f"Face {selection.index} · {data.types[selection.index - 1]}")
             layout.label(text=caption, icon="FACESEL")
         elif selection.picked_kind == "EDGE" and data:
-            count = len(selection.edge_indices)
-            caption = (f"{count} edges selected" if count > 1 else
+            groups = {str(item.session_uid) for item in context.selected_objects}
+            groups = [edges for uid, edges in selection.edges_by_body.items() if uid in groups]
+            count = sum(map(len, groups))
+            caption = (f"{count} edges on {len(groups)} bodies" if len(groups) > 1 else
+                       f"{count} edges selected" if count > 1 else
                        "Union junction" if selection.index in data.junctions else f"Edge {selection.index}")
             layout.label(text=caption, icon="EDGESEL")
 

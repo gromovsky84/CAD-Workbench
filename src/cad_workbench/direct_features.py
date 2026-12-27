@@ -13,10 +13,10 @@ from mathutils import Vector
 
 from . import (
     ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY, BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, ORIGIN_KEY, PRIMITIVE_KEY, SURFACE_KEY, apply_solid,
-    boolean_operands, drag_resolution, hide_history_source, millimeters_per_unit, rebuild_history, run_engine,
-    solid_payload, start_engine_request,
+    boolean_operands, drag_resolution, hide_history_source, kept_from_origin, millimeters_per_unit, rebuild_history,
+    run_engine, run_engine_many, shifted_mesh, solid_payload, start_engine_request, step_frame,
 )
-from . import cad_interaction, chamfers, direct, operation_preview, sketch_editor, viewport
+from . import cad_interaction, chamfers, direct, edge_group, operation_preview, sketch_editor, viewport
 from . import viewport_dialog
 
 
@@ -66,8 +66,7 @@ def draw_fillet_options(layout, context, feature):
     panel.prop(options, "clamp_size")
     panel.prop(options, "overdrive")
     if feature == "FILLET":
-        selection = context.window_manager.cad_workbench_selection
-        if len(selection.edge_indices) > 1:
+        if edge_group.several_edges(context):
             panel.label(text="Round · Edge set")
         else:
             panel.prop(options, "profile")
@@ -87,13 +86,19 @@ def settings_for(obj):
     return json.loads(obj[FEATURE_KEY])
 
 
+def origin_field(space, name="origin"):
+    return {name: list(space)} if any(space) else {}
+
+
 def union_context(context, source, pending, updated_settings):
     original = source
     earlier = []
     pushes = []
     seen = set()
+    space = (0.0, 0.0, 0.0)   # the origin of `source` (mm) in the space of the step the loop is at
     while original is not None and FEATURE_KEY in original and original not in seen:
         seen.add(original)
+        space = tuple(a + b for a, b in zip(space, original.get(ORIGIN_KEY, (0.0, 0.0, 0.0))))
         if pending.get(original, {}).get("removed_step"):
             original = original.cad_workbench_operand_a
             continue
@@ -105,11 +110,13 @@ def union_context(context, source, pending, updated_settings):
         if settings["kind"] == "PUSH_FACE":
             # An earlier push is replayed on the operand that owns its faces before this step.
             pushes.append({"source": pending.get(previous, {}).get("brep", previous[BREP_KEY]),
-                           "faces": settings.get("faces") or [settings["face"]], "distance": settings["distance"]})
+                           "faces": settings.get("faces") or [settings["face"]], "distance": settings["distance"],
+                           **origin_field(space)})
         elif settings["distance"] > 0:
             if settings.get("profile", "ROUND") != "ROUND" or settings.get("trim_intersections"):
                 return None
-            earlier.append({**settings, "source": pending.get(previous, {}).get("brep", previous[BREP_KEY])})
+            earlier.append({**settings, "source": pending.get(previous, {}).get("brep", previous[BREP_KEY]),
+                            **origin_field(space)})
         original = previous
     if original is None or pending.get(original, {}).get("boolean_kind", original.get(BOOLEAN_KEY)) != "FUSE":
         return None
@@ -119,7 +126,8 @@ def union_context(context, source, pending, updated_settings):
     if any(not pending[obj]["solid"] if obj in pending else obj.get(SURFACE_KEY) for obj in operands):
         return None   # a Union with an open body: its operands are not solids to be fused again
     payload = []
-    origin = original.get(ORIGIN_KEY, (0.0, 0.0, 0.0))   # the Union is kept from its own origin: so are its operands
+    # The Union is kept from its own origin, and the edited step from its own: so are the operands.
+    origin = [a + b for a, b in zip(space, original.get(ORIGIN_KEY, (0.0, 0.0, 0.0)))]
     for obj in operands:
         operand = solid_payload(context, obj, pending[obj]["brep"] if obj in pending else None)
         operand["matrix"] = [[*row[:3], row[3] - start] for row, start in zip(operand["matrix"], origin)]
@@ -131,7 +139,25 @@ def union_context(context, source, pending, updated_settings):
     if earlier:
         data["base"] = pending.get(original, {}).get("brep", original[BREP_KEY])
         data["earlier"] = earlier[::-1]
+        data.update(origin_field(space, "base_origin"))
     return data
+
+
+def round_sizes(source):
+    """The radii of the plain rounds made in the History of `source`, for the engine to rebuild them exactly."""
+    sizes, seen, waiting = set(), set(), [source]
+    while waiting:
+        obj = waiting.pop()
+        if obj is None or obj in seen:
+            continue
+        seen.add(obj)
+        if FEATURE_KEY in obj:
+            settings = settings_for(obj)
+            if (settings["kind"] == "FILLET" and settings.get("profile", "ROUND") == "ROUND" and settings["distance"] > 0
+                    and not settings.get("overdrive")):
+                sizes.add(settings["distance"])
+        waiting.extend((obj.cad_workbench_operand_a, obj.cad_workbench_operand_b))
+    return sorted(sizes)
 
 
 def feature_request(source, settings, pending=None):
@@ -150,6 +176,8 @@ def feature_request(source, settings, pending=None):
         request["merge_flush"] = settings.get("merge_flush", True)
         if settings.get("faces"):
             request["faces"] = settings["faces"]
+        if sizes := round_sizes(source):
+            request["round_sizes"] = sizes
         junctions = result.get("junction_edges", ()) if result is not None else json.loads(source.get(JUNCTIONS_KEY, "[]"))
         if junctions:
             request["junction_edges"] = junctions
@@ -195,6 +223,19 @@ def build_feature(context, source, settings, pending=None, *, updated_settings=N
     return run_engine(context, chamfers.clamp_request(request, clamp_size))
 
 
+def add_feature(context, source, settings, result):
+    """A new step on `source`, which becomes its hidden History source."""
+    if settings["kind"] == "CHAMFER":
+        size = {key: value for key, value in settings.items() if key != "kind"}
+        return chamfers.add_chamfer(context, source, size, result)
+    obj = apply_solid(context, f"CAD {FEATURES[settings['kind']][0]}", result)
+    obj.parent = source
+    obj.cad_workbench_operand_a = source
+    hide_history_source(context, source)
+    obj[FEATURE_KEY] = json.dumps(settings)
+    return obj
+
+
 def detect_legacy_faces(context, obj):
     if FEATURE_KEY not in obj or FILLET_FACES_KEY in obj:
         return
@@ -206,7 +247,7 @@ def detect_legacy_faces(context, obj):
         return
     model.fillet_faces = set()
     try:
-        result = build_feature(context, obj.cad_workbench_operand_a, settings)
+        result = kept_from_origin(context, obj, build_feature(context, obj.cad_workbench_operand_a, settings))
     except ERRORS:
         return
     if result["brep"] == obj[BREP_KEY]:
@@ -301,15 +342,26 @@ def panel_edges(operator):
     return (operator.edge if isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer) else operator.element,)
 
 
-def set_panel_edges(context, operator, edges):
-    """Go on with other edges in an open Fillet or Chamfer panel; its preview is built anew."""
+def panel_groups(operator, body):
+    """{body: edge numbers} an open Fillet or Chamfer panel works on."""
+    return {body: sorted(panel_edges(operator)), **dict(edge_group.load(operator.peers))}
+
+
+def set_panel_edges(context, operator, edges, peers):
+    """Go on with other edges in an open Fillet or Chamfer panel, on `peers` {body: edges} too; its preview is
+    built anew."""
+    operator.peers = edge_group.dump(list(peers.items()))
     if isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer):
         operator.edge = edges[0]
     else:
         operator.element = edges[0]
-        if len(edges) > 1:
+        if any(len(numbers) > 1 for numbers in (edges, *peers.values())):
             operator.profile = "ROUND"   # the other profiles take a single edge
     operator.edge_set = json.dumps(list(edges)) if len(edges) > 1 else ""
+    preview = getattr(operator, "preview" if isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer) else "dialog_preview",
+                      None)
+    if preview is not None:
+        preview.set_peers(peers)
     operator.check(context)
 
 
@@ -379,6 +431,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
     element: IntProperty(default=0, options={"HIDDEN"})
     edge_set: StringProperty(options={"HIDDEN"})
     face_set: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    peers: StringProperty(options={"HIDDEN", "SKIP_SAVE"})   # edges of further bodies (edge_group)
     distance: FloatProperty(default=1, precision=3)
     profile: EnumProperty(name="Profile", items=FILLET_PROFILES, options={"SKIP_SAVE"})
     tension: FloatProperty(name="Tension", description="Change the shape between the two contact edges",
@@ -450,6 +503,9 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if not self.properties.is_property_set("overdrive"):
             self.overdrive = context.scene.cad_workbench_fillet_options.overdrive
         self.held_panel = None
+        self.peers = ""
+        if self.kind in {"FILLET", "CHAMFER"} and not self.target and not self.edit_selected:
+            edge_group.lead_with_original(context)
         handoff = self.take_over_review(context) if self.drag else None
         if self.edit_selected:
             if selected_feature(context) != "EDIT_FILLET":
@@ -485,10 +541,16 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             self.element = selection.index
             self.edge_set = json.dumps(selection.edge_indices) if len(selection.edge_indices) > 1 else ""
             self.face_set = json.dumps(selection.face_indices) if len(selection.face_indices) > 1 else ""
-            if self.kind in {"FILLET", "CHAMFER"} and not self.edge_set:
+            if self.kind in {"FILLET", "CHAMFER"}:
+                self.peers = edge_group.dump(edge_group.picked_peers(context, context.active_object))
+            if not self.single_edges():
+                self.profile = "ROUND"   # the other profiles take a single edge of each body
+            elif self.kind in {"FILLET", "CHAMFER"}:
                 options = context.scene.cad_workbench_fillet_options
                 if not self.properties.is_property_set("profile"):
-                    self.profile = default_fillet_profile(context.active_object, options.profile)
+                    self.profile = options.profile
+                    for body in (context.active_object, *self.peer_bodies()):
+                        self.profile = default_fillet_profile(body, self.profile)
                 if not self.properties.is_property_set("tension"):
                     self.tension = options.tension
                 if not self.properties.is_property_set("end_radius"):
@@ -502,12 +564,14 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                     context.area.as_pointer(), (None, None, ""),
                 ) if self.review else (None, None, "")
                 self.dialog_preview = operation_preview.OperationPreview(
-                    context, replace=(self.dialog_object,), matrix=self.dialog_object.matrix_world,
+                    context, replace=(self.dialog_object,), 
+                    matrix=step_frame(obj) if self.target else self.dialog_object.matrix_world,
+                    peers=self.peer_bodies(),
                 )
                 request = self.dialog_request(context)
                 if self.dialog_result is not None:
                     self.dialog_preview.request = self.dialog_preview.completed = request
-                    self.dialog_preview.result = self.dialog_result
+                    self.dialog_preview.result, self.dialog_preview.error = self.dialog_result, self.dialog_error
                     self.dialog_preview.show(self.dialog_result)
                 else:
                     self.check(context)
@@ -544,10 +608,12 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         self.preview_error = ""
         self.preview_status = None
         self.clamp_limits = {}
+        self.clamp_asked = {}   # sign -> (the last size that was clamped, how many were)
         self.last_valid_sizes = {}
         self.job = None
         self.job_amount = None
         self.preview_source = context.active_object
+        self.preview_peers = self.peer_bodies()
         self.model_source = self.preview_source.cad_workbench_operand_a if self.edit_selected else self.preview_source
         if self.model_source is None or BREP_KEY not in self.model_source:
             self.release_panel(context)
@@ -646,10 +712,12 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         old.dialog_snapshot = settings, self.source_brep
         old.dialog_result, old.dialog_error = result, error
         preview = old.dialog_preview
+        old.peers = self.peers
+        preview.set_peers(old.peer_bodies())
         request = old.dialog_request(context)
         if result is not None:
             preview.request = preview.completed = request
-            preview.result, preview.error = result, ""
+            preview.result, preview.error = result, error
             preview.show(result)
         else:
             preview.queue(request)
@@ -661,6 +729,24 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         panel.area.tag_redraw()
         return {"CANCELLED"}
 
+    def peer_bodies(self):
+        return [obj for obj, _ in edge_group.load(self.peers)]
+
+    def single_edges(self):
+        return not self.edge_set and all(len(edges) == 1 for _, edges in edge_group.load(self.peers))
+
+    def show_drag(self, context, result=None, original=None):
+        """Preview a drag's result on the dragged body and its peers; without one, the bodies as they are."""
+        scale = millimeters_per_unit(context.scene)
+        if self.edit_selected and ORIGIN_KEY in self.preview_source:
+            # Results come in the source's space, the edited step is drawn from its own origin.
+            if result is None and original is not None:
+                result = run_engine(context, viewport.preview_request(self.model_source))
+            if result is not None:
+                result = shifted_mesh(result, self.preview_source[ORIGIN_KEY])
+        viewport.feature_preview(self.preview_source, viewport.Geometry(result, scale) if result else original)
+        edge_group.show_peers(self.preview_peers, result, scale)
+
     def can_switch_shape(self):
         # A new edge feature can turn into the other kind; a History step keeps its kind.
         return self.kind in {"FILLET", "CHAMFER"} and not self.target and not self.drag
@@ -670,14 +756,14 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if self.kind == "PUSH_FACE" and self.face_set:
             viewport_dialog.note(self.layout, f"{len(json.loads(self.face_set))} faces selected", icon="FACESEL")
         if self.kind in {"FILLET", "CHAMFER"}:
-            viewport_dialog.note(self.layout, chamfers.edges_caption(self.edge_set), icon="EDGESEL")
+            viewport_dialog.note(self.layout, edge_group.caption(self.edge_set, self.peers), icon="EDGESEL")
         if self.can_switch_shape():
             shape = self.layout.row(align=True)
             shape.prop_enum(self, "kind", "FILLET", text="Fillet")
             shape.prop_enum(self, "kind", "CHAMFER", text="Chamfer")
         if self.kind == "FILLET":
             profiles = self.layout.row(align=True)
-            profiles.enabled = not self.edge_set
+            profiles.enabled = self.single_edges()
             profiles.prop(self, "profile")
             if self.profile in TENSION_PROFILES:
                 size_label = "Setback (mm)"
@@ -719,14 +805,17 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
 
     def feature_request(self, context, source, settings, seed=0.0):
         request = modeling_request(context, source, settings)
-        return chamfers.clamp_request(request, self.clamp_size and settings["kind"] in {"FILLET", "CHAMFER"}, seed)
+        request = chamfers.clamp_request(request, self.clamp_size and settings["kind"] in {"FILLET", "CHAMFER"}, seed)
+        return edge_group.grouped(request, source, [
+            (obj, modeling_request(context, obj, edge_group.settings_on(settings, edges)))
+            for obj, edges in edge_group.load(self.peers)])
 
     def check(self, context):
         if (panel := getattr(self, "viewport_panel", None)) is not None and self.kind in {"FILLET", "CHAMFER"}:
             panel.title = "Resize Fillet" if self.edit_selected else FEATURES[self.kind][0]
         if preview := getattr(self, "dialog_preview", None):
             try:
-                preview.queue(self.dialog_request(context))
+                preview.queue_quick(context, self.dialog_request(context))
             except ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
@@ -739,13 +828,16 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
     def drag_size(self):
         sign = -1 if self.distance < 0 else 1
         if self.clamp_size and sign in self.clamp_limits:
-            return sign * min(abs(self.distance), self.clamp_limits[sign]["applied_distance"])
+            asked, times = self.clamp_asked[sign]
+            # One failed size is not the limit yet (Open CASCADE can fail at 1.8 mm and build 1.85): the engine tries
+            # the next larger ones too (CLAMP_CHECKS there).
+            if times > 2 or abs(self.distance) <= asked * 1.01:
+                return sign * min(abs(self.distance), self.clamp_limits[sign]["applied_distance"])
         return self.distance
 
     def update_preview(self, context, *, queue=True):
         from . import cad_ui
 
-        obj = self.preview_source
         refreshed = False
         if self.job is not None and self.job.ready():
             self.job_seconds = time.monotonic() - self.job.started
@@ -759,25 +851,27 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                     self.last_valid_sizes[sign] = applied
                     if result.get("clamped"):
                         self.clamp_limits[sign] = result
+                        self.clamp_asked[sign] = abs(self.job_amount), self.clamp_asked.get(sign, (0, 0))[1] + 1
                         self.last_attempt = self.preview_amount
+                    elif sign in self.clamp_limits and applied > self.clamp_limits[sign]["applied_distance"]:
+                        del self.clamp_limits[sign], self.clamp_asked[sign]
                 # A result for an older size of the same sign is shown while the next one is computed: Push
                 # Face used to wait for a result of the exact current size, so a moving drag showed nothing new.
                 show_result = abs(self.distance) >= 0.001 and self.distance * self.job_amount > 0
                 if show_result:
-                    model = viewport.Geometry(result, millimeters_per_unit(context.scene))
-                    viewport.feature_preview(obj, model)
-                self.preview_error = ""
+                    self.show_drag(context, result)
+                self.preview_error = result.get("group_error", "")
             except ERRORS as error:
                 self.preview_error = str(error)
                 self.preview_result = self.preview_amount = None
-                viewport.feature_preview(obj)
+                self.show_drag(context)
             refreshed = True
             self.job = None
         amount = self.drag_size()
         if abs(amount) < 0.001:
             if self.last_attempt is not None or refreshed or self.preview_status is None:
                 original = viewport.geometry(context, self.model_source) if self.edit_selected else None
-                viewport.feature_preview(obj, original)
+                self.show_drag(context, original=original)
                 refreshed = True
             self.preview_result = self.preview_amount = self.last_attempt = None
             self.preview_error = ""
@@ -787,8 +881,8 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                 if amount != self.distance:
                     self.preview_amount = self.last_attempt = amount
                     self.preview_result = self.clamp_limits[sign]
-                    viewport.feature_preview(obj, viewport.Geometry(self.preview_result, millimeters_per_unit(context.scene)))
-                    self.preview_error = ""
+                    self.show_drag(context, self.preview_result)
+                    self.preview_error = self.preview_result.get("group_error", "")
                     refreshed = True
                 else:
                     seed = self.last_valid_sizes.get(sign, 0.0)
@@ -885,7 +979,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         except ERRORS as error:
             self.preview_error = str(error)
             self.last_attempt = self.distance
-            viewport.feature_preview(self.preview_source)
+            self.show_drag(context)
             context.area.header_text_set(f"{self.preview_error}  ·  Move or type a new size, Enter to apply")
             context.area.tag_redraw()
             self.report({"WARNING"}, self.preview_error)
@@ -905,13 +999,22 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if result is None or self.preview_amount != self.distance or "triangles" not in result:
             return   # drag meshes are coarser and skip relax_faces, even at Low
         try:
-            fine = run_engine(context, {"action": "PREVIEW", "brep": result["brep"],
-                                        "adaptive": self.kind in {"FILLET", "CHAMFER"}})
+            request = {"action": "PREVIEW", "adaptive": self.kind in {"FILLET", "CHAMFER"}}
+            if not result.get("peers"):
+                self.preview_result = {**result, **run_engine(context, {**request, "brep": result["brep"]})}
+            else:
+                # Bodies that came out the same (an array's copies made real) are meshed once.
+                breps = list(dict.fromkeys(item["brep"] for item in (result, *result["peers"]) if "brep" in item))
+                meshes = dict(zip(breps, run_engine_many(context, [{**request, "brep": brep} for brep in breps])))
+
+                def refined(item):
+                    fine = meshes.get(item.get("brep"))
+                    return {**item, **fine} if isinstance(fine, dict) else item
+
+                self.preview_result = {**refined(result), "peers": list(map(refined, result["peers"]))}
         except ERRORS:
             return   # keep the coarse mesh; the B-rep is the same
-        self.preview_result = {**result, **fine}
-        viewport.feature_preview(self.preview_source,
-                                 viewport.Geometry(self.preview_result, millimeters_per_unit(context.scene)))
+        self.show_drag(context, self.preview_result)
 
     def open_review(self, context):
         settings = self.settings()
@@ -947,6 +1050,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if self.job is not None:
             self.job.abandoned = True
             self.job = None
+        edge_group.show_peers(self.preview_peers)
         try:
             viewport.feature_preview(self.preview_source)
         except ReferenceError:
@@ -1060,28 +1164,24 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         elif (getattr(self, "preview_amount", None) == self.distance and self.preview_result is not None
                 and source and source.get(BREP_KEY) == self.source_brep):
             result = self.preview_result
+        elif self.peers and obj is None:
+            result = run_engine(context, self.feature_request(context, source, settings))
         else:
             result = build_feature(context, source, settings,
                                    clamp_size=self.clamp_size and settings["kind"] in {"FILLET", "CHAMFER"})
+        edge_group.require(result)
         settings = chamfers.applied_size(settings, result)
         if "aligned_distance" in result:
             settings["distance"] = result["aligned_distance"]
-        if settings["kind"] == "CHAMFER":
-            size = {key: value for key, value in settings.items() if key != "kind"}
-            chamfers.add_chamfer(context, source, size, result)
-            context.scene.cad_workbench_fillet_options.clamp_size = self.clamp_size
-            context.scene.cad_workbench_fillet_options.overdrive = self.overdrive
-            cad_interaction.clear_selection(context)
-            return {"FINISHED"}
         if obj is None:
-            obj = apply_solid(context, f"CAD {FEATURES[self.kind][0]}", result)
-            obj.parent = source
-            obj.cad_workbench_operand_a = source
-            hide_history_source(context, source)
+            made = [add_feature(context, peer, edge_group.settings_on(settings, edges), answer)
+                    for (peer, edges), answer in zip(edge_group.load(self.peers), result.get("peers", ()), strict=True)]
+            add_feature(context, source, settings, result)   # last: it stays the active body
+            edge_group.select_results(context, made)
         else:
             rebuild_history(context, {obj: result})
-        obj[FEATURE_KEY] = json.dumps(settings)
-        if settings["kind"] == "FILLET":
+            obj[FEATURE_KEY] = json.dumps(settings)
+        if settings["kind"] in {"FILLET", "CHAMFER"}:
             context.scene.cad_workbench_fillet_options.clamp_size = self.clamp_size
             context.scene.cad_workbench_fillet_options.overdrive = self.overdrive
         cad_interaction.clear_selection(context)
@@ -1097,13 +1197,14 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
 
     @classmethod
     def poll(cls, context):
-        from . import cad_ui
+        from . import cad_ui, move_topology
 
         return (cad_interaction.in_workspace(context) and not cad_ui.menu_is_open(context)
                 and cad_ui.active_tool_label(context) not in {
                     "Extrude Face", "Split Face", "Edit Surface", "Move Vertex", "Offset Curve",
-                    "Move Edges / Vertices",
+                    "Move Edges / Vertices", "Move Cutout",
                 }
+                and move_topology.cutout_pin(context) is None
                 and selected_feature(context) is not None)
 
     def setup(self, context):
@@ -1116,6 +1217,8 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
         self.arrow.use_draw_modal = True
 
     def draw_prepare(self, context):
+        from . import move_topology
+
         kind = selected_feature(context)
         self.arrow.hide = kind is None
         if kind is None:
@@ -1125,8 +1228,7 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
         self.properties.edit_selected = kind == "EDIT_FILLET"
         if kind == "FILLET":
             options = context.scene.cad_workbench_fillet_options
-            edges = context.window_manager.cad_workbench_selection.edge_indices
-            self.properties.profile = "ROUND" if len(edges) > 1 else default_fillet_profile(context.active_object, options.profile)
+            self.properties.profile = "ROUND" if edge_group.several_edges(context) else default_fillet_profile(context.active_object, options.profile)
             self.properties.tension = options.tension
             self.properties.end_radius = options.end_radius
         self.arrow.color = (0.94, 0.58, 0.21) if fillet else direct.FACE_HANDLE_COLOR
@@ -1136,6 +1238,8 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
         matrix = axis.normalized().to_track_quat("Z", "Y").to_matrix().to_4x4()
         matrix.translation = point
         self.arrow.matrix_basis = matrix
+        # Short beside the move arrows of a cutout, which stand in the middle of its rim.
+        self.arrow.scale_basis = 0.5 if kind == "PUSH_FACE" and move_topology.cutout_rim(context) else 0.85
 
 
 CLASSES = (CADWORKBENCH_PG_fillet_options, CADWORKBENCH_OT_direct_feature, CADWORKBENCH_GGT_direct_feature)

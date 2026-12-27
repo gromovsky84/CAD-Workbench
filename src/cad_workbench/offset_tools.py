@@ -9,7 +9,7 @@ from mathutils import Vector
 
 from . import BREP_KEY, SURFACE_KEY, apply_solid, cad_interaction, cad_matrix, curves, hide_history_source
 from . import millimeters_per_unit
-from . import operation_preview, placement, rebuild_history, run_engine
+from . import operation_preview, placement, rebuild_history, run_engine, sketch_editor, sketch_ops, step_frame
 
 
 KEY = "cad_workbench_offset_feature"
@@ -21,7 +21,10 @@ MODES = (
                               "selected edges (the sign picks the side) and flows across edges onto the next "
                               "flat faces"),
 )
-CORNERS = (("ROUND", "Round", "Connect offset segments with arcs"),
+CORNERS = (("ROUND", "Round", "Fill the gap at a corner with an arc"),
+           ("LINEAR", "Linear", "Run both sides of a corner straight on until they meet"),
+           ("NATURAL", "Natural", "Run both sides of a corner on with their own bend until they meet"),
+           # Only for In Face history steps saved before the Gap fill choice.
            ("SHARP", "Sharp", "Extend offset segments until they meet"))
 
 
@@ -32,14 +35,82 @@ def selection(context):
     if not cad_interaction.is_body(obj):
         return None, {}
     picked = context.window_manager.cad_workbench_selection
+    if curves.REGION_KEY in obj:
+        # A sketch's fill stands for its outline: the curve itself, or the outline of the picked region.
+        sources = sketch_ops.region_sources(obj)
+        if len(sources) == 1 and curves.is_profile(sources[0]):
+            return sources[0], {}
+        if picked.body == obj and picked.face_indices:
+            return (obj, {"face": picked.index}) if picked.single_face else (None, {})
+        return obj, {}
     if picked.body == obj and picked.single_face:
         return obj, {"face": picked.index}
     edges = picked.edges_by_body.get(str(obj.session_uid), ())
     return (obj, {"edge": edges[0], "edges": list(edges)}) if edges else (None, {})
 
 
+def shortcut_ready(context):
+    """O has something to offset: a selected curve or fill, a picked face or edges, or an offset step to edit."""
+    obj = context.active_object
+    if obj is None or not CADWORKBENCH_OT_offset_curve.poll(context):
+        return False
+    source, topology = selection(context)
+    return bool(topology) or obj.select_get()
+
+
+def is_region(obj):
+    return obj is not None and curves.REGION_KEY in obj
+
+
+def create_offset_curves(context, source, result):
+    """The offset's curves (several when the contour falls apart), in the source's sketch; closed ones are filled
+    as Join Curves does. Returns a warning, or ''."""
+    created = []
+    flat = curves.is_profile(source) or is_region(source)   # a body's edges lie in planes of their own
+    world = source.matrix_world.copy()
+    group = source.cad_workbench_operand_a if is_region(source) else source.cad_workbench_sketch_group
+    profiles = result.get("profiles") or [result["profile"]]
+    for profile in profiles:
+        if radius := result.get("radius"):
+            # Seven digits: the object's float32 matrix leaves noise past them.
+            obj = curves.create_profile(context, "CAD Offset Curve", world.copy(), radius=float(f"{radius:.7g}"))
+        else:
+            obj = curves.create_profile(context, "CAD Offset Curve", world.copy(), wire=profile,
+                                        geometry=result if len(profiles) == 1 else None)
+        created.append((obj, profile["closed"]))
+    context.view_layer.update()
+    editing, warning = sketch_editor.session(context), ""
+    for obj, closed in created:
+        if editing is not None:
+            if sketch_editor.coplanar(context, obj, editing.anchor.matrix_world):
+                continue                       # the open sketch fills its closed contours by itself
+            obj.cad_workbench_sketch_group = None
+        if group is not None and sketch_editor.coplanar(context, obj, group.matrix_world) \
+                and not sketch_editor.sketch_region_used(context, group):
+            obj.cad_workbench_sketch_group = group
+        if closed and flat:
+            try:
+                sketch_editor.fill_curve(context, obj)
+            except curves.ERRORS as error:
+                warning = f"Offset made, but not filled: {error}"
+    curves.select_curve(context, created[0][0])
+    for obj, _ in created[1:]:
+        obj.select_set(True)
+    return warning
+
+
 def settings(obj):
     return json.loads(obj[KEY])
+
+
+def even_scale(frame):
+    """The one scale of a rotation that is neither mirrored nor stretched (1.0 within float32 noise), or None."""
+    lengths = [axis.length for axis in frame.col]
+    scale = sum(lengths) / 3
+    skew = max(abs(frame.col[a].dot(frame.col[b])) for a, b in ((0, 1), (0, 2), (1, 2)))
+    if scale <= 0 or frame.determinant() < 0 or max(lengths) - min(lengths) > scale * 1e-5 or skew > scale * scale * 1e-5:
+        return None
+    return 1.0 if abs(scale - 1) < 1e-6 else scale
 
 
 def feature_request(context, source, config, pending=None, section=None):
@@ -56,6 +127,13 @@ def feature_request(context, source, config, pending=None, section=None):
         "inverse": [list(row) + [0.0] for row in inverse],
         "normal": list((inverse.transposed() @ Vector((0, 0, 1))).normalized()),
     }
+    if config.get("mode") == "CURVE" and (curves.is_profile(source) or is_region(source)) \
+            and (scale := even_scale(frame)) is not None:
+        # In the curve's own plane: a tilted float32 rotation would leave the result a hair off its sketch,
+        # and the sketch could not fill it.
+        request.update(matrix=[[scale if row == column else 0.0 for column in range(4)] for row in range(3)],
+                       inverse=[[1 / scale if row == column else 0.0 for column in range(4)] for row in range(3)],
+                       normal=[0.0, 0.0, 1.0])
     if curves.is_profile(source):
         request["profile"] = curves.profile_payload(context, source)
     else:
@@ -96,7 +174,7 @@ class OffsetDialog:
         self.source_name = source.name
         if operation_preview.available(context):
             self.preview = operation_preview.OperationPreview(
-                context, replace=replace, matrix=(replace[0] if replace else source).matrix_world,
+                context, replace=replace, matrix=step_frame(replace[0]) if replace else source.matrix_world,
             )
             self.check(context)
         return context.window_manager.invoke_props_dialog(self, width=350)
@@ -147,8 +225,8 @@ class OffsetDialog:
             preview = getattr(self, "preview", None)
             result = (preview.take(request, wait=True) if preview is not None else None) or run_engine(context, request)
             if "profile" in result:
-                curves.create_profile(context, "CAD Offset Curve", source.matrix_world.copy(),
-                                      wire=result["profile"], geometry=result)
+                if warning := create_offset_curves(context, source, result):
+                    self.report({"WARNING"}, warning)
             elif target is None:
                 target = apply_solid(context, f"CAD {self.bl_label}", result)
                 target.parent = target.cad_workbench_operand_a = source
@@ -180,12 +258,13 @@ class OffsetDialog:
 class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
     bl_idname = "cad_workbench.offset_curve"
     bl_label = "Offset Curve"
-    bl_description = "Make a parallel curve, inset a planar face, or split a solid's faces at a shifted section"
+    bl_description = ("Make a parallel curve, inset a planar face, or split a solid's faces at a shifted "
+                      "section (O)")
     bl_options = {"UNDO"}
     kind = "OFFSET_CURVE"
 
     mode: EnumProperty(name="Result", items=MODES, options={"SKIP_SAVE"})
-    corners: EnumProperty(name="Corners", items=CORNERS)
+    corners: EnumProperty(name="Gap Fill", items=CORNERS, description="How the offset closes the gaps at corners")
     distance: FloatProperty(name="Distance (mm)", default=0, options={"SKIP_SAVE"},
                             description="Change the sign to offset in the opposite direction")
     clamp: BoolProperty(name="Clamp", default=False,
@@ -209,10 +288,12 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
         else:
             source, self.topology = selection(context)
             if not self.properties.is_property_set("mode"):
-                self.mode = "SECTION" if self.topology else "CURVE"
+                self.mode = "SECTION" if self.topology and not is_region(source) else "CURVE"
+            if self.corners == "SHARP":
+                self.corners = "NATURAL"
             if not self.properties.is_property_set("distance"):
                 self.distance = 0.0   # a new offset starts from zero, not from the last one (like Plasticity)
-        self.has_body = cad_interaction.is_body(source)
+        self.has_body = cad_interaction.is_body(source) and not is_region(source)
         if (started := self.start_controls(context, source, target)) is not None:
             return started
         return self.start_dialog(context, source, (target,) if target else ())
@@ -224,7 +305,7 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
         if self.mode == "SECTION":
             rows = [[("Distance", "distance", "", 1), ("Clamp", "clamp", True, .42)]]
         if uses_corners(self.mode, self.distance):
-            rows.insert(0, [("Round", "corners", "ROUND", 1), ("Sharp", "corners", "SHARP", 1)])
+            rows.insert(0, [(label, "corners", name, 1) for name, label, _ in corner_choices(self.mode)])
         if self.has_body and not self.target:
             rows.insert(0, [("Curve", "mode", "CURVE", 1), ("Along Body", "mode", "SECTION", 1.3)])
         return rows
@@ -241,7 +322,8 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
             source, topology = bpy.data.objects.get(self.source_name), self.topology
         else:
             source, topology = selection(context)
-        mode = self.mode if self.properties.is_property_set("mode") else ("SECTION" if topology else "CURVE")
+        mode = self.mode if self.properties.is_property_set("mode") else (
+            "SECTION" if topology and not is_region(source) else "CURVE")
         config = {**topology, "kind": self.kind, "mode": mode, "distance": self.distance, "corners": self.corners}
         if mode == "SECTION":
             # Steps saved before the flowing offset keep the old section/inset result (no "flow" key).
@@ -254,7 +336,9 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
             row.prop_enum(self, "mode", "CURVE")
             row.prop_enum(self, "mode", "SECTION")
         if uses_corners(self.mode, self.distance):
-            self.layout.row(align=True).prop(self, "corners", expand=True)
+            row = self.layout.row(align=True)
+            for name, _, _ in corner_choices(self.mode):
+                row.prop_enum(self, "corners", name)
         self.layout.prop(self, "distance")
         if self.mode == "SECTION":
             self.layout.prop(self, "clamp")
@@ -262,8 +346,13 @@ class CADWORKBENCH_OT_offset_curve(OffsetDialog, bpy.types.Operator):
 
 
 def uses_corners(mode, distance):
-    """Round/Sharp only changes curve offsets (and old In Face steps); Along Body insets stay sharp."""
+    """Gap fill only changes curve offsets (and old In Face steps); Along Body insets stay sharp."""
     return mode in {"CURVE", "FACE"}
+
+
+def corner_choices(mode):
+    names = {"ROUND", "SHARP"} if mode == "FACE" else {"ROUND", "LINEAR", "NATURAL"}
+    return [item for item in CORNERS if item[0] in names]
 
 
 def is_feature(obj, kind):

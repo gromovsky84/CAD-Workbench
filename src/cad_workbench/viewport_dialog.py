@@ -89,6 +89,10 @@ class _Recorder:
         if text:
             self._items.append((("NOTE", text, role), None))
 
+    def progress(self, text="", factor=None, **_):
+        # A bar that fills with `factor` (0 to 1) while something is computed; None: the text alone.
+        self._items.append((("PROGRESS", text, factor), None))
+
     def operator(self, *_, **__):
         return _Ignored()
 
@@ -269,9 +273,9 @@ class DialogPanel:
                     rows.append(cells)
                 continue
             item = items[0]
-            if item[0] == "NOTE":
+            if item[0] in {"NOTE", "PROGRESS"}:
                 caption = self.flush_heading(rows, caption)
-                rows.append([("NOTE", None, item[2], item[1])])
+                rows.append([(item[0], None, item[2], item[1])])
                 continue
             if item[0] == "LABEL":
                 # A label before another label is a section heading; before a field it names that field's row.
@@ -309,12 +313,12 @@ class DialogPanel:
     def layout(self, context):
         rows = self.rows(context)
         if not self.passive or self.on_confirm is not None:
-            rows.append([("CONFIRM", None, None, "OK"), ("CANCEL", None, None, "Cancel")])
+            rows.append([("CONFIRM", None, None, getattr(self.operator, "confirm_text", "OK")), ("CANCEL", None, None, "Cancel")])
         toolbar = next((item for item in self.area.regions if item.type == "TOOLS"), None)
         offset = toolbar.x + toolbar.width - self.region.x if toolbar and context.space_data.show_region_toolbar else 0
         s = self.scale
-        steps = [24 if row[0][0] == "HEADING" else 30 if row[0][0] == "NOTE" else 32 for row in rows]
-        width, height = 300 * s, (34 + sum(steps)) * s
+        steps = [24 if row[0][0] == "HEADING" else 30 if row[0][0] in {"NOTE", "PROGRESS"} else 32 for row in rows]
+        width, height = getattr(self.operator, "panel_width", 300) * s, (34 + sum(steps)) * s
         left, bottom = max(0, offset) + 12 * s, 83 * s
         if self.slot:
             # Beside the panels still open in this view; past the right edge, back over the last one that fits.
@@ -329,7 +333,7 @@ class DialogPanel:
             weights = [2 if widget[0] == "TEXT" or (widget[0] == "NUMBER" and len(row) > 3) else 1 for widget in row]
             unit = (width - (16 + 4 * (len(row) - 1)) * s) / sum(weights)
             for widget, weight in zip(row, weights):
-                widgets.append((*widget, (x, y, unit * weight, {"HEADING": 20, "NOTE": 24}.get(widget[0], 27) * s)))
+                widgets.append((*widget, (x, y, unit * weight, {"HEADING": 20, "NOTE": 24, "PROGRESS": 24}.get(widget[0], 27) * s)))
                 x += unit * weight + 4 * s
         return (left, bottom, width, height), widgets
 
@@ -370,13 +374,14 @@ class DialogPanel:
         (box, label, target, values, effective, tension, text) in region pixels. The operator's
         viewport_badges(context) gives (world point, label, (data, property), values[, effective value
         [, (data, tension property)]]). A badge with a tension shows it beside a G1/G2 label, and a sideways
-        drag on the badge sets it."""
+        drag on the badge sets it. With the operator's `badges_apart`, a badge that would cover an earlier one is
+        left out until the view is closer."""
         from bpy_extras.view3d_utils import location_3d_to_region_2d
 
         source = getattr(self.operator, "viewport_badges", None)
         if source is None or context.region_data is None:
             return []
-        s = self.scale
+        s, apart = self.scale, getattr(self.operator, "badges_apart", False)
         blf.size(0, 10 * s)
         placed = []
         try:
@@ -393,8 +398,11 @@ class DialogPanel:
             text = f"{label}  {getattr(*tension):.2f}" if tension is not None else label
             width = blf.dimensions(0, text)[0] + 12 * s
             height = 17 * s
-            placed.append(((pixel.x - width / 2, pixel.y + 7 * s, width, height), label, target, values,
-                           effective, tension, text))
+            x, y = pixel.x - width / 2, pixel.y + 7 * s
+            if apart and any(x < left + wide and left < x + width and y < low + high and low < y + height
+                             for (left, low, wide, high), *_ in placed):
+                continue
+            placed.append(((x, y, width, height), label, target, values, effective, tension, text))
         return placed
 
     def badge_at(self, context, mouse):
@@ -497,6 +505,14 @@ class DialogPanel:
                     self.text(label, a + max(8 * s, (w - blf.dimensions(0, label)[0]) / 2), b + 8 * s,
                               color=cad_ui.ui_color("text", .9), limit=w - 16 * s)
                     continue
+                if kind == "PROGRESS":
+                    cad_ui.rounded_rect(fill, a, b, w, h, 5 * s, cad_ui.ui_color("button", opacity + .12))
+                    if value:
+                        cad_ui.rounded_rect(fill, a, b, max(10 * s, w * min(value, 1)), h, 5 * s,
+                                            cad_ui.ui_color("active", opacity + .12))
+                    blf.size(0, 11 * s)
+                    self.text(label, a + max(8 * s, (w - blf.dimensions(0, label)[0]) / 2), b + 8 * s, limit=w - 16 * s)
+                    continue
                 if kind == "TEXT":
                     # Only the label of the row under the pointer lights up.
                     lit = id(widget) in hover_row
@@ -544,6 +560,16 @@ class DialogPanel:
                     self.text(text, x + 8 * s, y + height + (len(lines[:3]) - index + .5) * 15 * s, color=(1, .78, .44, 1))
         finally:
             gpu.state.blend_set(previous_blend)
+
+    def lit_part(self, context):
+        """What the pointer lights up on the panel. `quiet_hover` operators redraw the view only when this changes:
+        in a heavy scene a redraw for every pointer move beside the panel is felt."""
+        from . import cad_ui
+
+        mouse = getattr(self, "mouse", None)
+        if mouse is None:
+            return None
+        return cad_ui.inside_box(mouse, self.layout(context)[0]), self.badge_at(context, mouse)
 
     def hovered_row(self, widgets):
         """The widgets of the panel row under the pointer (one row, or none)."""
@@ -665,8 +691,10 @@ class DialogPanel:
             if not cad_ui.inside_box(mouse, self.layout(context)[0]):
                 # Outside the panel the viewport keeps its hover: a gizmo (the fillet arrow) highlights and
                 # takes the next click instead of the click selecting the whole object.
+                before = self.lit_part(context)
                 self.update_cursor(context, mouse)
-                self.area.tag_redraw()
+                if not getattr(self.operator, "quiet_hover", False) or self.lit_part(context) != before:
+                    self.area.tag_redraw()
                 return {"PASS_THROUGH"}
         if pressed and event.type in {"RET", "NUMPAD_ENTER"}:
             if self.editing is None:
@@ -740,7 +768,7 @@ class DialogPanel:
     def drag_step(self, target, original):
         prop = rna(*target)
         if prop.type == "INT":
-            return .08
+            return .08 * max(prop.step, 1)
         if prop.subtype == "ANGLE":
             return .5
         if target[1].endswith("tension"):
@@ -762,7 +790,10 @@ class DialogPanel:
             self.commit_typed(context)
             self.editing = None
             prop = rna(*target)
-            step = 1 if prop.type == "INT" else (1 if not shift else .1)
+            step = max(prop.step, 1) if prop.type == "INT" else (1 if not shift else .1)
+            steps = getattr(self.operator, "arrow_steps", None)
+            if steps is not None and target[0] == self.operator and (own := steps(context).get(target[1])):
+                step = own * (.1 if shift else 1)
             self.set_value(context, *target, self.display_value(*target)[0] + side * step)
             return {"RUNNING_MODAL"}
         if kind == "ACTION":
@@ -825,6 +856,11 @@ def note(layout, text, icon="NONE", role=""):
         layout.note(text, role)
     else:
         layout.box().label(text=f"{role}: {text}" if role else text, icon=icon)
+
+
+def open_panels(context):
+    """The panels open in this 3D view, those of other tools included."""
+    return [panel for panel in _open_panels if panel.area == context.area]
 
 
 def available(context):

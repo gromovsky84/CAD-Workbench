@@ -8,9 +8,9 @@ from bpy.props import BoolProperty, IntProperty, StringProperty
 
 from . import (
     BREP_KEY, FACE_TYPES_KEY, FILLET_FACES_KEY, HISTORY_HIDDEN_KEY, JUNCTIONS_KEY, PREVIEW_HINTS_KEY, SURFACE_KEY,
-    ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY,
+    ACCEPTED_BOOLEAN_KEY, BOOLEAN_KEY, FROZEN_KEY, ORIGIN_KEY,
     cad_mode, chamfers, curves,
-    direct, direct_features, direct_steps, face_tools, history_inputs, placement, rebuild_history, run_engine, sketch_ops,
+    direct, direct_features, direct_steps, face_tools, follow_source_origin, history_inputs, origin_matrix, placement, rebuild_history, run_engine, sketch_ops,
     show_history_source, viewport,
 )
 
@@ -61,6 +61,62 @@ def unused_history(context, selected=()):
     return candidates
 
 
+def plan_regions(context, doomed, graph):
+    """What deleting `doomed` curves does to the fills (CAD Regions) that list them. A sketch has one fill for
+    all its curves, so it must not hold them in place. Returns the fills left without curves, to delete too;
+    {fill: its remaining curves}; and {fill: new geometry} where it changes. Changes nothing itself. Raises
+    ValueError when a body is built from an area the curves bound."""
+    emptied, kept, pending = set(), {}, {}
+    for region, inputs in graph.items():
+        if curves.REGION_KEY not in region or region in doomed or not inputs & doomed or not local_object(context, region):
+            continue
+        listed = sketch_ops.region_sources(region)
+        sources = [curve for curve in listed if curve is not None and curve not in doomed]
+        users = [obj for obj, needs in graph.items() if region in needs and obj not in doomed]
+        if all(curve.get(curves.TRIM_REMOVED_KEY) for curve in sources):
+            if not users:
+                emptied.add(region)
+            continue
+        reference = region.cad_workbench_operand_a
+        result = sketch_ops.build_regions(context, sources, reference=reference, allow_empty=True)
+        # Without a sketch the fill lies in the space of its first curve.
+        moved = reference is None and sources[0] != listed[0]
+        if (result.get("empty") or moved or result["brep"] != region.get(BREP_KEY)
+                or sketch_ops.REGION_EMPTY_KEY in region):
+            for user in users:
+                if moved or not keeps_faces(context, region, user, result, graph):
+                    raise ValueError(f"{user.name} is built from this curve. Delete it too, or use Delete History Step.")
+            pending[region] = result
+        kept[region] = sources
+    return emptied, kept, pending
+
+
+def keeps_faces(context, region, user, result, graph):
+    """`user` extrudes only areas of the fill that `result` still has with the same outline."""
+    if (result.get("empty") or curves.FACE_EXTRUSION_KEY not in user or user.cad_workbench_operand_a != region
+            or any(obj.get(FROZEN_KEY) for obj in {user} | dependents(graph, user))):
+        return False
+    topology = sketch_ops.extrusion_topology(user)
+    request = {"action": "REMAP_TOPOLOGY", "old": region[BREP_KEY], "new": result["brep"], "shift": (0, 0, 0)}
+    try:
+        return all(run_engine(context, {**request, "face": face})["face_kept"]
+                   for face in topology.get("faces", (topology["face"],)))
+    except ValueError:   # no single matching area
+        return False
+
+
+def detach_regions(context, kept, pending):
+    """Apply `plan_regions`: rebuild the fills and take the deleted curves off their lists."""
+    if pending:
+        rebuild_history(context, dict(pending), shift=(0, 0, 0))
+    for region, sources in kept.items():
+        region.cad_workbench_region_sources.clear()
+        for curve in sources:
+            region.cad_workbench_region_sources.add().curve = curve
+        if region.cad_workbench_operand_a is None and region.parent != sources[0]:
+            region.parent = sources[0]
+
+
 def delete_objects(context, objects):
     from . import history_ui, sketch_editor
 
@@ -90,7 +146,15 @@ class CADWORKBENCH_OT_delete_objects(bpy.types.Operator):
                 and bool(selected) and all(cad_mode.is_cad(obj) for obj in selected))
 
     def invoke(self, context, event):
-        self.extra = len(unused_history(context, context.selected_objects))
+        if event.type in {"X", "DEL"} and bpy.ops.cad_workbench.remove_cut.poll():
+            return {"PASS_THROUGH"}   # the key removes the picked cut edges: this operator is asked first
+        selected = set(context.selected_objects)
+        try:
+            emptied = plan_regions(context, selected, dependency_graph(context))[0]
+        except (*curves.ERRORS, RuntimeError) as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        self.extra = len(unused_history(context, selected | emptied))
         return context.window_manager.invoke_props_dialog(self, title=self.bl_label, confirm_text="Delete")
 
     def draw(self, context):
@@ -103,9 +167,17 @@ class CADWORKBENCH_OT_delete_objects(bpy.types.Operator):
         if not selected or any(not local_object(context, obj) for obj in selected):
             self.report({"WARNING"}, "Delete only local CAD objects from this scene.")
             return {"CANCELLED"}
-        extra = unused_history(context, selected) if self.cleanup else set()
-        if any(inputs & selected for obj, inputs in dependency_graph(context).items() if obj not in selected | extra):
-            self.report({"WARNING"}, "Select the dependent CAD results too, or use Delete History Step.")
+        graph = dependency_graph(context)
+        try:
+            emptied, kept, pending = plan_regions(context, selected, graph)
+            selected |= emptied
+            extra = unused_history(context, selected) if self.cleanup else set()
+            if any(inputs & selected for obj, inputs in graph.items() if obj not in selected | extra | kept.keys()):
+                self.report({"WARNING"}, "Select the dependent CAD results too, or use Delete History Step.")
+                return {"CANCELLED"}
+            detach_regions(context, kept, pending)
+        except (*curves.ERRORS, RuntimeError) as error:
+            self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
         delete_objects(context, selected | extra)
         return {"FINISHED"}
@@ -149,6 +221,17 @@ def dependents(graph, source):
     return found - {source}
 
 
+def removal_plan(context, node):
+    """For Delete History Step: the dependency graph without the fills that can do without the curve `node`,
+    and what `detach_regions` needs for them. Fills that cannot stay dependent steps."""
+    graph = dependency_graph(context)
+    try:
+        _, kept, pending = plan_regions(context, {node}, graph)
+    except (*curves.ERRORS, RuntimeError):
+        return graph, {}, {}
+    return {obj: inputs - {node} if obj in kept else inputs for obj, inputs in graph.items()}, kept, pending
+
+
 def compatible_source(obj):
     from . import move_topology, offset_tools
 
@@ -159,7 +242,9 @@ def compatible_source(obj):
     source = obj.cad_workbench_operand_a
     if source is None or not source.get(BREP_KEY):
         return None
-    if all(abs(a - b) < 1e-7 for row_a, row_b in zip(placement(obj), placement(source))
+    # An origin moved to the body's middle is a sum of float32 locations.
+    tolerance = max(1e-7, 4e-7 * placement(obj).translation.length) if ORIGIN_KEY in obj else 1e-7
+    if all(abs(a - b) < tolerance for row_a, row_b in zip(placement(obj), placement(source) @ origin_matrix(obj))
            for a, b in zip(row_a, row_b)):
         return source
     return None
@@ -175,6 +260,8 @@ def reconnect(context, node, source, graph):
     for obj, inputs in graph.items():
         if node not in inputs:
             continue
+        if ORIGIN_KEY in node:
+            follow_source_origin(obj, node, [-value for value in node[ORIGIN_KEY]])
         for key in ("cad_workbench_operand_a", "cad_workbench_operand_b"):
             if getattr(obj, key) == node:
                 setattr(obj, key, source)
@@ -197,7 +284,7 @@ class CADWORKBENCH_OT_history_remove(bpy.types.Operator):
         node = context.scene.objects.get(self.target)
         if node is None:
             return {"CANCELLED"}
-        followers = dependents(dependency_graph(context), node) if self.index < 0 else ()
+        followers = dependents(removal_plan(context, node)[0], node) if self.index < 0 else ()
         self.follower_count = len(followers)
         self.can_reconnect = not followers or compatible_source(node) is not None
         self.cascade = not self.can_reconnect
@@ -243,7 +330,7 @@ class CADWORKBENCH_OT_history_remove(bpy.types.Operator):
         return {"FINISHED"}
 
     def remove_node(self, context, node):
-        graph = dependency_graph(context)
+        graph, kept, pending = removal_plan(context, node)
         followers = dependents(graph, node)
         affected = ({node} | followers) if self.cascade else {node}
         if any(obj.library is not None or any(scene != context.scene for scene in obj.users_scene) for obj in affected):
@@ -257,6 +344,7 @@ class CADWORKBENCH_OT_history_remove(bpy.types.Operator):
         if source is not None:
             reconnect(context, node, source, graph)
             restored.discard(source)
+        detach_regions(context, kept, pending)
         for entry in affected:
             for child in tuple(entry.children):
                 if child not in affected:

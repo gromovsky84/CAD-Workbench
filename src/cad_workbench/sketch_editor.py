@@ -3,7 +3,7 @@
 
 from itertools import pairwise
 import json
-from math import ceil, floor, pi
+from math import ceil, cos, floor, pi, radians
 import time
 
 import bpy
@@ -56,10 +56,7 @@ def sketch_members(context, anchor):
 
 
 def region_request(context, anchor, sources):
-    return {
-        "action": "REGIONS", "allow_empty": True,
-        "curves": [sketch_ops.flat_profile(sketch_ops.relative_profile(context, obj, anchor)) for obj in sources],
-    }
+    return sketch_ops.regions_request(context, sources, anchor, allow_empty=True)
 
 
 class SketchSession:
@@ -76,9 +73,18 @@ class SketchSession:
         self.job_revision = -1
         self.result = None
         self.geometry = None
-        self.selected = 0
+        self.faces = ()
         self.error = ""
         self.stamp = None
+
+    @property
+    def selected(self):
+        """The region picked last, 0 when there is none. `faces` holds all picked ones, in the order of the clicks."""
+        return self.faces[-1] if self.faces else 0
+
+    @selected.setter
+    def selected(self, face):
+        self.faces = (face,) if face else ()
 
     def set_view_projection(self, projection):
         self.view_projection = projection
@@ -271,6 +277,45 @@ def face_plane(point, normal):
     return plane
 
 
+def tilted_sketch_normal(context, curve):
+    """The normal of the free sketch, off the floor and on no body (one drawn on a mesh), that the curve or fill lies
+    flat in; None for any other. A curve started at a point of it goes on in that plane."""
+    if curves.REGION_KEY in curve:
+        anchor = curve.cad_workbench_operand_a
+    else:
+        anchor = curve.cad_workbench_sketch_group if curves.is_profile(curve) else None
+    if (anchor is None or anchor.get(PROJECTION_KEY) != "FREE" or anchor.get(FACE_LOCK_KEY)
+            or sketch_host(anchor) is not None):
+        return None
+    plane = planar_matrix(anchor.matrix_world)
+    if same_plane(context, plane, Matrix.Identity(4)) or not coplanar(context, curve, plane):
+        return None
+    return plane.col[2].xyz.normalized()
+
+
+def mesh_plane(context, point, normal):
+    """The sketch plane at a point of an ordinary mesh. A free sketch that lies there already gives its own plane, so
+    curves drawn on one flat region join; X stays level, or along world X on a horizontal region."""
+    scale = millimeters_per_unit(context.scene)
+    reach = max(0.002 / scale, 1e-5 * max(map(abs, point)))
+    for anchor in context.scene.objects:
+        if (anchor.get(SKETCH_GROUP) and anchor.get(PROJECTION_KEY) == "FREE" and not anchor.get(FACE_LOCK_KEY)
+                and sketch_host(anchor) is None and anchor.visible_get(viewport=context.space_data)):
+            plane = planar_matrix(anchor.matrix_world)
+            axis = plane.col[2].xyz
+            offset = (point - plane.translation).dot(axis)
+            if (axis - normal).length < 2e-4 and abs(offset) <= reach:
+                plane.translation = point - axis * offset
+                return plane
+    if abs(normal.z) < cos(radians(1)):
+        return face_plane(point, normal)
+    # Nearly horizontal, "level" would turn round with the least tilt.
+    across = normal.cross(Vector((1, 0, 0))).normalized()
+    plane = Matrix((across.cross(normal), across, normal)).transposed().to_4x4()
+    plane.translation = point
+    return plane
+
+
 def attach_to_face(anchor, host, plane):
     """Use a body's face as the sketch plane. The sketch only remembers the body; it is not parented to it,
     so curves drawn there stay independent objects."""
@@ -369,16 +414,19 @@ def selected_workplane(context):
     return obj, face_plane(obj.matrix_world @ point, normal)
 
 
-def coplanar(context, obj, plane):
+def coplanar(context, obj, plane, matrix=None):
+    """`obj` lies in `plane`; `matrix` stands in for its own placement (where it was before a move)."""
     if curves.SPIRAL_KEY in obj and curves.TRIMMED_KEY not in obj:
         return False
+    if matrix is None:
+        matrix = obj.matrix_world
     scale = millimeters_per_unit(context.scene)
-    if curves.SKETCH_KEY in obj and curves.TRIMMED_KEY not in obj and obj.matrix_world == plane:
+    if curves.SKETCH_KEY in obj and curves.TRIMMED_KEY not in obj and matrix == plane:
         return all(abs(point[2]) < 0.0001 for point in json.loads(obj[curves.SKETCH_KEY])["points"])
-    relative = plane.inverted_safe() @ obj.matrix_world
+    relative = plane.inverted_safe() @ matrix
     # Blender keeps matrices in float32: a curve placed on a face metres from the origin lands a few
     # millionths of its coordinates off the plane, so the allowance grows with them.
-    reach = max(map(abs, (*plane.translation, *obj.matrix_world.translation))) * scale
+    reach = max(map(abs, (*plane.translation, *matrix.translation))) * scale
     limit = max(0.0001, reach * 2e-6)
     if curves.SKETCH_KEY in obj and curves.TRIMMED_KEY not in obj:
         points = json.loads(obj[curves.SKETCH_KEY])["points"]
@@ -503,19 +551,83 @@ def snap_hit(context, event, matrix, point, *, exact=False, exclude=(), active=N
     return [approx.x, approx.y, 0], None, "On curve"
 
 
-def select_region(context, event):
+def select_region(context, event, extend=False):
+    """Pick the region under the pointer. `extend` (Shift) adds it to the picked ones or takes it off again, and
+    keeps them all when there is no region there."""
     editing = session(context)
     if editing is None or not editing.visible(context):
         return False
     coord = cursor_position(context, event)
     origin, ray = viewport.mouse_ray(context.region, context.region_data, coord, clamp=4 * context.region_data.view_distance)
     hit = viewport.ray_cast(editing.anchor, editing.geometry, origin, ray)
-    editing.selected = hit[-1] if hit else 0
+    face = hit[-1] if hit else 0
+    if not extend:
+        editing.selected = face
+    elif face in editing.faces:
+        editing.faces = tuple(other for other in editing.faces if other != face)
+    elif face:
+        editing.faces += (face,)
     context.area.tag_redraw()
     return hit is not None
 
 
+def pointer_region(context, event, editing):
+    return (context.region is not None and context.region.type == "WINDOW" and editing.geometry is not None
+            and select_region(context, event))
+
+
+def curve_region(context, editing, curve):
+    """The region enclosed by this curve alone, or the only one it borders; 0 when there is none or a choice."""
+    model, wire = editing.geometry, viewport.geometry(context, curve)
+    if model is None or wire is None:
+        return 0
+    matrix = editing.anchor.matrix_world.inverted_safe() @ curve.matrix_world
+    paths = [[matrix @ point for point in edge] for edge in wire.edges if len(edge) > 1]
+    points = [point for path in paths for point in path]
+    if not points:
+        return 0
+    size = max(max(point[axis] for point in points) - min(point[axis] for point in points) for axis in range(3))
+    limit = 2 * (model.deflection + wire.deflection) + size * 1e-4
+
+    def follows(edge):
+        line = model.edges[edge - 1]
+        middle = line[len(line) // 2] if len(line) > 2 else line[0].lerp(line[-1], .5)
+        return all(any((a.lerp(b, viewport.segment_fraction(point, a, b)) - point).length <= limit
+                       for path in paths for a, b in pairwise(path)) for point in (line[0], middle, line[-1]))
+
+    inside, beside = [], []
+    for face, edges in enumerate(model.face_edges, 1):
+        found = [follows(edge) for edge in edges if 1 <= edge <= len(model.edges) and len(model.edges[edge - 1]) > 1]
+        if found and all(found):
+            inside.append(face)
+        elif any(found):
+            beside.append(face)
+    choice = inside or beside
+    return choice[0] if len(choice) == 1 else 0
+
+
 def extrusion_region(context, event, editing):
+    curve = context.active_object
+    if not (curves.is_profile(curve) and curve.select_get() and curve.cad_workbench_sketch_group == editing.anchor):
+        curve = None
+    picked = curve is not None and context.window_manager.cad_workbench_selection.body == curve
+    editing.ensure_regions(context)
+    if editing.selected and not picked:
+        return editing.selected
+    if curve is not None and not coplanar(context, curve, editing.anchor.matrix_world):
+        # The selected curve stands off the sketch plane, so none of the sketch's regions is its own.
+        if not picked and pointer_region(context, event, editing):
+            return editing.selected
+        editing.selected = 0
+        if not coplanar(context, curve, curve.matrix_world):
+            return 0
+        settle_curves(context, [curve], curve.matrix_world)
+        editing.ensure_regions(context)
+        editing.selected = curve_region(context, editing, curve)
+        return editing.selected
+    if picked and (face := curve_region(context, editing, curve)):
+        editing.selected = face
+        return face
     result = editing.ensure_regions(context)
     if result is None:
         return 0
@@ -571,9 +683,9 @@ def sketch_region_used(context, anchor):
 
 
 def show_regions(context, anchor, region):
-    """Keep the fill of a visible sketch in view once the sketch is closed. The regions land in the Sketch
-    collection even when it is hidden, or stay hidden after the feature that used them is gone. Regions a feature
-    is built from stay hidden."""
+    """Keep the fill of a visible sketch in view once the sketch is closed: show the Sketch collection when it is
+    hidden, and regions left hidden after the feature that used them is gone. Regions a feature is built from
+    stay hidden."""
     from . import show_history_source
 
     if (region.visible_get(viewport=context.space_data) or not anchor.visible_get(viewport=context.space_data)
@@ -581,10 +693,13 @@ def show_regions(context, anchor, region):
         return
     show_history_source(context, region)
     context.view_layer.update()
-    root = context.scene.collection
-    if not region.visible_get(viewport=context.space_data) and region.name not in root.objects:
-        root.objects.link(region)
-        context.view_layer.update()
+    if region.visible_get(viewport=context.space_data):
+        return
+    if context.scene.cad_workbench_auto_collections:
+        creation_collection(context, "SKETCH")
+    elif region.name not in context.scene.collection.objects:
+        context.scene.collection.objects.link(region)
+    context.view_layer.update()
 
 
 def new_sketch(context, plane):
@@ -639,6 +754,7 @@ def switch_plane(context, plane, host=None):
         if candidate.get(SKETCH_GROUP) and candidate is not old and candidate.get(PROJECTION_KEY) == "FREE"
         and not candidate.get(FACE_LOCK_KEY) and sketch_host(candidate) == host
         and candidate.visible_get(viewport=context.space_data) and same_plane(context, candidate.matrix_world, plane)
+        and (host is not None or not sketch_region_used(context, candidate))   # see `plane_sketch`
     ), None)
     if editing.planar_members(context):
         try:
@@ -687,6 +803,114 @@ def plane_sketch(context, plane):
     ), None)
 
 
+def settle_curves(context, moved, plane):
+    """Give curves that left their sketch's plane a sketch of their own in `plane`, filled like any other. The open
+    sketch goes on there, as it does for a circle drawn on another plane."""
+    old = moved[0].cad_workbench_sketch_group
+    editing = session(context)
+    for obj in moved:
+        obj.cad_workbench_sketch_group = None
+    for region in context.scene.objects:
+        if curves.REGION_KEY in region and region.cad_workbench_operand_a == old:
+            items = region.cad_workbench_region_sources
+            for index in reversed(range(len(items))):
+                if items[index].curve in moved:
+                    items.remove(index)
+    if editing is not None and editing.anchor == old:
+        anchor = switch_plane(context, plane)
+        for obj in moved:
+            obj.cad_workbench_sketch_group = anchor
+        return
+    anchor = plane_sketch(context, plane) or new_sketch(context, plane)
+    for obj in moved:
+        obj.cad_workbench_sketch_group = anchor
+    sources = [obj for obj in sketch_members(context, anchor) if coplanar(context, obj, anchor.matrix_world)]
+    try:
+        result = run_engine(context, region_request(context, anchor, sources))
+        if not result.get("empty"):
+            show_regions(context, anchor, store_regions(context, anchor, sources, result))
+    except curves.ERRORS as error:   # the curves are in place already: only the fill is missing
+        print(f"CAD Workbench: the moved curves could not be filled: {error}")
+
+
+class MovedCurves:
+    """Keeps sketches whole when their curves are moved (`originals`: object -> world matrix before the move).
+
+    Regions are found in the sketch's plane only, so a curve moved off it lost its fill, and Extrude took another
+    region of the sketch. A sketch moved off with all its curves takes its plane along; curves that leave others
+    behind get a sketch of their own (`settle`, once History is rebuilt).
+    """
+
+    def __init__(self, context, originals):
+        self.context = context
+        self.undo, self.carried, self.leaving = [], set(), []
+        self.numbered = False   # regions stay where they are but may be numbered anew
+        groups = {}
+        for obj, before in originals.items():
+            anchor = obj.cad_workbench_sketch_group if curves.is_profile(obj) else None
+            if anchor is not None and anchor not in originals and obj.matrix_world != before:
+                groups.setdefault(anchor, []).append(obj)
+        within = False
+        for anchor, moved in groups.items():
+            for region in context.scene.objects:
+                if curves.REGION_KEY in region and region.cad_workbench_operand_a == anchor and region in originals:
+                    # The fill follows its curves: moved along with them as well, it would go twice as far.
+                    self.place(region, originals[region])
+            plane = anchor.matrix_world.copy()
+            left = [obj for obj in moved if coplanar(context, obj, plane, originals[obj])
+                    and not coplanar(context, obj, plane)]
+            if not left:
+                within = True
+                continue
+            shift = Matrix.Translation(left[0].matrix_world.translation - originals[left[0]].translation)
+            if any(obj not in left and coplanar(context, obj, plane) for obj in sketch_members(context, anchor)):
+                self.leaving.append((left, shift @ plane))
+                continue
+            children = set(anchor.children_recursive)
+            self.carried |= children - set(originals)
+            if sketch_host(anchor) is not None or anchor.get(FACE_LOCK_KEY):
+                self.detach(anchor)
+            self.place(anchor, shift @ plane)
+        self.numbered = bool(self.leaving) and not within
+        if self.undo:
+            context.view_layer.update()
+
+    def place(self, obj, matrix):
+        parent, inverse, basis = obj.parent, obj.matrix_parent_inverse.copy(), obj.matrix_basis.copy()
+
+        def undo():
+            obj.parent = parent
+            obj.matrix_parent_inverse, obj.matrix_basis = inverse, basis
+
+        self.undo.append(undo)
+        obj.matrix_world = matrix
+
+    def detach(self, anchor):
+        """Off its face, the sketch no longer belongs to that body."""
+        host, parent, inverse = anchor.cad_workbench_sketch_host, anchor.parent, anchor.matrix_parent_inverse.copy()
+        locked = anchor.get(FACE_LOCK_KEY)
+
+        def undo():
+            anchor.parent, anchor.cad_workbench_sketch_host = parent, host
+            anchor.matrix_parent_inverse = inverse
+            if locked is not None:
+                anchor[FACE_LOCK_KEY] = locked
+
+        self.undo.append(undo)
+        anchor.parent = anchor.cad_workbench_sketch_host = None
+        if locked is not None:
+            del anchor[FACE_LOCK_KEY]
+
+    def restore(self):
+        for undo in reversed(self.undo):
+            undo()
+        self.undo.clear()
+
+    def settle(self):
+        for moved, plane in self.leaving:
+            settle_curves(self.context, moved, plane)
+
+
 def adopt_plane(context, obj, host=None):
     """A free circle or rectangle placed on a body's face (or any plane off the sketch plane) joins a sketch on
     that plane, so it fills and extrudes like one drawn on the floor."""
@@ -718,19 +942,72 @@ class CADWORKBENCH_OT_edit_sketch(bpy.types.Operator):
     new_plane: BoolProperty(options={"HIDDEN"})
     automatic: BoolProperty(options={"HIDDEN"})
     on_face: BoolProperty(options={"HIDDEN"})
+    picked = None   # (body or None, plane) of the face clicked for Sketch on Face
 
     @classmethod
     def poll(cls, context):
         return (context.mode == "OBJECT" and context.area is not None and context.area.type == "VIEW_3D"
                 and context.workspace.get(WORKSPACE_KEY) and session(context) is None)
 
+    def invoke(self, context, event):
+        if not self.on_face or selected_workplane(context) is not None:
+            return self.execute(context)
+        self.picking = context.area
+        self.release = False
+        context.area.header_text_set("Sketch on Face · Click a face of a CAD body or a mesh · Esc cancels")
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if self.release:
+            # Finish on the button's release, so the sketch does not receive it.
+            if event.type != "LEFTMOUSE" or event.value != "RELEASE":
+                return {"RUNNING_MODAL"}
+            self.stop_picking(context)
+            return self.execute(context)
+        if context.area != self.picking or (event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS"):
+            self.stop_picking(context)
+            return {"CANCELLED"}
+        click = event.type == "LEFTMOUSE" and event.value == "PRESS"
+        if event.type == "MOUSEMOVE" or click:
+            self.picked = self.face_under(context, event, exact=click)
+            self.release = click and self.picked is not None
+            return {"RUNNING_MODAL"}
+        return {"PASS_THROUGH"}
+
+    def cancel(self, context):
+        self.stop_picking(context)
+
+    def stop_picking(self, context):
+        self.picking.header_text_set(None)
+        curves.clear_sketch(context)
+        self.picking.tag_redraw()
+
+    @staticmethod
+    def face_under(context, event, *, exact):
+        """(body or None, plane) of the face under the pointer, shown as a square lying on it."""
+        from . import snapping
+
+        hit = None
+        if context.region is not None and context.region.type == "WINDOW" and context.region_data is not None:
+            hit = snapping.sketch_start_hit(context, event, set(), exact=exact, workplane="TANGENT")
+        if hit is None:
+            curves.sketch_display(context, [], "RECT", Matrix())
+            return None
+        host, point, normal, _, _ = hit
+        plane = face_plane(point, normal) if host is not None else mesh_plane(context, point, normal)
+        half = 40 * snapping.pixel_size(context.region, context.region_data, point) * millimeters_per_unit(context.scene)
+        corners = [[x * half, y * half, 0] for x, y in ((-1, -1), (1, 1))]
+        curves.sketch_display(context, corners, "RECT", plane, marker=[0, 0, 0], closed=True, marker_message="Face")
+        return host, plane
+
     def execute(self, context):
         if not self.new_plane and (view := context.space_data.region_3d):
             sync_axis_view(context.scene, context.area, view, None)
         projection = context.scene.cad_workbench_sketch_projection
-        workplane = selected_workplane(context) if self.on_face else None
+        workplane = (self.picked or selected_workplane(context)) if self.on_face else None
         if self.on_face and workplane is None:
-            self.report({"INFO"}, "Select a planar CAD face to start a sketch.")
+            self.report({"INFO"}, "Select a planar CAD face or click a face to start a sketch.")
             return {"CANCELLED"}
         active = None if self.new_plane or workplane else context.active_object
         anchor = active if active is not None and active.get(SKETCH_GROUP) else (
@@ -880,7 +1157,7 @@ class CADWORKBENCH_OT_extrude_sketch_region(viewport_dialog.ViewportDialog, bpy.
             if not face:
                 self.report({"INFO"}, "Select a closed sketch region to extrude.")
                 return {"CANCELLED"}
-            self.region_selection = face, editing.revision
+            self.region_selection = editing.faces, editing.revision
             if not self.properties.is_property_set("join"):
                 self.join = sketch_ops.extrusion_base(editing.anchor, anchor=editing.anchor) is not None
         except curves.ERRORS as error:
@@ -893,6 +1170,8 @@ class CADWORKBENCH_OT_extrude_sketch_region(viewport_dialog.ViewportDialog, bpy.
         self.layout.prop(self, "distance")
         curves.draw_sides(self.layout, self)
         editing = session(context)
+        if len(faces := getattr(self, "region_selection", ((), 0))[0]) > 1:
+            viewport_dialog.note(self.layout, f"{len(faces)} regions selected", icon="FACESEL")
         if editing is not None and sketch_ops.extrusion_base(editing.anchor, anchor=editing.anchor) is not None:
             self.layout.prop(self, "join")
 
@@ -902,22 +1181,22 @@ class CADWORKBENCH_OT_extrude_sketch_region(viewport_dialog.ViewportDialog, bpy.
             if editing is None:
                 return {"CANCELLED"}
             regions = editing.ensure_regions(context)
-            face, revision = getattr(self, "region_selection", (editing.selected, editing.revision))
-            if regions is None or not face or revision != editing.revision:
+            faces, revision = getattr(self, "region_selection", (editing.faces, editing.revision))
+            if regions is None or not faces or revision != editing.revision:
                 self.report({"INFO"}, "The sketch has changed. Select the current region and press E.")
                 return {"CANCELLED"}
             base = sketch_ops.extrusion_base(editing.anchor, anchor=editing.anchor) if self.join else None
             sides = {"symmetric": self.symmetric, "back": self.back}
             result = run_engine(context, sketch_ops.face_extrusion_request(
-                context, editing.anchor, face, self.distance, brep=regions["brep"], join_target=base,
-                **sides,
+                context, editing.anchor, faces[0], self.distance, brep=regions["brep"], join_target=base,
+                faces=faces if len(faces) > 1 else (), **sides,
             ))
             region = save_regions(context, editing, regions)
         except curves.ERRORS as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
-        sketch_ops.add_face_extrusion(context, region, face, self.distance, result, sketch=True, join_target=base,
-                                      **sides)
+        sketch_ops.add_face_extrusion(context, region, faces[0], self.distance, result, sketch=True, join_target=base,
+                                      faces=faces, **sides)
         end(context)
         return {"FINISHED"}
 
@@ -996,13 +1275,13 @@ def draw_view(context, editing):
     selection = context.window_manager.cad_workbench_selection
     if visible and editing.geometry is not None:
         model = editing.geometry
-        key = "sketch_regions", editing.selected
+        key = "sketch_regions", editing.faces
         if key not in model.batches:
             model.batches.clear()
             locations, colors = [], []
             for triangle, index in zip(model.triangles, model.faces):
                 locations.extend(model.vertices[vertex] for vertex in triangle)
-                color = (0.26, 0.69, 1.0, 0.64) if index == editing.selected else (0.15, 0.42, 0.79, 0.46)
+                color = (0.26, 0.69, 1.0, 0.64) if index in editing.faces else (0.15, 0.42, 0.79, 0.46)
                 colors.extend([color] * 3)
             shader = gpu.shader.from_builtin("SMOOTH_COLOR")
             model.batches[key] = shader, batch_for_shader(shader, "TRIS", {"pos": locations, "color": colors})
@@ -1055,8 +1334,9 @@ def draw_tools(layout, context):
         row.operator("cad_workbench.snap_element", text=name, depress=on).element = element
     if editing is None:
         layout.operator("cad_workbench.edit_sketch", icon="CURVE_BEZCURVE")
-        if selected_workplane(context):
-            layout.operator("cad_workbench.edit_sketch", text="Sketch on Face", icon="FACESEL").on_face = True
+        action = layout.row()
+        action.operator_context = "INVOKE_REGION_WIN"   # the face is clicked in the viewport
+        action.operator("cad_workbench.edit_sketch", text="Sketch on Face", icon="FACESEL").on_face = True
         return False
     if (host := sketch_host(editing.anchor)) is not None:
         layout.label(text=f"Sketch on {host.name}", icon="FACESEL")

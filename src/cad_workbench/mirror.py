@@ -18,7 +18,7 @@ from bpy.props import EnumProperty, FloatProperty, FloatVectorProperty, StringPr
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
-from . import (HISTORY_HIDDEN_KEY, apply_solid, cad_interaction, curves, hide_history_source, history_consumers,
+from . import (HISTORY_HIDDEN_KEY, apply_solid, cad_interaction, chain_origin, curves, hide_history_source, history_consumers,
                history_inputs, history_upstream, millimeters_per_unit, operation_preview, origin_matrix,
                placement, rebuild_history, run_engine, show_history_source, snapping, solid_payload, viewport,
                with_origin)
@@ -28,6 +28,7 @@ from . import viewport_dialog
 MIRROR_KEY = "cad_workbench_mirror"
 PLANES = ("XY", "XZ", "YZ")
 PLANE_NORMALS = {"XY": (0, 0, 1), "XZ": (0, 1, 0), "YZ": (1, 0, 0)}   # engine.MIRROR_NORMALS
+KEY_PLANES = {"X": "YZ", "Y": "XZ", "Z": "XY"}   # the axis a key names is the plane's normal, as in Plasticity
 MODES = (
     ("LIVE", "Live", "A mirrored copy that follows every new step built on the original"),
     ("COPY", "Copy", "A mirrored copy of the body as it is now"),
@@ -123,6 +124,8 @@ def live_tip(mirror, consumers):
 def follow_live(context):
     """Hand every Live mirror and instanced array over to the newest step of its original; returns those that
     moved."""
+    from . import arrays
+
     mirrors = [obj for obj in context.scene.objects if is_follower(obj)]
     if not mirrors:
         return set()
@@ -131,6 +134,8 @@ def follow_live(context):
     for mirror in mirrors:
         tip = live_tip(mirror, consumers)
         if tip is not None and tip != mirror.cad_workbench_operand_a:
+            if ARRAY_KEY in mirror and any(offset := chain_origin(tip, mirror.cad_workbench_operand_a)):
+                arrays.move_pivot(mirror, offset)
             mirror.cad_workbench_operand_a = tip
             moved.add(mirror)
     return moved
@@ -469,6 +474,10 @@ def draw_plane(operator):
         towards = eye.translation - corners[0] if view.is_perspective else eye.to_3x3().col[2]
         lift = normal * ((corners[2] - corners[0]).length * (.0005 if towards.dot(normal) >= 0 else -.0005))
         corners = [corner + lift for corner in corners]
+    draw_rectangle(corners)
+
+
+def draw_rectangle(corners):
     outline = [tuple(corners[i % 4]) for n in range(4) for i in (n, n + 1)]
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
     blend = gpu.state.blend_get()
@@ -491,12 +500,75 @@ def draw_plane(operator):
         gpu.state.blend_set(blend)
 
 
+def axis_key(operator, context, event):
+    """X, Y or Z pressed while a Mirror panel is open: mirror along that axis. Returns whether the key was taken."""
+    plane = KEY_PLANES.get(event.type)
+    if (plane is None or event.value != "PRESS" or event.ctrl or event.alt or event.oskey
+            or context.area != operator.controls.area):
+        return False
+    operator.controls.editing = None
+    operator.controls.change(context, "plane", plane)
+    return True
+
+
+def clicked_plane(operator, context, event, exclude=()):
+    """A press beside the panel and the arrow puts the mirror plane on the flat face under the pointer
+    (Plasticity-style). Returns whether the press was taken."""
+    from . import cad_move, cad_ui
+
+    controls = operator.controls
+    if not (event.type == "LEFTMOUSE" and event.value == "PRESS" and context.area == controls.area
+            and context.region == controls.region and context.region_data is not None):
+        return False
+    mouse = cad_move.pointer_position(context, event)
+    panel, _ = controls.layout(context)
+    handle = controls.projected_handle(context)
+    if cad_ui.inside_box(mouse, panel) or (handle is not None and (mouse - handle[0]).length <= 20 * controls.scale):
+        return False
+    if (face := face_under_mouse(context, event, exclude)) is not None:
+        operator.origin, operator.normal = face
+        operator.plane, operator.distance, operator.has_face = "CUSTOM", 0.0, True
+        operator.check(context)
+        context.area.tag_redraw()
+    return True
+
+
+def snapped_offset(context, event, value, ratio, *, normal, origin, points, exclude, scale):
+    """The dragged plane's offset (mm), snapped: to the vertex, edge midpoint or parallel flat face under the
+    pointer, else to the nearest end of `points` (world) when the plane comes close to it, so that both halves
+    meet. Follows Blender's snapping switch: Ctrl turns it round, Shift (fine drag) and Alt drag freely.
+    `ratio` is millimetres per pixel."""
+    active = snapping.modes(context, event) & (snapping.FACE_MODES | {"VERTEX", "EDGE_MIDPOINT"})
+    if not active or event.shift or not normal.length:
+        snapping.show_axis_cue(context)
+        return value
+    normal, units = normal.normalized(), millimeters_per_unit(context.scene)
+
+    def offset(point):
+        return (point * units - origin).dot(normal)
+
+    hit = snapping.spatial_hit(context, event, exclude=exclude, active=active)
+    if hit is not None:
+        point, label, facing = hit
+        if label != "Face" or (facing is not None and abs(facing.dot(normal)) > .99999):
+            snapping.show_axis_cue(context, point, label)
+            return offset(point)
+    if points:
+        ends = min(points, key=offset), max(points, key=offset)
+        nearest = min(ends, key=lambda point: abs(offset(point) - value))
+        if abs(offset(nearest) - value) <= MAGNET_PIXELS * scale * ratio:
+            snapping.show_axis_cue(context, nearest, "Vertex")
+            return offset(nearest)
+    snapping.show_axis_cue(context)
+    return value
+
+
 # ---------------------------------------------------------------- operators
 
 class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator):
     bl_idname = "cad_workbench.mirror"
     bl_label = "Mirror"
-    bl_description = ("Mirror a CAD body about a world plane or a flat face (click one in the viewport). "
+    bl_description = ("Mirror a CAD body about a world plane (X, Y, Z) or a flat face (click one in the viewport). "
                       "Live keeps the copy following the original; Merge fuses both halves into one solid")
     bl_options = {"UNDO"}
 
@@ -519,7 +591,7 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
         return "Mirror" if getattr(self, "has_face", False) else "Mirror · click a flat face for its plane"
 
     def panel_rows(self):
-        planes = [(plane, "plane", plane, 1) for plane in PLANES]
+        planes = [(f"{key} · {plane}", "plane", plane, 1) for key, plane in KEY_PLANES.items()]
         if self.has_face:
             planes.append(("Face", "plane", "CUSTOM", 1.2))
         return [planes, [("Offset", "distance", "", 1)],
@@ -572,63 +644,24 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
     def modal(self, context, event):
         if self.controls is None:
             return viewport_dialog.forward(self, context, event) or {"CANCELLED"}
-        if (event.type == "LEFTMOUSE" and event.value == "PRESS" and context.area == self.controls.area
-                and context.region == self.controls.region and context.region_data is not None):
-            from . import cad_move, cad_ui
-
-            mouse = cad_move.pointer_position(context, event)
-            panel, _ = self.controls.layout(context)
-            handle = self.controls.projected_handle(context)
-            near_handle = handle is not None and (mouse - handle[0]).length <= 20 * self.controls.scale
-            if not cad_ui.inside_box(mouse, panel) and not near_handle:
-                exclude = {bpy.data.objects.get(self.target)} if self.target else set()
-                if (face := face_under_mouse(context, event, exclude)) is not None:
-                    # Clicking a flat face puts the mirror plane on it (Plasticity-style).
-                    self.origin, self.normal = face
-                    self.plane, self.distance, self.has_face = "CUSTOM", 0.0, True
-                    self.check(context)
-                    context.area.tag_redraw()
-                return {"RUNNING_MODAL"}
+        exclude = {bpy.data.objects.get(self.target)} if self.target else set()
+        if axis_key(self, context, event) or clicked_plane(self, context, event, exclude):
+            return {"RUNNING_MODAL"}
         result = self.controls.modal(context, event)
         if result & {"FINISHED", "CANCELLED"}:   # not PASS_THROUGH: that is only the view being turned
             self.remove_plane()
         return result
 
     def snap_distance(self, context, event, value, ratio):
-        """The dragged plane's offset (mm), snapped: to the vertex, edge midpoint or parallel flat face under the
-        pointer, else to the nearest end of the original when the plane comes close to it, so that both halves
-        meet. Follows Blender's snapping switch: Ctrl turns it round, Shift (fine drag) and Alt drag freely.
-        `ratio` is millimetres per pixel."""
-        active = snapping.modes(context, event) & (snapping.FACE_MODES | {"VERTEX", "EDGE_MIDPOINT"})
-        normal = Vector(self.normal) if self.plane == "CUSTOM" else Vector(PLANE_NORMALS[self.plane])
         source = bpy.data.objects.get(self.source_name)
-        if not active or event.shift or source is None or not normal.length:
-            snapping.show_axis_cue(context)
-            return value
-        normal.normalize()
-        units, origin = millimeters_per_unit(context.scene), Vector(self.origin)
-
-        def offset(point):
-            return (point * units - origin).dot(normal)
-
-        exclude = {obj for obj in (bpy.data.objects.get(self.target) if self.target else None,) if obj is not None}
-        hit = snapping.spatial_hit(context, event, exclude=exclude, active=active)
-        if hit is not None:
-            point, label, facing = hit
-            if label != "Face" or (facing is not None and abs(facing.dot(normal)) > .99999):
-                snapping.show_axis_cue(context, point, label)
-                return offset(point)
-        model = viewport.geometry(context, source)
-        matrix = placement(source)
-        points = [matrix @ point for point in model.points] if model is not None else []
-        if points:
-            ends = min(points, key=offset), max(points, key=offset)
-            nearest = min(ends, key=lambda point: abs(offset(point) - value))
-            if abs(offset(nearest) - value) <= MAGNET_PIXELS * self.controls.scale * ratio:
-                snapping.show_axis_cue(context, nearest, "Vertex")
-                return offset(nearest)
-        snapping.show_axis_cue(context)
-        return value
+        model = viewport.geometry(context, source) if source is not None else None
+        matrix = placement(source) if source is not None else None
+        target = bpy.data.objects.get(self.target) if self.target else None
+        return snapped_offset(
+            context, event, value, ratio, origin=Vector(self.origin), scale=self.controls.scale,
+            normal=Vector(self.normal) if self.plane == "CUSTOM" else Vector(PLANE_NORMALS[self.plane]),
+            points=[matrix @ point for point in model.points] if model is not None else [],
+            exclude={target} if target is not None else set())
 
     def remove_plane(self):
         snapping.show_axis_cue(bpy.context)

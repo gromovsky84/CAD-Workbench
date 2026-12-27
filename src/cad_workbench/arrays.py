@@ -6,10 +6,11 @@ import subprocess
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
-from . import (BREP_KEY, apply_solid, cad_matrix, hide_history_source, millimeters_per_unit, operands, placement,
-               rebuild_history, run_engine, show_history_source, solid_payload, with_origin)
+from . import (ACCEPTED_BOOLEAN_KEY, BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, PREVIEW_HINTS_KEY, apply_solid, cad_matrix,
+               hide_history_source, history_consumers, millimeters_per_unit, operands, placement, rebuild_history,
+               origin_matrix, run_engine, show_history_source, solid_payload, store_geometry, with_origin)
 from .curves import is_profile, profile_payload
 from . import operation_preview, viewport
 from . import viewport_dialog
@@ -20,20 +21,22 @@ ARRAY_TYPES = (
     ("CURVE", "Curve Array", "Distribute copies by arc length along a curve"),
     ("SURFACE", "Surface Array", "Distribute copies over the selected CAD face"),
     ("RADIAL", "Radial Array", "Distribute copies around a center"),
-    ("RECTANGULAR", "Rectangular Array", "Distribute copies in one or two directions"),
+    ("RECTANGULAR", "Rectangular Array", "Distribute copies in one, two or three directions"),
 )
 SPATIAL_ARRAYS = {"RADIAL", "RECTANGULAR"}
 DISTRIBUTIONS = (("TOTAL", "Total", "Set the full span"), ("STEP", "Spacing", "Set the step between copies"))
 PLACEMENTS = (("FREE", "Free", "Use a world axis"), ("SURFACE", "On Surface", "Use the selected face"))
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 SURFACE_DEFAULTS = {"margin_u": 0.0, "margin_v": 0.0, "normal_offset": 0.0}
+RECTANGULAR_DEFAULTS = {"layers": 1, "direction_w": (0, 0, 1), "distance_w": 100.0}   # arrays made before Direction 3
 SURFACE_LABELS = {"face": "Face Select", "columns": "Copies Across Face (U)", "rows": "Copies Along Face (V)"}
 _target_faces = {}
 _handle_draws = set()
 HANDLE_REACH = 20            # pixels around a stretch arrow that grab it
 HANDLE_GAP = 26              # pixels between the last copy and its stretch arrow
 HANDLE_AXES = (("columns", "direction_u", "distance_u", (1, .45, .40, 1)),
-               ("rows", "direction_v", "distance_v", (.55, .85, .40, 1)))
+               ("rows", "direction_v", "distance_v", (.55, .85, .40, 1)),
+               ("layers", "direction_w", "distance_w", (.40, .65, 1, 1)))
 
 
 def nice_rate(rate):
@@ -104,7 +107,18 @@ def retarget_instance_edits(context):
 
 def array_settings(obj):
     settings = json.loads(obj[ARRAY_KEY])
-    return {**SURFACE_DEFAULTS, **settings} if settings["kind"] == "SURFACE" else settings
+    defaults = {"SURFACE": SURFACE_DEFAULTS, "RECTANGULAR": RECTANGULAR_DEFAULTS}.get(settings["kind"], {})
+    return {**defaults, **settings}
+
+
+def move_pivot(array, offset):
+    """The B-rep of the array's source is measured from a new origin now, `offset` (mm) in its old space. The copies
+    are placed by the point the origin was at when the array was made: it is kept with the settings."""
+    settings = json.loads(array[ARRAY_KEY])
+    pivot = [float(a - b) for a, b in zip(settings.pop("source_pivot", (0.0, 0.0, 0.0)), offset)]
+    if max(map(abs, pivot)) > 1e-6:
+        settings["source_pivot"] = pivot
+    array[ARRAY_KEY] = json.dumps(settings)
 
 
 def target_face(area):
@@ -191,8 +205,14 @@ def array_request(context, source, target, settings, pending=None, changed_profi
         target_payload = geometry_payload(target)
     else:
         target_payload = None
+    source_payload = geometry_payload(source)
+    if pivot := settings.get("source_pivot"):
+        # The source as it was before its origin moved: same body, measured from the old origin.
+        units = millimeters_per_unit(context.scene)
+        moved = placement(source) @ Matrix.Translation(Vector([value / units for value in pivot]))
+        source_payload.update(origin=pivot, matrix=cad_matrix(context, source, matrix=moved))
     return {
-        "action": f"{settings['kind']}_ARRAY", "source": geometry_payload(source),
+        "action": f"{settings['kind']}_ARRAY", "source": source_payload,
         "target": target_payload, "settings": settings,
     }
 
@@ -201,10 +221,36 @@ def build_array(context, source, target, settings, pending=None, changed_profile
     return run_engine(context, array_request(context, source, target, settings, pending, changed_profiles))
 
 
+def rectangular_moves(settings):
+    """The shifts (mm) of a Rectangular Array's copies, as engine.spatial_array places them, so a drag shows them
+    without waiting for the engine. None for settings the engine refuses: its answer says why."""
+    steps = []
+    for count, direction, distance, _ in HANDLE_AXES:
+        copies, vector = settings[count], Vector(settings[direction])
+        if copies < 2:
+            steps.append((1, Vector()))
+            continue
+        step = settings[distance] / (copies - 1) if settings["distribution"] == "TOTAL" else settings[distance]
+        if vector.length < 1e-8 or abs(step) < 1e-6:
+            return None
+        steps.append((copies, vector.normalized() * step))
+    (columns, first), (rows, second), (layers, third) = steps
+    repeated = [step.normalized() for copies, step in steps if copies > 1]
+    if columns * rows * layers > 200 or any(
+            one.cross(other).length < 1e-6 for index, one in enumerate(repeated) for other in repeated[:index]) or (
+            len(repeated) == 3 and abs(repeated[0].cross(repeated[1]).dot(repeated[2])) < 1e-6):
+        return None
+    moves = [first * i + second * j + third * k for k in range(layers) for j in range(rows) for i in range(columns)]
+    if settings.get("instances"):
+        moves = moves[1:]   # the original stays there itself
+    return moves or None
+
+
 class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
     bl_idname = "cad_workbench.array"
     bl_label = "CAD Array"
     bl_options = {"UNDO"}
+    quiet_hover = True   # DialogPanel: the array draws its own hover (stretch arrows)
 
     kind: EnumProperty(items=ARRAY_TYPES)
     count: IntProperty(name="Copies", min=1, max=200, default=5)
@@ -212,6 +258,7 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                          description="Copies across the face in its U direction, around the curve on a cylinder")
     rows: IntProperty(name=SURFACE_LABELS["rows"], min=1, max=200, default=3,
                       description="Copies along the face in its V direction, along the axis on a cylinder")
+    layers: IntProperty(name="Count 3", min=1, max=200, default=1, options={"SKIP_SAVE"})
     face: IntProperty(name=SURFACE_LABELS["face"], min=1, default=1,
                       description="Selected target face highlighted in the viewport")
     align: BoolProperty(name="Align Copies", default=True)
@@ -226,11 +273,18 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
     distribution: EnumProperty(name="Distribution", items=DISTRIBUTIONS)
     direction_u: FloatVectorProperty(name="Direction 1", size=3, default=(1, 0, 0))
     direction_v: FloatVectorProperty(name="Direction 2", size=3, default=(0, 1, 0))
+    direction_w: FloatVectorProperty(name="Direction 3", size=3, default=(0, 0, 1))
     distance_u: FloatProperty(name="Distance 1 (mm)", default=100)
     distance_v: FloatProperty(name="Distance 2 (mm)", default=100)
-    instances: BoolProperty(name="Make Instances", default=False,
+    distance_w: FloatProperty(name="Distance 3 (mm)", default=100)
+    # SKIP_SAVE: Blender starts a new array with the values of the last one, and copies that follow the original
+    # must be asked for every time.
+    instances: BoolProperty(name="Make Instances", default=False, options={"SKIP_SAVE"},
                             description="Keep the original as a body of its own; the copies follow every later "
                                         "edit made to it (Push Face, Fillet, Boolean...)")
+    separate: BoolProperty(name="Separate Bodies", default=False, options={"SKIP_SAVE"},
+                           description="Make every copy a body of its own instead of one array object; the array's "
+                                       "settings are no longer in History")
     target: StringProperty(options={"HIDDEN"})
 
     @classmethod
@@ -329,7 +383,6 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
         previous = gpu.state.blend_get()
         gpu.state.blend_set("ALPHA")
         try:
-            import blf
             from gpu_extras.batch import batch_for_shader
 
             scale = self.handle_scale(context)
@@ -348,14 +401,7 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                 draw_double_arrow(fill, pixel, screen, scale, color)
                 if lit:
                     text = f"{span:.2f} mm"
-                    blf.size(0, 12 * scale)
-                    width, height = blf.dimensions(0, text)
-                    x, y = pixel.x + 16 * scale, pixel.y + 12 * scale
-                    cad_ui.rounded_rect(fill, x - 5 * scale, y - 5 * scale, width + 10 * scale, height + 10 * scale,
-                                        4 * scale, cad_ui.ui_color("background", .9))
-                    blf.position(0, x, y, 0)
-                    blf.color(0, 1, 1, 1, 1)
-                    blf.draw(0, text)
+                    cad_ui.draw_readout(fill, [(text, "live")], pixel.x + 11 * scale, pixel.y + 7 * scale, scale)
         finally:
             gpu.state.blend_set(previous)
 
@@ -427,6 +473,9 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
 
     def settings(self):
         settings = {"kind": self.kind, "align": self.align, "instances": self.instances}
+        step = bpy.data.objects.get(self.target) if self.target else None
+        if step is not None and ARRAY_KEY in step and (pivot := json.loads(step[ARRAY_KEY]).get("source_pivot")):
+            settings["source_pivot"] = pivot
         if self.kind == "CURVE":
             settings["count"] = self.count
         elif self.kind == "SURFACE":
@@ -437,10 +486,53 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                             radial_axis=self.radial_axis, radial_radius=self.radial_radius, angle=self.angle,
                             distribution=self.distribution)
         else:
-            settings.update(columns=self.columns, rows=self.rows, distribution=self.distribution,
-                            direction_u=list(self.direction_u), direction_v=list(self.direction_v),
-                            distance_u=self.distance_u, distance_v=self.distance_v)
+            settings["distribution"] = self.distribution
+            for count, direction, distance, _ in HANDLE_AXES:
+                settings.update({count: getattr(self, count), direction: list(getattr(self, direction)),
+                                 distance: getattr(self, distance)})
         return settings
+
+    def queue_preview(self, context, preview, step, request):
+        """Show the copies as the source's own mesh at their places, at once; the exact array follows when the
+        settings rest. Building and meshing every copy took the engine 0.1 s and more for each pointer move."""
+        from . import mirror
+
+        source = self.source_object
+        model = viewport.geometry(context, source)
+        if model is None or not model.triangles or (step is not None and any(
+                mirror.is_live(obj) for obj in mirror.copies_of(context.scene, step))):
+            preview.queue(request)   # a Live mirror of the array reflects one whole mesh
+            return
+        units = millimeters_per_unit(context.scene)
+        # An edited array is computed in its original's space and drawn with its own object's placement.
+        into = placement(step) @ origin_matrix(step).inverted() if step is not None else Matrix.Identity(4)
+        settings = request["settings"]
+        count = settings.get("count") or settings["columns"] * settings["rows"] * settings.get("layers", 1)
+        if getattr(self, "shared", (None,))[0] != (model, count):
+            self.shared = (model, count), model.for_copies(min(count, 200))
+        shared = self.shared[1]
+        if self.kind == "RECTANGULAR":
+            moves = rectangular_moves(settings)
+            if moves is not None:
+                own = placement(source)
+                preview.show_copies(shared, [into @ Matrix.Translation(move / units) @ own for move in moves])
+            elif preview.copied:
+                preview.clear_model()   # the engine's answer says what is wrong
+            preview.queue(request)
+            return
+
+        # The engine places the source by the origin it had when the array was made.
+        from_pivot = Matrix.Translation(-Vector(settings.get("source_pivot", (0, 0, 0))) / units)
+
+        def place(result):
+            matrices = []
+            for rows in result["placements"]:
+                matrix = Matrix((*rows, (0, 0, 0, 1)))
+                matrix.translation /= units
+                matrices.append(into @ matrix @ from_pivot)
+            preview.show_copies(shared, matrices)
+
+        preview.queue(request, draft={**request, "placements_only": True}, place=place)
 
     def check(self, context):
         if preview := getattr(self, "preview", None):
@@ -453,8 +545,8 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
                 show_face(preview.area)
             try:
                 step = bpy.data.objects.get(self.target) if self.target else None
-                preview.queue(with_origin(step, array_request(context, self.source_object, self.target_object,
-                                                              self.settings())))
+                self.queue_preview(context, preview, step, with_origin(step, array_request(
+                    context, self.source_object, self.target_object, self.settings())))
             except ERRORS as error:
                 preview.queue(None)
                 preview.error = str(error)
@@ -504,14 +596,17 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
             self.layout.prop(self, "align", text="Rotate Copies")
         else:
             self.layout.prop(self, "distribution", expand=True)
-            for index, (count, direction, distance) in enumerate(
-                    (("columns", "direction_u", "distance_u"), ("rows", "direction_v", "distance_v")), 1):
+            for index, (count, direction, distance, _) in enumerate(HANDLE_AXES, 1):
                 self.layout.prop(self, count, text=f"Count {index}")
                 if getattr(self, count) > 1:
                     self.layout.prop(self, direction)
                     label = "Total Length" if self.distribution == "TOTAL" else "Step"
                     self.layout.prop(self, distance, text=f"{label} {index} (mm)")
-        self.layout.prop(self, "instances")
+        # Copies either follow the original or are bodies of their own.
+        if not self.separate:
+            self.layout.prop(self, "instances")
+        if not self.instances:
+            self.layout.prop(self, "separate")
         if (preview := getattr(self, "preview", None)) and preview.error:
             self.layout.label(text=preview.error, icon="ERROR")
 
@@ -548,6 +643,102 @@ class CADWORKBENCH_OT_array(viewport_dialog.ViewportDialog, bpy.types.Operator):
             return {"CANCELLED"}
         finally:
             self.cancel(context)
+        if self.separate and not self.instances:
+            try:
+                separate_bodies(context, obj)
+            except ERRORS as error:
+                self.report({"WARNING"}, f"The array was made, but not separated: {error}")
+        return {"FINISHED"}
+
+
+def separable(context, obj):
+    """An array, or any visible body of several solids (an array with a Fillet on it, an imported assembly)."""
+    from . import cad_interaction, curves
+
+    if not cad_interaction.is_body(obj) or curves.REGION_KEY in obj or not obj.visible_get():
+        return False
+    return ARRAY_KEY in obj or ((model := viewport.geometry(context, obj)) is not None and model.solid_count > 1)
+
+
+def separate_bodies(context, obj):
+    """Replace `obj` with one plain body for each of its copies (or solids), at the same places. Its History goes,
+    with the hidden steps that only fed it; visible originals stay. Returns the new bodies."""
+    from . import cad_interaction, history_remove
+
+    if not history_remove.local_object(context, obj):
+        raise ValueError("A linked body cannot be separated.")
+    if users := history_consumers(context.scene).get(obj):
+        raise ValueError(f"{next(iter(users)).name} is built on this body. Separate that body or delete it first.")
+    context.view_layer.update()
+    units = millimeters_per_unit(context.scene)
+    request = {"action": "SEPARATE", "brep": obj[BREP_KEY], "units": units, "copies": ARRAY_KEY in obj}
+    for field, key in (("fillet_faces", FILLET_FACES_KEY), ("junction_edges", JUNCTIONS_KEY)):
+        if key in obj:
+            request[field] = json.loads(obj[key])
+    pieces = run_engine(context, request)["pieces"]
+
+    original = obj.cad_workbench_operand_a if ARRAY_KEY in obj else None
+    name = (original or obj).name
+    history_remove.accept_history(context, obj)
+    children = [(child, placement(child).copy()) for child in obj.children]
+    world = obj.matrix_world.copy()
+    bodies = []
+    for piece in pieces:
+        body = bpy.data.objects.new(name, None)
+        body.empty_display_size = obj.empty_display_size
+        body.color = obj.color
+        for collection in obj.users_collection:
+            collection.objects.link(body)
+        if obj.parent is not None:
+            body.parent, body.parent_type, body.parent_bone = obj.parent, obj.parent_type, obj.parent_bone
+            body.matrix_parent_inverse = obj.matrix_parent_inverse
+        body.matrix_world = world @ Matrix.Translation(Vector([value / units for value in piece["offset"]]))
+        store_geometry(body, piece)
+        for key in (PREVIEW_HINTS_KEY, ACCEPTED_BOOLEAN_KEY):
+            if key in obj:
+                body[key] = obj[key]
+        bodies.append(body)
+    for child, matrix in children:
+        child.parent = None
+        child.matrix_world = matrix
+    history_remove.delete_objects(context, [obj])
+    context.view_layer.update()
+    for start in range(0, len(bodies), 96):
+        viewport.prefetch(context, bodies[start:start + 96])   # meshed side by side, not one by one at the redraw
+    cad_interaction.clear_selection(context)
+    for selected in context.selected_objects:
+        selected.select_set(False)
+    shown = [body for body in bodies if body.visible_get()]
+    for body in shown:
+        body.select_set(True)
+    if shown:
+        context.view_layer.objects.active = shown[0]
+    return bodies
+
+
+class CADWORKBENCH_OT_separate_bodies(bpy.types.Operator):
+    bl_idname = "cad_workbench.separate_bodies"
+    bl_label = "Separate Bodies"
+    bl_description = ("Make every copy of the array a body of its own, to move and edit apart from the others. Also "
+                      "for other bodies of several solids. The array's settings are no longer in History")
+    bl_options = {"UNDO"}
+
+    target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and separable(context, context.active_object)
+
+    def execute(self, context):
+        obj = bpy.data.objects.get(self.target) if self.target else context.active_object
+        if not separable(context, obj):
+            return {"CANCELLED"}
+        try:
+            bodies = separate_bodies(context, obj)
+        except ERRORS as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{len(bodies)} separate bodies.")
         return {"FINISHED"}
 
 
@@ -798,7 +989,7 @@ def draw_tools(layout, context):
     row.operator("cad_workbench.array", text="Rectangular Array").kind = "RECTANGULAR"
 
 
-CLASSES = (CADWORKBENCH_OT_array, CADWORKBENCH_OT_pick_array_face, CADWORKBENCH_OT_pick_radial_center)
+CLASSES = (CADWORKBENCH_OT_array, CADWORKBENCH_OT_separate_bodies, CADWORKBENCH_OT_pick_array_face, CADWORKBENCH_OT_pick_radial_center)
 
 
 def register():

@@ -8,7 +8,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProp
 from mathutils import Vector
 
 from . import apply_solid, cad_interaction, curves, millimeters_per_unit, operation_preview, placement, rebuild_history, run_engine
-from . import viewport_dialog
+from . import step_frame, viewport_dialog
 
 
 REVOLVE_KEY = "cad_workbench_revolve"
@@ -101,7 +101,7 @@ class CADWORKBENCH_OT_revolve(viewport_dialog.ViewportDialog, bpy.types.Operator
         if operation_preview.available(context):
             target = bpy.data.objects.get(self.target)
             self.preview = operation_preview.OperationPreview(
-                context, replace=(target,) if target else (), matrix=(target or source).matrix_world,
+                context, replace=(target,) if target else (), matrix=step_frame(target) if target else source.matrix_world,
             )
             self.check(context)
         return (viewport_dialog.start(self, context, None)

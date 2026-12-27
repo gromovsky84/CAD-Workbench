@@ -7,8 +7,8 @@ import subprocess
 import bpy
 from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
 
-from . import BREP_KEY, apply_solid, hide_history_source, rebuild_history, run_engine
-from . import operation_preview
+from . import BREP_KEY, apply_solid, hide_history_source, rebuild_history, run_engine, step_frame
+from . import edge_group, operation_preview
 from . import viewport_dialog
 
 
@@ -38,11 +38,6 @@ def draw_size_limit(layout, preview):
         if "end_radius" in settings:
             text += f" / {settings['end_radius']:.3f} mm"
         viewport_dialog.note(layout, text, icon="INFO")
-
-
-def edges_caption(edge_set):
-    count = len(json.loads(edge_set)) if edge_set else 1
-    return f"{count} edges selected" if count > 1 else "1 edge selected"
 
 
 def settings_for(obj):
@@ -79,6 +74,7 @@ class CADWORKBENCH_OT_chamfer(viewport_dialog.ViewportDialog, bpy.types.Operator
     target: StringProperty(options={"HIDDEN"})
     edge: IntProperty(default=0, options={"HIDDEN"})
     edge_set: StringProperty(options={"HIDDEN"})
+    peers: StringProperty(options={"HIDDEN", "SKIP_SAVE"})   # edges of further bodies (edge_group)
     distance: FloatProperty(name="Distance (mm)", default=1.0, min=0.001)
     clamp_size: BoolProperty(name="Clamp Size", description=CLAMP_TOOLTIP, options={"SKIP_SAVE"})
     overdrive: BoolProperty(name="Overdrive", description=OVERDRIVE_TOOLTIP, options={"SKIP_SAVE"})
@@ -100,17 +96,22 @@ class CADWORKBENCH_OT_chamfer(viewport_dialog.ViewportDialog, bpy.types.Operator
             self.edge, self.distance = settings["edge"], settings["distance"]
             self.overdrive = settings.get("overdrive", False)
             self.edge_set = json.dumps(settings["edges"]) if settings.get("edges") else ""
+            self.peers = ""
         else:
+            edge_group.lead_with_original(context)
             selection = context.window_manager.cad_workbench_selection
             if selection.body != context.active_object or selection.picked_kind != "EDGE" or not selection.index:
                 self.report({"INFO"}, "Select a CAD edge to chamfer.")
                 return {"CANCELLED"}
             self.edge = selection.index
             self.edge_set = json.dumps(selection.edge_indices) if len(selection.edge_indices) > 1 else ""
+            self.peers = edge_group.dump(edge_group.picked_peers(context, context.active_object))
         if operation_preview.available(context):
             displayed = obj if self.target else context.active_object
             self.source = displayed.cad_workbench_operand_a if self.target else displayed
-            self.preview = operation_preview.OperationPreview(context, replace=(displayed,), matrix=displayed.matrix_world)
+            self.preview = operation_preview.OperationPreview(context, replace=(displayed,),
+                                                              matrix=step_frame(obj) if self.target else displayed.matrix_world,
+                                                              peers=[obj for obj, _ in edge_group.load(self.peers)])
             self.check(context)
         return (viewport_dialog.start(self, context, None)
                 or context.window_manager.invoke_props_dialog(self))
@@ -123,13 +124,18 @@ class CADWORKBENCH_OT_chamfer(viewport_dialog.ViewportDialog, bpy.types.Operator
             settings["overdrive"] = True
         return settings
 
+    def request(self, source, settings):
+        peers = [(obj, chamfer_request(obj, edge_group.settings_on(settings, edges)))
+                 for obj, edges in edge_group.load(self.peers)]
+        return edge_group.grouped(clamp_request(chamfer_request(source, settings), self.clamp_size), source, peers)
+
     def check(self, context):
         if preview := getattr(self, "preview", None):
-            preview.queue(clamp_request(chamfer_request(self.source, self.settings()), self.clamp_size))
+            preview.queue_quick(context, self.request(self.source, self.settings()))
         return True
 
     def draw(self, context):
-        viewport_dialog.note(self.layout, edges_caption(self.edge_set), icon="EDGESEL")
+        viewport_dialog.note(self.layout, edge_group.caption(self.edge_set, self.peers), icon="EDGESEL")
         self.layout.prop(self, "distance")
         self.layout.prop(self, "clamp_size")
         self.layout.prop(self, "overdrive")
@@ -151,12 +157,16 @@ class CADWORKBENCH_OT_chamfer(viewport_dialog.ViewportDialog, bpy.types.Operator
             self.overdrive = settings_for(obj).get("overdrive", False)   # History edits pass only the size
         settings = self.settings()
         try:
-            request = clamp_request(chamfer_request(source, settings), self.clamp_size)
+            request = self.request(source, settings)
             preview = getattr(self, "preview", None)
             result = (preview.take(request, wait=True) if preview is not None else None) or run_engine(context, request)
+            edge_group.require(result)
             settings = applied_size(settings, result)
             if obj is None:
+                made = [add_chamfer(context, peer, edge_group.settings_on(settings, edges), answer)
+                        for (peer, edges), answer in zip(edge_group.load(self.peers), result.get("peers", ()), strict=True)]
                 add_chamfer(context, source, settings, result)
+                edge_group.select_results(context, made)
             else:
                 rebuild_history(context, {obj: result})
                 obj[CHAMFER_KEY] = json.dumps(settings)

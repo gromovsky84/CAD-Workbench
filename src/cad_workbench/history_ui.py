@@ -5,14 +5,14 @@ import json
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
-from bpy_extras.view3d_utils import location_3d_to_region_2d, region_2d_to_location_3d
-from mathutils import Vector
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from mathutils import Matrix, Vector
 
 from . import (
     BOOLEAN_KEY, BREP_KEY, BOOLEANS, BOX_CENTER_KEY, CUT_PHASE_KEY, DIMENSIONS_KEY, PRIMITIVE_FIELDS, PRIMITIVE_KEY, arrays, boolean_operands, boolean_request, chamfers, curve_cut, curves, direct,
     FROZEN_KEY, STALE_KEY, direct_features, direct_steps, face_tools, history_inputs, history_object, history_upstream, millimeters_per_unit, mirror, operands,
     placement, primitive_request, rebuild_history, sketch_ops, surfaces, update_primitive, viewport,
-    run_engine, with_origin,
+    origin_matrix, run_engine, with_origin,
 )
 from . import bridge, bridge_surface, history_highlight, history_remove, operation_preview, snapping, surface_edit
 
@@ -103,6 +103,8 @@ def update_preview(options, context):
     except (*curves.ERRORS, AttributeError):
         clear_preview(context)
         return
+    if "body_origin" not in request:   # the result comes in the space the step is computed in
+        matrix = matrix @ origin_matrix(node).inverted_safe()
     key = context.area.as_pointer()
     preview = _history_previews.get(key)
     if preview is None or preview.closed:
@@ -118,7 +120,10 @@ def update_preview(options, context):
         preview.matrix = matrix
         if not preview.overlay_only and preview.result is not None:
             preview.show(preview.result)
-    preview.queue(request)
+    if request["action"] in {"FILLET", "CHAMFER"}:
+        preview.queue_quick(context, request)
+    else:
+        preview.queue(request)
 
 
 def loop_step(obj, values):
@@ -263,6 +268,12 @@ def options_for(context):
     return options if options.node is not None and options.root == history_object(context) else None
 
 
+def primitive_chosen(context):
+    """Whether the settings of a primitive are open in History: the viewport then moves that primitive."""
+    options = options_for(context)
+    return options is not None and options.index < 0 and bool(options.node.get(PRIMITIVE_KEY))
+
+
 def choose(context, layout, obj, text, icon, *, index=-1):
     options = context.window_manager.cad_workbench_history_options
     active = options.root == history_object(context) and options.node == obj and options.index == index
@@ -281,7 +292,7 @@ def draw_sketch_points(panel, obj):
     if curves.is_editable_spline(obj):
         row = panel.row()
         row.operator_context = "INVOKE_REGION_WIN"
-        kind = "Control Points" if sketch.get("spline_type") == "CONTROL" else "Fit Points"
+        kind = next(label for value, label, _ in curves.SPLINE_TYPES if value == sketch.get("spline_type", "FIT"))
         degree = f", degree {sketch.get('spline_degree') or 3}" if sketch.get("spline_type") == "CONTROL" else ""
         row.operator("cad_workbench.spline_type", text="Spline Settings", icon="PREFERENCES").target = obj.name
         panel.label(text=kind + degree.replace(", d", " · D"), icon="CURVE_BEZCURVE")
@@ -598,6 +609,20 @@ class CADWORKBENCH_OT_history_apply(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def primitive_frames(context, node):
+    """The axes the arrows and X / Y / Z move a History primitive along, in the space of its position."""
+    from . import cad_move
+
+    # Cursor, View and the like are not offered for a source inside a body: they count as Global here.
+    frames = [(Matrix.Identity(3), "Global")]
+    local = cad_move.own_axes(placement(node))
+    if local is not None and not cad_move.same_axes(local, frames[0][0]):
+        frames.append((local, "Local"))
+        if context.scene.transform_orientation_slots[0].type in {"LOCAL", "NORMAL"}:
+            frames.reverse()
+    return frames
+
+
 class CADWORKBENCH_OT_history_move(bpy.types.Operator):
     bl_idname = "cad_workbench.history_move"
     bl_label = "Position in Viewport"
@@ -605,11 +630,12 @@ class CADWORKBENCH_OT_history_move(bpy.types.Operator):
     bl_options = {"INTERNAL"}
     drag: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     axis: IntProperty(default=-1, min=-1, max=2, options={"HIDDEN", "SKIP_SAVE"})
+    grab: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})   # started with G: follows the pointer until a click
 
     @classmethod
     def description(cls, context, properties):
         if properties.axis >= 0:
-            return f"Drag along world {'XYZ'[properties.axis]}. Apply from History to rebuild the model"
+            return f"Drag along {'XYZ'[properties.axis]} of Transform Orientation. Apply from History to rebuild the model"
         if properties.drag:
             return "Drag freely in the view plane. Apply from History to rebuild the model"
         return cls.bl_description
@@ -619,6 +645,8 @@ class CADWORKBENCH_OT_history_move(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D" and not bpy.app.background
 
     def invoke(self, context, event):
+        from . import cad_move
+
         options = options_for(context)
         if options is None or options.index >= 0 or not options.node.get(PRIMITIVE_KEY):
             return {"CANCELLED"}
@@ -628,53 +656,79 @@ class CADWORKBENCH_OT_history_move(bpy.types.Operator):
         self.scale = millimeters_per_unit(context.scene)
         # The position is the primitive's own; the body made from it may have been moved since.
         self.offset = history_highlight.history_offset(options.root, options.node)
-        if self.drag:
+        self.along = self.axis   # the axis of this move; X / Y / Z change it after G
+        self.frames, self.turn = primitive_frames(context, options.node), 0
+        if self.drag or self.grab:
             if context.region is None or context.region_data is None:
                 return {"CANCELLED"}
             self.origin_mouse = Vector((event.mouse_x - context.region.x, event.mouse_y - context.region.y))
-            if self.axis >= 0:
-                world = self.offset @ (self.start / self.scale)
-                step = Vector((0, 0, 0))
-                step[self.axis] = 1 / self.scale
-                step = self.offset.to_3x3() @ step
-                begin = location_3d_to_region_2d(context.region, context.region_data, world)
-                end = location_3d_to_region_2d(context.region, context.region_data, world + step)
-                if begin is None or end is None or (end - begin).length_squared < 1e-8:
-                    return {"CANCELLED"}
-                self.pixels_per_mm = end - begin
-            self.area.header_text_set("Move primitive · Release to set the position · Esc cancels")
+            if self.along >= 0 and not self.measure_axis(context):
+                return {"CANCELLED"}
+            self.area.header_text_set(
+                "Move primitive · X / Y / Z to constrain · Click to set the position, then Apply in History · Esc cancels"
+                if self.grab else "Move primitive · Release to set the position · Esc cancels")
         else:
             self.area.header_text_set("Pick the primitive position at the current view depth · Esc cancels")
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
+    def measure_axis(self, context):
+        """How the pointer moves the primitive along the axis; False where the axis points at the viewer."""
+        from . import cad_move
+
+        world = self.offset @ (self.start / self.scale)
+        direction = self.offset.to_3x3() @ self.frames[self.turn][0].col[self.along]
+        pixels, step = cad_move.body_axis_projection(context.region, context.region_data, world, direction)
+        if pixels is None or pixels.length < 1e-3:
+            return False
+        self.pixels_per_mm = pixels / (step * self.scale)
+        return True
+
     def modal(self, context, event):
+        try:
+            return self.move(context, event)
+        except Exception:
+            self.cancel(context)   # without this the header line stayed on the screen after an error
+            raise
+
+    def move(self, context, event):
+        from . import cad_move
+
         options = options_for(context)
         if (context.area != self.area or options is None or options.node != self.node
                 or event.type in {"ESC", "RIGHTMOUSE"}):
             self.cancel(context)
             return {"CANCELLED"}
-        click = event.type == "LEFTMOUSE" and event.value == ("RELEASE" if self.drag else "PRESS")
-        if context.region and context.region.type == "WINDOW" and context.region_data and (event.type == "MOUSEMOVE" or click):
+        click = (event.type == "LEFTMOUSE" and event.value == ("RELEASE" if self.drag else "PRESS")
+                 or self.grab and event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS")
+        turned = self.grab and event.type in {"X", "Y", "Z"} and event.value == "PRESS"
+        if turned and context.region and context.region_data:
+            before = self.along, self.turn
+            axis, self.turn = cad_move.next_axis(self.along, self.turn, "XYZ".index(event.type), self.frames)
+            self.along = -1 if axis is None else axis
+            if self.along >= 0 and not self.measure_axis(context):
+                self.along, self.turn = before
+        if context.region and context.region.type == "WINDOW" and context.region_data and (event.type == "MOUSEMOVE" or click or turned):
             co = Vector((event.mouse_x - context.region.x, event.mouse_y - context.region.y))
-            if self.drag and self.axis >= 0:
-                position = self.start.copy()
+            if (self.drag or self.grab) and self.along >= 0:
                 delta = (co - self.origin_mouse).dot(self.pixels_per_mm) / self.pixels_per_mm.length_squared
-                direction = Vector(tuple(float(i == self.axis) for i in range(3)))
+                own = self.frames[self.turn][0].col[self.along].copy()
                 exclude = {options.root, self.node, *options.root.children_recursive}
-                direction = self.offset.to_3x3() @ direction
+                direction = self.offset.to_3x3() @ own
                 stretch = direction.length
-                position[self.axis] += self.scale / stretch * snapping.axis_hit(
+                position = self.start + own * (self.scale / stretch) * snapping.axis_hit(
                     context, event, self.offset @ (self.start / self.scale), direction / stretch,
-                    delta * stretch / self.scale, exact=click, exclude=exclude,
+                    delta * stretch / self.scale, plane=self.offset, exact=click, exclude=exclude,
                 )
             else:
                 world = self.offset @ (self.start / self.scale)
                 to_own = self.offset.inverted_safe()
-                position = to_own @ region_2d_to_location_3d(context.region, context.region_data, co, world) * self.scale
-                if self.drag:
-                    origin = region_2d_to_location_3d(context.region, context.region_data, self.origin_mouse, world)
-                    position += self.start - to_own @ origin * self.scale
+                begin = (self.origin_mouse if self.drag or self.grab
+                         else location_3d_to_region_2d(context.region, context.region_data, world))
+                if begin is None:
+                    return {"RUNNING_MODAL"}   # the primitive is behind the view
+                moved = cad_move.view_plane_offset(context.region, context.region_data, begin, co, world)
+                position = self.start + to_own.to_3x3() @ moved * self.scale
             options.position = position
             self.area.tag_redraw()
             if click:
@@ -704,6 +758,7 @@ def placement_preview(context):
     operand = obj != options.root
     preview = _history_previews.get(context.area.as_pointer())
     model = preview.model if operand and preview and preview.overlay_only and not preview.closed else None
+    computed = model is not None
     if model is None:
         model = viewport.geometry(context, obj)
     if model is None:
@@ -711,6 +766,8 @@ def placement_preview(context):
     matrix = history_highlight.history_matrix(options.root, obj)
     offset = history_highlight.history_offset(options.root, obj)
     matrix.translation = offset @ (Vector(options.position) / millimeters_per_unit(context.scene))
+    if computed:
+        matrix = matrix @ origin_matrix(obj).inverted_safe()
     return matrix, model, operand
 
 
@@ -757,15 +814,13 @@ class CADWORKBENCH_GGT_history_move(bpy.types.GizmoGroup):
             arrow.matrix_offset.translation = (0, 0, 0.43)
             properties = arrow.target_set_operator(CADWORKBENCH_OT_history_move.bl_idname)
             properties.drag, properties.axis = True, axis
-            direction = Vector((0, 0, 0))
-            direction[axis] = 1
-            self.arrows.append((arrow, direction))
+            self.arrows.append(arrow)
 
     def draw_prepare(self, context):
         options = options_for(context)
         if options is None or options.index >= 0 or not options.node.get(PRIMITIVE_KEY):
             self.center.hide = True
-            for arrow, _ in self.arrows:
+            for arrow in self.arrows:
                 arrow.hide = True
             return
         offset = history_highlight.history_offset(options.root, options.node)
@@ -776,8 +831,9 @@ class CADWORKBENCH_GGT_history_move(bpy.types.GizmoGroup):
         self.center.matrix_basis = matrix
         self.center.hide = False
         eye = rotation @ Vector((0, 0, 1))
-        for arrow, axis in self.arrows:
-            direction = (offset.to_3x3() @ axis).normalized()
+        axes = primitive_frames(context, options.node)[0][0]
+        for axis, arrow in enumerate(self.arrows):
+            direction = (offset.to_3x3() @ axes.col[axis]).normalized()
             basis = direction.to_track_quat("Z", "Y").to_matrix().to_4x4()
             basis.translation = origin
             arrow.matrix_basis = basis

@@ -27,11 +27,11 @@ def relative_profile(context, obj, reference, overrides=None):
     return profile_in_plane(context, obj, placement(reference), overrides)
 
 
-def flat_profile(item):
-    """Snap a profile placed on its sketch plane up to float rounding exactly onto it (z = 0). A curve on a
-    tilted face plane is stored a few nanometres off the plane, and OCCT rejects a face whose edges miss it."""
+def flat_profile(item, level=0.02):
+    """Snap a profile placed on its sketch plane up to float rounding (`level`, mm) exactly onto it (z = 0). A curve
+    on a tilted face plane is stored a few nanometres off the plane, and OCCT rejects a face whose edges miss it."""
     m = item["matrix"]
-    if max(abs(m[2][0]), abs(m[2][1]), abs(m[0][2]), abs(m[1][2])) > 1e-5 or abs(m[2][3]) > 0.02:
+    if max(abs(m[2][0]), abs(m[2][1]), abs(m[0][2]), abs(m[1][2])) > 1e-5 or abs(m[2][3]) > level:
         return item
     a, c, b, d = m[0][0], m[1][0], m[0][1], m[1][1]
     sx, sy = math.hypot(a, c), math.hypot(b, d)
@@ -44,6 +44,19 @@ def flat_profile(item):
          [sin * sx, cos * sy * flip, 0.0, m[1][3]],
          [0.0, 0.0, m[2][2] / abs(m[2][2]) if abs(m[2][2]) > 1e-12 else 1.0, 0.0]]
     return {**item, "matrix": m}
+
+
+def regions_request(context, sources, reference, overrides=None, *, allow_empty=False):
+    """The engine request for the areas the curves enclose in the plane of `reference`."""
+    # Placements are float32: far from the scene's origin, curves drawn end to end miss each other, and the plane, by
+    # a few steps of their largest coordinate.
+    coordinates = [abs(value) for obj in (reference, *sources) for value in placement(obj).translation]
+    far = max(coordinates) * millimeters_per_unit(context.scene)
+    return {
+        "action": "REGIONS", "allow_empty": allow_empty, "rounding": 1e-6 * far,
+        "curves": [flat_profile(relative_profile(context, obj, reference, overrides), max(0.02, 2e-6 * far))
+                   for obj in sources],
+    }
 
 
 def profile_in_plane(context, obj, matrix, overrides=None):
@@ -99,11 +112,8 @@ def build_regions(context, sources, overrides=None, reference=None, *, allow_emp
             sources = [obj for obj in sources if sketch_editor.coplanar(context, obj, plane)]
     else:
         reference = sources[0]
-    return run_engine(context, {
-        "action": "REGIONS", "allow_empty": allow_empty,
-        "curves": [flat_profile(relative_profile(context, obj, reference, overrides))
-                   for obj in sources if not obj.get(curves.TRIM_REMOVED_KEY)],
-    })
+    sources = [obj for obj in sources if not obj.get(curves.TRIM_REMOVED_KEY)]
+    return run_engine(context, regions_request(context, sources, reference, overrides, allow_empty=allow_empty))
 
 
 def extrusion_base(source, *, along_normal=False, anchor=None):
@@ -345,7 +355,9 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
         elif not self.properties.is_property_set("face"):
             selection = context.window_manager.cad_workbench_selection
             if selection.body == context.active_object and selection.face_indices:
-                if not selection.single_face:
+                if curves.REGION_KEY in context.active_object:
+                    self.regions = selection.face_indices
+                elif not selection.single_face:
                     self.report({"INFO"}, "Select a single CAD face to extrude.")
                     return {"CANCELLED"}
                 self.face = selection.index
@@ -360,6 +372,8 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
             viewport_dialog.note(self.layout, f"{len(faces)} faces selected", icon="FACESEL")
             if obj.get(FACE_NORMAL_KEY):
                 self.layout.row(align=True).prop(self, "mode", expand=True)
+        elif obj is None and len(regions := getattr(self, "regions", ())) > 1:
+            viewport_dialog.note(self.layout, f"{len(regions)} regions selected", icon="FACESEL")
         else:
             self.layout.prop(self, "face")
         self.layout.prop(self, "distance")
@@ -377,8 +391,11 @@ class CADWORKBENCH_OT_extrude_region(viewport_dialog.ViewportDialog, bpy.types.O
         try:
             if obj is None:
                 sides = {"symmetric": self.symmetric, "back": self.back}
-                result = build_face_extrusion(context, source, self.face, self.distance, **sides)
-                add_face_extrusion(context, source, self.face, self.distance, result, **sides)
+                regions = getattr(self, "regions", ())
+                faces = regions if len(regions) > 1 else ()
+                face = faces[0] if faces else self.face
+                result = build_face_extrusion(context, source, face, self.distance, faces=faces, **sides)
+                add_face_extrusion(context, source, face, self.distance, result, faces=faces, **sides)
             else:
                 # History's Apply passes only what its panel shows: the rest stays as the step has it.
                 fields = ("symmetric", "back", *(("taper", "inset", "body") if obj.get(FACE_NORMAL_KEY) else ()))
@@ -712,7 +729,10 @@ def split_segment(sketch, point):
                                     spline_type=sketch.get("spline_type", "FIT"),
                                     spline_degree=sketch.get("spline_degree"), end_tangent=sketch.get("end_tangent"))
     target = Vector(point)
-    if profile["kind"] == "BSPLINE":
+    if sketch.get("spline_type") == "SMOOTH" and profile["kind"] == "BSPLINE":
+        path = curves.control_spline_path(profile)   # 13 samples between two points
+        samples = [path[start:start + 13] for start in range(0, len(path), 13)]
+    elif profile["kind"] == "BSPLINE":
         # Control points: the new pole goes on the control-polygon edge nearest the pick.
         poles = [Vector(pole) for pole in sketch["points"]]
         edges = [(poles[index], poles[(index + 1) % len(poles)])

@@ -11,7 +11,8 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
-from . import BREP_KEY, SURFACE_KEY, millimeters_per_unit, rebuild_history, run_engine, show_history_source
+from . import (BREP_KEY, ORIGIN_KEY, SURFACE_KEY, millimeters_per_unit, rebuild_history, run_engine,
+               show_history_source, step_frame)
 from . import (cad_interaction, cad_move, curves, face_tools, operation_preview, sketch_editor, snapping, viewport,
                viewport_dialog)
 
@@ -116,6 +117,7 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
             vertex_position = model.points[index - 1] * self.scale
             if KEY in obj:
                 self.output = obj
+                vertex_position += Vector(obj.get(ORIGIN_KEY, (0.0, 0.0, 0.0)))   # in the space of the control net
             else:
                 self.source = obj
                 faces = vertex_faces(context, obj, model, model.points[index - 1])
@@ -170,7 +172,7 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
                 return {"CANCELLED"}
             self.highlight = self.selected
         visible = self.output if self.output is not None else self.source
-        self.matrix = visible.matrix_world.copy()
+        self.matrix = step_frame(visible) if self.output is not None else visible.matrix_world.copy()
         self.inverse = self.matrix.inverted_safe()
         self.area, self.workspace, self.scene = context.area, context.workspace, context.scene
         self.preview = operation_preview.OperationPreview(context, replace=(visible,), matrix=self.matrix)

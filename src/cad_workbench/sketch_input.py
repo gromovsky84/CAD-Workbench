@@ -136,12 +136,12 @@ class TypedInput:
         return False
 
     def rows(self, live):
-        """Overlay rows: (name, text, state), state is 'active', 'locked' or 'live'."""
+        """Overlay rows: (name, text, state), state is 'typing', 'active', 'locked' or 'live'."""
         rows = []
         for index, item in enumerate(self.fields):
             unit = UNITS.get(item.name, "")
             if index == self.active and item.text:
-                rows.append((item.name, f"{item.text}|", "active"))
+                rows.append((item.name, f"{item.text}|", "typing"))
             elif item.locked is not None:
                 rows.append((item.name, format_value(item.locked, unit), "locked"))
             elif (value := live.get(item.name)) is not None:

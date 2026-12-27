@@ -14,7 +14,7 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
-from . import cad_move, cad_ui, millimeters_per_unit, operation_preview, snapping
+from . import cad_move, cad_ui, millimeters_per_unit, operation_preview, snapping, step_frame
 
 
 _draw_handles = set()
@@ -36,7 +36,7 @@ class OffsetControls:
     def __init__(self, context, operator, source, target):
         self.operator = operator
         self.area, self.region, self.workspace, self.scene = context.area, context.region, context.workspace, context.scene
-        self.matrix = (target or source).matrix_world.copy()
+        self.matrix = step_frame(target) if target is not None else source.matrix_world.copy()
         self.units = millimeters_per_unit(context.scene)
         self.handle = self.drag = self.pressed = self.field_drag = None
         self.field_cursor = None

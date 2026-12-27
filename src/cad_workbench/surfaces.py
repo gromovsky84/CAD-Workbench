@@ -22,6 +22,7 @@ from . import viewport_dialog
 
 SURFACE_FEATURE = "cad_workbench_surface_feature"
 FEATURES = {"LOFT": "Loft", "PATCH": "Patch", "SEW": "Sew Surfaces"}
+SEW_SOLIDS = "Solid bodies stay separate: Sew Surfaces (J) joins only open surfaces. Use Union to merge solids."
 LOFT_SELECTION = "Select two sections for Loft. Shift-click to add edges, faces or curves."
 PATCH_SELECTION = ("Select CAD edges or curves forming one closed boundary, or two open sides facing each other. "
                    "Alt-click an open edge to select its loop. In the panel, Shift-click curves to add guides")
@@ -1107,7 +1108,7 @@ class CADWORKBENCH_OT_sew_surfaces(bpy.types.Operator):
     def execute(self, context):
         sections = selection(context, "SEW")
         if any(not obj.get(SURFACE_KEY) for obj, _ in sections):
-            self.report({"ERROR"}, "Sew Surfaces needs open CAD bodies. A selected body is already closed.")
+            self.report({"ERROR"}, SEW_SOLIDS)
             return {"CANCELLED"}
         try:
             apply(context, "SEW", sections)

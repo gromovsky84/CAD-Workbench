@@ -501,11 +501,15 @@ class CADWORKBENCH_OT_bridge_curve(bpy.types.Operator):
         if not result:
             return
         if side == "inner":
-            from bpy_extras.view3d_utils import region_2d_to_location_3d
+            from . import cad_move
 
             point, base, _ = self.drag_start
             scale = millimeters_per_unit(context.scene)
-            moved = region_2d_to_location_3d(context.region, context.region_data, mouse, point / scale) * scale
+            begin = location_3d_to_region_2d(context.region, context.region_data, point / scale)
+            if begin is None:
+                return
+            moved = point + cad_move.view_plane_offset(context.region, context.region_data, begin, mouse,
+                                                       point / scale) * scale
             offsets = self.point_offsets()
             offsets[kind] = [round(value, 5) for value in moved - base]
             self.offsets = json.dumps(offsets)

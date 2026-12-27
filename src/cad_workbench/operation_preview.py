@@ -7,12 +7,16 @@ import time
 import bpy
 from mathutils import Matrix
 
-from . import WORKSPACE_KEY, millimeters_per_unit, start_engine_request, viewport
+from . import WORKSPACE_KEY, drag_resolution, millimeters_per_unit, start_engine_request, viewport
+from . import edge_group
 
 
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 POLL = 0.015  # seconds between checks for a finished engine preview
+SLOW = 0.6     # seconds an exact result may take before the next sizes are shown with a coarse mesh first (queue_quick)
+SETTLE = 0.2   # seconds without a change before the exact result is computed under a preview made of copies
 _display = {}
+_copies = {}   # area -> matrices of the copies the displayed mesh stands for (arrays), see show_copies
 _sessions = {}
 
 
@@ -23,6 +27,16 @@ def visible(context):
         session.close()
         return None
     return _display.get(key)
+
+
+def running(context):
+    """Whether a tool shows a preview in the area: it needs the engine for itself."""
+    return context.area.as_pointer() in _sessions
+
+
+def copies(context):
+    """World matrices the previewed mesh is drawn at when it stands for the copies of an array, else None."""
+    return _copies.get(context.area.as_pointer())
 
 
 def continued(context):
@@ -42,7 +56,7 @@ def mirrored(context):
 
 
 class OperationPreview:
-    def __init__(self, context, *, replace=(), matrix=None, overlay_only=False):
+    def __init__(self, context, *, replace=(), matrix=None, overlay_only=False, peers=()):
         self.window, self.area, self.workspace = context.window, context.area, context.workspace
         self.scene = context.scene
         self.active = context.active_object
@@ -57,16 +71,35 @@ class OperationPreview:
         self.mirrors = None   # (source, settings) while the preview is a mirror copy (mirror.welded_operation)
         self.matrix = Matrix.Identity(4) if matrix is None else matrix.copy()
         self.request = self.completed = self.result = self.job = self.in_flight = None
+        self.draft = self.drafted = self.place = None   # a quick request that only finds the copies (queue)
+        self.coarse = None   # mesh resolution of the draft (queue_quick)
+        self.spent = self.seconds = 0.0   # engine time of the current settings and of the last finished ones
+        self.copied = False   # the display shows the copies of a mesh: the exact result does not replace it
+        self.peers = tuple(peers)   # further bodies, shown with the results in the answer's "peers" (edge_group)
         self.model = None
         self.target = None   # the distance the panel shows now, for previews that can slide (edge_rates)
         self.error = ""
         self.changed = 0.0
         self.timer = self.tick
 
-    def queue(self, request):
+    def queue_quick(self, context, request):
+        """queue() for a blend: on a heavy body (the last result took over SLOW seconds) the new size is shown with a
+        drag's coarse mesh first, and the scene's Preview Quality follows once the size rests. The engine keeps the
+        built shape in between, so the second request only meshes it."""
+        if request is None or self.peers or self.seconds < SLOW:
+            self.queue(request)
+        else:
+            self.queue(request, draft={**request, "draft_mesh": True}, place=self.show, coarse=drag_resolution(context))
+
+    def queue(self, request, *, draft=None, place=None, coarse=None):
+        """Compute `request` and show it. After show_copies() the picture is already there, so the exact result waits
+        until the settings rest. `draft`: a quick request sent first; place(result) shows the copies it found."""
         if self.closed or request == self.request:
             return
-        self.request = request
+        self.request, self.draft, self.place, self.coarse = request, draft, place, coarse
+        self.spent = 0.0
+        if draft is None:
+            self.drafted = None
         self.changed = time.monotonic()
         self.error = ""
         if request is None:
@@ -82,7 +115,18 @@ class OperationPreview:
             return
         self.show(self.result)
 
+    def show_copies(self, model, matrices):
+        """Show `model` at each of the world `matrices`, for an array whose copies are all the same mesh."""
+        if self.closed:
+            return
+        self.model, self.copied = model, True
+        _display[self.key] = self.matrix, model, self.replace
+        _copies[self.key] = matrices
+        self.area.tag_redraw()
+
     def show(self, result):
+        self.copied = False
+        _copies.pop(self.key, None)
         if result is None:
             self.clear_model()
         else:
@@ -107,11 +151,22 @@ class OperationPreview:
             self.model = viewport.Geometry(result, millimeters_per_unit(self.scene))
             if not self.overlay_only:
                 _display[self.key] = self.matrix, self.model, self.replace
+            if self.peers:
+                edge_group.show_peers(self.peers, result, millimeters_per_unit(self.scene))
             self.area.tag_redraw()
+
+    def set_peers(self, peers):
+        """Go on with other bodies next to the previewed one."""
+        if self.peers != tuple(peers):
+            edge_group.show_peers(self.peers)
+            self.peers = tuple(peers)
 
     def clear_model(self):
         had_model = self.model is not None
-        self.model = None
+        self.model, self.copied = None, False
+        _copies.pop(self.key, None)
+        if had_model and self.peers:
+            edge_group.show_peers(self.peers)
         if _display.pop(self.key, None) is not None or had_model:
             self.area.tag_redraw()
 
@@ -134,17 +189,40 @@ class OperationPreview:
                         self.clear_model()
                 else:
                     job, self.job = self.job, None
+                    self.spent += time.monotonic() - job.started
                     try:
                         result = job.result()
-                        error = ""
+                        error = result.get("group_error", "")   # one of several bodies failed
                     except ERRORS as failure:
                         result, error = None, str(failure)
-                    if self.in_flight == self.request:
-                        self.completed, self.result, self.error = self.request, result, error
-                        self.show(result)
+                    if self.place is not None and self.in_flight == self.drafted:
+                        # An older draft is shown too: the copies keep up with the pointer during a drag.
+                        self.error = error
+                        if result is None:
+                            self.clear_model()
+                        else:
+                            self.place(result)
+                        if self.coarse is not None:
+                            self.changed = time.monotonic()   # rest a moment: the next size may be on its way
                         self.area.tag_redraw()
+                    elif self.in_flight == self.request:
+                        self.completed, self.result, self.error = self.request, result, error
+                        self.seconds = self.spent
+                        if result is None or not self.copied:
+                            self.show(result)
+                        self.area.tag_redraw()
+                    elif self.passing(result):
+                        self.show(result)
             if self.request is None or self.completed == self.request:
                 return None
+            if self.draft is not None and self.drafted != self.draft:
+                with bpy.context.temp_override(window=self.window, area=self.area):
+                    self.job = start_engine_request(bpy.context, self.draft, resolution=self.coarse)
+                if self.job is not None:
+                    self.drafted = self.in_flight = self.draft
+                return POLL
+            if (self.copied or self.draft is not None) and time.monotonic() - self.changed < SETTLE:
+                return POLL
             # Throttle rather than debounce: while dragging, send the latest request as soon as the
             # engine is free, instead of waiting for the mouse to stop moving.
             with bpy.context.temp_override(window=self.window, area=self.area):
@@ -158,6 +236,15 @@ class OperationPreview:
             self.close(from_timer=True)
             return None
         return POLL
+
+    def passing(self, result):
+        """Whether the result of settings that have changed again meanwhile is worth showing. The pointer moves faster
+        than the engine answers, so without it a drag showed nothing until the hand stopped. Not where the tool
+        matches the answer with its own state: several bodies, or lines that slide."""
+        return (result is not None and not self.error and self.request is not None and not self.copied
+                and not self.overlay_only and not self.peers and self.mirrors is None
+                and self.in_flight is not None and "edge_rates" not in result
+                and result.get("vertices") and self.in_flight.get("action") == self.request.get("action"))
 
     def take(self, request, *, wait=False):
         try:

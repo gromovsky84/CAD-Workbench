@@ -36,6 +36,14 @@ class EngineWorker:
             return False
         return self.job is None
 
+    def settle(self, seconds):
+        """Wait up to `seconds` for a computation nobody needs any more: OK pressed while an older preview is still
+        running would otherwise start a second engine process, which loads for longer than that preview takes."""
+        until = time.monotonic() + seconds
+        while (self.job is not None and self.job.abandoned and not self.job.ready()
+               and time.monotonic() < until):
+            time.sleep(0.004)
+
     def start(self, request):
         staged = self.path / "request.tmp"
         staged.write_text(json.dumps(request), encoding="utf-8")
@@ -64,6 +72,7 @@ class EngineRequest:
         self.worker = worker
         self.started = time.monotonic()
         self.abandoned = False
+        self.answered = False
 
     def ready(self):
         worker = self.worker
@@ -77,6 +86,7 @@ class EngineRequest:
             if not worker.response.is_file():
                 raise ValueError("The CAD engine stopped during the operation.")
             result = json.loads(worker.response.read_text(encoding="utf-8"))
+            self.answered = True
             if "error" in result:
                 raise ValueError(result["error"])
             return result

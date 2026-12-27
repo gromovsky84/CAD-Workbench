@@ -131,6 +131,17 @@ def solid_target(context):
     return obj, selection.index, obj.matrix_world @ center, normal
 
 
+def target_faces(context, face):
+    """All regions picked in the sketch, or on the fill of a finished one: `face`, the one with the arrow, first."""
+    editing = sketch_editor.session(context)
+    if editing is not None:
+        picked = editing.faces
+    else:
+        selection = context.window_manager.cad_workbench_selection
+        picked = selection.face_indices if selection.body == context.active_object else ()
+    return face, *(other for other in picked if other != face)
+
+
 def target(context):
     if not cad_interaction.in_workspace(context) or context.mode != "OBJECT" or context.region_data is None:
         return None
@@ -147,9 +158,7 @@ def target(context):
             return None
         model = viewport.geometry(context, obj)
         selection = context.window_manager.cad_workbench_selection
-        if selection.body == obj and len(selection.face_indices) > 1:
-            return None
-        face = selection.index if selection.body == obj and selection.single_face else 0
+        face = selection.index if selection.body == obj and selection.face_indices else 0
     if obj is None or model is None or not obj.visible_get(viewport=context.space_data):
         return None
     if not face:
@@ -202,7 +211,7 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
             return {"CANCELLED"}
         self.obj, self.face, point, local_normal = picked
         self.label = "Extrude Face" if self.solid_face else "Extrude Sketch"
-        self.faces = (self.face,)
+        self.faces = (self.face,) if self.solid_face else target_faces(context, self.face)
         selection = context.window_manager.cad_workbench_selection
         if self.solid_face:
             self.faces += tuple(face for face in selection.face_indices if face != self.face)
@@ -420,7 +429,7 @@ class CADWORKBENCH_OT_drag_extrusion(bpy.types.Operator):
         mode = ""
         if self.base is not None:
             mode = "   ·   Same Body (J)" if self.join else "   ·   New Body (J)"
-        count = f" · {len(self.faces)} faces" if len(self.faces) > 1 else ""
+        count = f" · {len(self.faces)} {'faces' if self.solid_face else 'regions'}" if len(self.faces) > 1 else ""
         if self.multi:
             names = {key: name for key, name, _ in sketch_ops.EXTRUDE_MODES}
             mode += f"   ·   {names[self.mode]} (R)"

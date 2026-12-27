@@ -14,8 +14,8 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from . import ADDON_ID, BOOLEANS, PRIMITIVES, PRIMITIVE_ICONS, WORKSPACE_KEY, release_engine, warm_engine
-from . import arrays, bridge, bridge_surface, cad_interaction, curve_cut, curves, direct_features, face_tools, sketch_editor, surface_edit, surfaces
-from . import snap_state
+from . import arrays, bridge, bridge_surface, cad_interaction, curve_cut, curves, direct_features, face_tools, mirror_curves, sketch_editor, surface_edit, surfaces
+from . import offset_tools, snap_state
 
 
 _subscriptions = object()
@@ -34,6 +34,8 @@ MODELING_SHORTCUTS = (
     ("L", True, "LOFT", "Loft", "loft"),
     ("T", False, "TRIM", "Trim", "trim_curve"),
     ("J", False, "SEW", "Sew Surfaces", "sew_surfaces"),
+    ("O", False, "OFFSET", "Offset Curve", "offset_curve"),
+    ("M", False, "MIRROR", "Mirror", "mirror"),
 )
 
 CURVE_BUTTONS = (
@@ -152,8 +154,12 @@ class CADWORKBENCH_MT_curves(bpy.types.Menu):
             commands.append(MenuCommand("Edit Spiral", "cad_workbench.spiral", "FORCE_VORTEX", {"target": active.name}))
         commands.extend((None, menu_heading("Edit"), MenuCommand("Trim (T)", "cad_workbench.trim_curve", "SCULPTMODE_HLT")))
         commands.append(MenuCommand("Join Curves (J)", "cad_workbench.join_curves", "AUTOMERGE_ON"))
-        commands.append(MenuCommand("Close Curve (F)", "cad_workbench.close_curve", "CURVE_BEZCIRCLE",
+        commands.append(MenuCommand("Close Curve (F)", "cad_workbench.close_curve", "CURVE_NCIRCLE",
                                     enabled=bool(curves.close_ends(context))))
+        commands.append(MenuCommand("Mirror (M)", "cad_workbench.mirror_curves", "MOD_MIRROR",
+                                    enabled=bool(mirror_curves.sources(context))))
+        commands.append(MenuCommand("Offset Curve (O)", "cad_workbench.offset_curve", "MOD_OFFSET",
+                                    enabled=offset_tools.shortcut_ready(context)))
         commands.append(MenuCommand("Edges to Curves", "cad_workbench.edges_to_curves", "OUTLINER_OB_CURVE",
                                     enabled=bool(curves.edge_copy_sources(context))))
         commands.append(MenuCommand("Bridge Curve", "cad_workbench.bridge_curve", "IPO_BEZIER",
@@ -173,8 +179,7 @@ class CADWORKBENCH_MT_curves(bpy.types.Menu):
                                         enabled=surfaces.available(context, "LOFT")))
             commands.append(MenuCommand("Done Sketch", "cad_workbench.finish_sketch", "CHECKMARK"))
             return commands
-        if sketch_editor.selected_workplane(context):
-            commands.append(MenuCommand("Sketch on Face", "cad_workbench.edit_sketch", "FACESEL", {"on_face": True}))
+        commands.append(MenuCommand("Sketch on Face", "cad_workbench.edit_sketch", "FACESEL", {"on_face": True}))
         commands.append(MenuCommand("Edit Sketch", "cad_workbench.edit_sketch", "CURVE_BEZCURVE"))
         obj = context.active_object
         if obj is not None and curves.REGION_KEY in obj:
@@ -184,7 +189,6 @@ class CADWORKBENCH_MT_curves(bpy.types.Menu):
                 commands.append(MenuCommand("Circle Radius", "cad_workbench.curve", "CURVE_BEZCIRCLE",
                                             {"kind": "CIRCLE", "target": obj.name}))
             commands.append(MenuCommand("Extrude Curve", "cad_workbench.extrude_curve", "EMPTY_ARROWS"))
-            commands.append(MenuCommand("Offset Curve", "cad_workbench.offset_curve", "MOD_OFFSET"))
             commands.append(MenuCommand("Rebuild from Curve", "cad_workbench.rebuild_curve", "FILE_REFRESH"))
         return commands
 
@@ -214,6 +218,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
             MenuCommand("Chamfer Edge", "cad_workbench.chamfer", "SHARPCURVE", enabled=current == "FILLET"),
             MenuCommand("Move Edges / Vertices (G)", "cad_workbench.move_topology", "EDGESEL",
                         enabled=bpy.ops.cad_workbench.move_topology.poll()),
+            MenuCommand("Move Cutout (G)", "cad_workbench.move_cutout", "FACESEL",
+                        enabled=bpy.ops.cad_workbench.move_cutout.poll()),
             MenuCommand("Extrude Face (E)", "cad_workbench.drag_extrusion", "EMPTY_ARROWS",
                         {"solid_face": True}, bool(planar and curves.REGION_KEY not in planar[0])),
             MenuCommand("Split Face", "cad_workbench.split_face", "SCULPTMODE_HLT",
@@ -246,7 +252,7 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
                         enabled=surfaces.available(context, "PATCH")),
             MenuCommand("Sew Surfaces (J)", "cad_workbench.sew_surfaces", "AUTOMERGE_ON",
                         enabled=surfaces.available(context, "SEW")),
-            MenuCommand("Offset Curve", "cad_workbench.offset_curve", "MOD_OFFSET"),
+            MenuCommand("Offset Curve (O)", "cad_workbench.offset_curve", "MOD_OFFSET"),
             MenuCommand("Thicken", "cad_workbench.thicken", "MOD_SOLIDIFY"),
             MenuCommand("Pipe", "cad_workbench.pipe", "MOD_SKIN", enabled=bpy.ops.cad_workbench.pipe.poll()),
             MenuCommand("Bridge Surface", "cad_workbench.bridge_surface", "SMOOTHCURVE",
@@ -255,8 +261,11 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
 
     @staticmethod
     def body_commands(context):
-        commands = [MenuCommand("Mirror", "cad_workbench.mirror", "MOD_MIRROR",
-                                enabled=cad_interaction.is_body(context.active_object))]
+        if mirror_curves.sources(context):
+            commands = [MenuCommand("Mirror (M)", "cad_workbench.mirror_curves", "MOD_MIRROR")]
+        else:
+            commands = [MenuCommand("Mirror (M)", "cad_workbench.mirror", "MOD_MIRROR",
+                                    enabled=cad_interaction.is_body(context.active_object))]
         commands.append(MenuCommand("Align by Surface", "cad_workbench.align_by_surface", "FACESEL",
                                     enabled=bpy.ops.cad_workbench.align_by_surface.poll()))
         icons = {"FUSE": "SELECT_EXTEND", "CUT": "SELECT_SUBTRACT", "COMMON": "SELECT_INTERSECT"}
@@ -271,6 +280,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
                                      {"kind": "RECTANGULAR"}, arrays.spatial_inputs(context, "RECTANGULAR")[0] is not None)))
         commands.append(MenuCommand("Center Origin", "cad_workbench.center_curve_origin", "PIVOT_BOUNDBOX",
                                     enabled=bpy.ops.cad_workbench.center_curve_origin.poll()))
+        commands.append(MenuCommand("Separate Bodies", "cad_workbench.separate_bodies", "OUTLINER_OB_EMPTY",
+                                    enabled=bpy.ops.cad_workbench.separate_bodies.poll()))
         return commands
 
     @staticmethod
@@ -284,14 +295,14 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
         # topology: Fillet, Push, Chamfer, Move, Extrude, Split Face, Loop Split, Cut / Split Body, Remove Face,
         # Shell, Edges to Curves, Edit Surface, Remove Cut. surface: Loft, Revolve, Patch, Sew, Offset Curve, Thicken, Pipe,
         # Bridge Surface.
-        # body: Mirror, Align, Union, Cut, Intersection, separator, four arrays, Center Origin.
+        # body: Mirror, Align, Union, Cut, Intersection, separator, four arrays, Center Origin, Separate.
         return [
             [menu_heading("Edges & Faces"), *topology[:7], topology[8], topology[12],
              menu_heading("Solid"), topology[9], topology[7]],
             [menu_heading("Surfaces"), *surface[:4], surface[7], topology[11], surface[5], surface[6],
              menu_heading("Curves"), surface[4], topology[10]],
             [menu_heading("Transform"), *body[:2], body[10], menu_heading("Boolean"), *body[2:5],
-             menu_heading("Array"), *body[6:10]],
+             menu_heading("Array"), *body[6:10], body[11]],
         ]
 
     @staticmethod
@@ -464,7 +475,8 @@ class CADWORKBENCH_MT_sketch_actions(bpy.types.Menu):
     @staticmethod
     def commands(context):
         commands = [tangent_arc_command(), *(command for command in CADWORKBENCH_MT_curves.commands(context)
-                    if command and command.operator in {"cad_workbench.trim_curve", "cad_workbench.extrude_sketch_region",
+                    if command and command.operator in {"cad_workbench.trim_curve", "cad_workbench.offset_curve",
+                                                        "cad_workbench.extrude_sketch_region",
                                                         "cad_workbench.spiral"})]
         if bpy.ops.cad_workbench.move_curve_point.poll():
             commands.insert(0, MenuCommand("Move Curve Point (G)", "cad_workbench.move_curve_point", "EMPTY_ARROWS"))
@@ -490,14 +502,15 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
             if curves.is_profile(obj) and curves.CIRCLE_KEY in obj:
                 commands.insert(0, MenuCommand("Circle Radius", "cad_workbench.curve", "CURVE_BEZCIRCLE",
                                                {"kind": "CIRCLE", "target": obj.name}))
-            commands.extend(command for command in CADWORKBENCH_MT_modify.surface_commands(context) if command.enabled)
+            commands.extend(command for command in CADWORKBENCH_MT_modify.surface_commands(context)
+                            if command.enabled and command.operator != "cad_workbench.offset_curve")
             return commands
         elif obj is not None and obj.select_get() and cad_interaction.is_body(obj):
             commands = [command for command in CADWORKBENCH_MT_modify.topology_commands(context) if command.enabled]
             commands.extend(command for command in CADWORKBENCH_MT_modify.surface_commands(context) if command.enabled)
             if sketch_editor.selected_workplane(context):
                 commands.append(MenuCommand("Sketch on Face", "cad_workbench.edit_sketch", "FACESEL", {"on_face": True}))
-            commands.append(MenuCommand("Mirror", "cad_workbench.mirror", "MOD_MIRROR"))
+            commands.append(MenuCommand("Mirror (M)", "cad_workbench.mirror", "MOD_MIRROR"))
             from . import mirror
 
             if mirror.MIRROR_KEY in obj and mirror.settings_of(obj)["mode"] != "MERGE":
@@ -510,6 +523,8 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
                                 if command and command.operator == "cad_workbench.boolean")
             if bpy.ops.cad_workbench.move_vertex.poll():
                 commands.append(context_quick_action(context))
+            if bpy.ops.cad_workbench.separate_bodies.poll():
+                commands.append(MenuCommand("Separate Bodies", "cad_workbench.separate_bodies", "OUTLINER_OB_EMPTY"))
             commands.extend((MenuCommand("Move CAD (G)", "cad_workbench.move_body", "EMPTY_ARROWS",
                                          enabled=bpy.ops.cad_workbench.move_body.poll()),
                              MenuCommand("Duplicate CAD (Shift+D)", "cad_workbench.duplicate_body", "DUPLICATE",
@@ -719,7 +734,7 @@ class CADWORKBENCH_OT_context_menu(bpy.types.Operator):
         try:
             run_menu_command(context, command)
         except RuntimeError as error:
-            self.report({"WARNING"}, str(error))
+            self.report({"WARNING"}, error_text(error))
         return {"FINISHED"}
 
 
@@ -738,6 +753,11 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         operation = self.operation
         if active_tool_label(context) == "Trim":
             return {"CANCELLED"}
+        if (operation == "OFFSET" and context.selected_objects
+                and not any(map(cad_interaction.is_cad, context.selected_objects))):
+            return {"PASS_THROUGH"}   # ordinary Blender objects keep Blender's O (Proportional Editing)
+        if operation == "MIRROR":
+            return self.mirror(context)
         # J joins whatever is selected: curves into one contour, surfaces into one body. F closes an open curve
         # or connects two picked curve ends; anything else F gets is a boundary to patch.
         curve_tool = ("join_curves" if operation == "SEW" and curves.join_sources(context) else
@@ -745,14 +765,14 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         if curve_tool is not None:
             if menu_is_open(context):
                 bpy.ops.cad_workbench.close_dock()
-            try:
-                outcome = getattr(bpy.ops.cad_workbench, curve_tool)("EXEC_DEFAULT", True)
-            except RuntimeError as error:
-                self.report({"WARNING"}, str(error))
-                return {"CANCELLED"}
-            return {"CANCELLED"} if "CANCELLED" in outcome else {"FINISHED"}
-        if operation != "TRIM" and not surfaces.available(context, operation):
-            info = {"LOFT": surfaces.LOFT_SELECTION, "PATCH": surfaces.PATCH_SELECTION}.get(
+            return self.start(curve_tool, "EXEC_DEFAULT", True)
+        if operation == "OFFSET":
+            ready = offset_tools.shortcut_ready(context)
+        else:
+            ready = operation == "TRIM" or surfaces.available(context, operation)
+        if not ready:
+            info = {"LOFT": surfaces.LOFT_SELECTION, "PATCH": surfaces.PATCH_SELECTION,
+                    "OFFSET": "Select a curve, a planar face or edges of a CAD body, then press O to offset."}.get(
                 operation, "Select at least two curves with matching ends, or two open CAD bodies whose edges meet, then press J.")
             if operation == "PATCH" and sketch_editor.session(context) is not None:
                 info = "Pick the two ends of an open curve (Shift-click), or one whole open curve, then press F to close it."
@@ -761,8 +781,34 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         if menu_is_open(context):
             bpy.ops.cad_workbench.close_dock()
         operator = next(action for _, _, kind, _, action in MODELING_SHORTCUTS if kind == operation)
-        outcome = getattr(bpy.ops.cad_workbench, operator)("INVOKE_DEFAULT", operation == "PATCH")
+        return self.start(operator, "INVOKE_DEFAULT", operation == "PATCH")
+
+    def start(self, operator, *call):
+        """Run a tool. When it refuses the selection, its message is shown as a hint, not as a Python traceback."""
+        try:
+            outcome = getattr(bpy.ops.cad_workbench, operator)(*call)
+        except RuntimeError as error:
+            self.report({"WARNING"}, error_text(error))
+            return {"CANCELLED"}
         return {"CANCELLED"} if "CANCELLED" in outcome else {"FINISHED"}
+
+    def mirror(self, context):
+        """M mirrors the selected curves, or the active body. With ordinary Blender objects selected the key goes on
+        to Blender (Move to Collection)."""
+        active, editing = context.active_object, sketch_editor.session(context) is not None
+        if mirror_curves.sources(context):
+            operator = "mirror_curves"
+        elif not editing and cad_interaction.is_body(active) and active.select_get():
+            operator = "mirror"
+        elif context.selected_objects and not any(map(cad_interaction.is_cad, context.selected_objects)):
+            return {"PASS_THROUGH"}
+        else:
+            self.report({"INFO"}, "Select the curves to mirror, then press M." if editing
+                        else "Select curves or a CAD body to mirror, then press M.")
+            return {"CANCELLED"}
+        if menu_is_open(context):
+            bpy.ops.cad_workbench.close_dock()
+        return self.start(operator, "INVOKE_DEFAULT")
 
 
 DOCK_ICONS = {
@@ -834,6 +880,14 @@ def mirror_wings():
             *(((8, y), (8, y + 2)) for y in (0.5, 4.8, 9.2, 13.5)))
 
 
+def closing_circle(radius=6.4, end=0.3 * pi, dot=1.1):
+    """Close Curve: an open circle, a dot on each of its two ends, and the missing part between them dashed."""
+    ends = ((8 + radius * cos(a), 8 + radius * sin(a)) for a in (end, -end))
+    return (arc_path(8, 8, radius, radius, end, 2 * pi - end),
+            *(arc_path(x, y, size, size) for x, y in ends for size in (dot, dot / 2)),
+            *(arc_path(8, 8, radius, radius, a - 0.055 * pi, a + 0.055 * pi) for a in (0.1 * pi, -0.1 * pi)))
+
+
 TRIM_GLYPH = (
     arc_path(4, 3, 2.5, 2.5), arc_path(12, 3, 2.5, 2.5),
     ((5.5, 5), (14, 15)), ((10.5, 5), (2, 15)),
@@ -860,6 +914,7 @@ COMMAND_GLYPHS = {
     "IPO_LINEAR": (((1, 3), (6, 11), (10, 6), (15, 14)),),
     "MESH_PLANE": (((1, 3), (15, 3), (15, 13), (1, 13), (1, 3)),),
     "CURVE_BEZCIRCLE": (arc_path(8, 8, 7, 7),),
+    "CURVE_NCIRCLE": closing_circle(),     # Close Curve
     "SPHERECURVE": (arc_path(8, 4, 7, 8, 0, pi),),
     "CURVE_BEZCURVE": DOCK_ICONS[CADWORKBENCH_MT_curves],
     "MOD_SCREW": (((8, 1), (8, 16)), ((10, 15), (13, 12), (13, 10), (11, 8)),
@@ -1087,6 +1142,11 @@ def dock_action(context, location):
     return button if button is not None else popup_hit(context, location)
 
 
+def error_text(error):
+    """The message of an operator called from Python that failed: Blender puts "Error: " in front of it."""
+    return str(error).strip().removeprefix("Error: ")
+
+
 def run_menu_command(context, command):
     if command is None or not command.available():
         return
@@ -1137,7 +1197,7 @@ class CADWORKBENCH_OT_dock_click(bpy.types.Operator):
             try:
                 run_menu_command(context, menu_layout(context)[1][action][0])
             except RuntimeError as error:
-                self.report({"WARNING"}, str(error))
+                self.report({"WARNING"}, error_text(error))
         context.region.tag_redraw()
         return {"FINISHED"}
 
@@ -1184,7 +1244,7 @@ class CADWORKBENCH_OT_navigate_dock(bpy.types.Operator):
             try:
                 run_menu_command(context, rows[current][0])
             except RuntimeError as error:
-                self.report({"WARNING"}, str(error))
+                self.report({"WARNING"}, error_text(error))
         context.region.tag_redraw()
         return {"FINISHED"}
 
@@ -1223,6 +1283,61 @@ def rounded_rect(shader, x, y, width, height, radius, color):
     shader.bind()
     shader.uniform_float("color", color)
     batch_for_shader(shader, "TRIS", {"pos": points}).draw(shader)
+
+
+def rounded_border(shader, x, y, width, height, radius, thickness, color):
+    """Outline of a rounded_rect only, so a translucent background can sit inside it without the border showing through."""
+    corners = ((x + width - radius, y + height - radius), (x + radius, y + height - radius),
+               (x + radius, y + radius), (x + width - radius, y + radius))
+    inner = radius - thickness
+    edge = []
+    for corner, (cx, cy) in enumerate(corners):
+        for step in range(7):
+            c, s = cos((corner + step / 6) * pi / 2), sin((corner + step / 6) * pi / 2)
+            edge.append(((cx + radius * c, cy + radius * s), (cx + inner * c, cy + inner * s)))
+    points = [point for (a, b), (c, d) in pairwise([*edge, edge[0]]) for point in (a, c, d, a, d, b)]
+    shader.bind()
+    shader.uniform_float("color", color)
+    batch_for_shader(shader, "TRIS", {"pos": points}).draw(shader)
+
+
+# On-screen dimensions (length, angle, radius, array distance): a small translucent panel in the menus' style.
+READOUT_TEXT = 10
+READOUT_ROW = 17
+READOUT_PADDING = 7
+READOUT_OPACITY = 0.6
+READOUT_GREEN = (0.69, 1.0, 0.30, 1.0)
+
+
+def readout_size(texts, scale):
+    blf.size(0, READOUT_TEXT * scale)
+    width = max(blf.dimensions(0, text)[0] for text in texts)
+    return width + 2 * READOUT_PADDING * scale, (READOUT_ROW * len(texts) + 2) * scale
+
+
+def draw_readout(shader, rows, x, y, scale):
+    """Dimension rows (text, state) in one panel with its lower left corner at x, y; the text is always opaque.
+
+    States: 'live' follows the mouse, 'active' takes the next typed digit, 'typing' is being typed, 'locked' is fixed,
+    'snap' names what the cursor has caught.
+    """
+    width, height = readout_size([text for text, _ in rows], scale)
+    line = max(1.0, scale)
+    rounded_rect(shader, x + line, y + line, width - 2 * line, height - 2 * line, 5 * scale - line,
+                 ui_color("background", READOUT_OPACITY * panel_opacity()))
+    rounded_border(shader, x, y, width, height, 5 * scale, line, ui_color("border", 0.6 * panel_opacity()))
+    digit = blf.dimensions(0, "0")[1]
+    text_color = (*ui_color("text")[:3], 1.0)
+    for index, (text, state) in enumerate(rows):
+        bottom = y + height - scale - READOUT_ROW * scale * (index + 1)
+        # A lone value needs no mark for where typing goes; among several the active one is tinted.
+        if state == "typing" or state == "active" and len(rows) > 1:
+            rounded_rect(shader, x + 2 * line, bottom + scale, width - 4 * line, (READOUT_ROW - 2) * scale, 3.5 * scale,
+                         ui_color("active", 1.0 if state == "typing" else 0.4))
+        blf.color(0, *(READOUT_GREEN if state in {"locked", "snap"} else text_color))
+        blf.position(0, x + READOUT_PADDING * scale, bottom + (READOUT_ROW * scale - digit) / 2, 0)
+        blf.draw(0, text)
+    gpu.state.blend_set("ALPHA")
 
 
 def draw_dock_lines(shader, paths, x, y, scale, color):
@@ -1599,6 +1714,7 @@ def register():
             )
             object_shortcuts, view_shortcuts = [], []
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_body", "G", "PRESS", head=True))
+            object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_cutout", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_topology", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_vertex", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_curve_point", "G", "PRESS", head=True))

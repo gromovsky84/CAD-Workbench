@@ -5,7 +5,6 @@ from collections import defaultdict
 import json
 from math import cos, sin, tau
 
-import blf
 import bpy
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 import gpu
@@ -25,11 +24,6 @@ GUIDE_COLORS = {
     "H": (1.0, 0.38, 0.45, 1.0), "V": (0.59, 0.86, 0.34, 1.0), "EXTENSION": (0.81, 0.70, 1.0, 1.0),
     "PERPENDICULAR": (1.0, 0.72, 0.29, 1.0), "PARALLEL": (1.0, 0.72, 0.29, 1.0), "ANGLE": (0.40, 0.84, 1.0, 1.0),
     "ALIGN": (0.75, 0.80, 0.86, 1.0),
-}
-INPUT_COLORS = {   # text, background of the typed-value fields
-    "active": ((1.0, 1.0, 1.0, 1.0), (0.13, 0.36, 0.62, 0.95)),
-    "locked": (SNAP_COLOR, (0.04, 0.06, 0.08, 0.92)),
-    "live": ((0.78, 0.82, 0.88, 1.0), (0.04, 0.06, 0.08, 0.85)),
 }
 
 
@@ -95,25 +89,13 @@ def draw_typed_input(shader, context, project, typed, scale):
     world, rows = typed
     if not rows or (pixel := project(world)) is None:
         return
-    blf.size(0, 12 * scale)
-    texts = [f"{name}  {text}" for name, text, _ in rows]
-    width = max(blf.dimensions(0, text)[0] for text in texts)
-    height = blf.dimensions(0, "0|")[1]
-    padding = 5 * scale
-    step = height + 2 * padding + 2 * scale
-    x = max(padding, min(pixel.x + 18 * scale, context.region.width - width - 2 * padding))
-    top = pixel.y - 22 * scale - height
-    if top - step * (len(rows) - 1) < padding:
-        top = pixel.y + 30 * scale + step * (len(rows) - 1)
-    for index, (text, (_, _, state)) in enumerate(zip(texts, rows)):
-        y = top - step * index
-        color, background = INPUT_COLORS[state]
-        left, right, bottom, upper = x - padding, x + width + padding, y - padding, y + height + padding
-        solid_pixels(shader, [(left, bottom), (right, bottom), (right, upper),
-                              (left, bottom), (right, upper), (left, upper)], background)
-        blf.color(0, *color)
-        blf.position(0, x, y, 0)
-        blf.draw(0, text)
+    rows = [(f"{name}  {text}", state) for name, text, state in rows]
+    width, height = cad_ui.readout_size([text for text, _ in rows], scale)
+    x = max(0, min(pixel.x + 14 * scale, context.region.width - width))
+    y = pixel.y - 16 * scale - height
+    if y < 0:
+        y = pixel.y + 30 * scale   # above the cursor, clear of the snap label
+    cad_ui.draw_readout(shader, rows, x, y, scale)
 
 
 def draw_feedback():
@@ -124,9 +106,10 @@ def draw_feedback():
     pending = snapping.axis_cue(context) or curves.pending_snap(context)
     guide = curves.pending_guide(context)
     typed = curves.pending_input(context)
+    touches = curves.pending_touches(context)
     trim = sketch_ops.trim_marker(context)
     cut = face_tools.cut_line(context)
-    if editing is None and pending is None and guide is None and trim is None and cut is None and typed is None:
+    if editing is None and pending is None and guide is None and trim is None and cut is None and typed is None and not touches:
         return
 
     def project(point):
@@ -161,23 +144,20 @@ def draw_feedback():
             for vertex in ring_vertices(pixel, 6 * scale, 4 * scale)
         ]
         solid_pixels(shader, marks, CONNECTED_COLOR)
+        solid_pixels(shader, [
+            vertex for point in touches if (pixel := project(point)) is not None
+            for outer, inner in ((6, 4.5), (2.2, 0)) for vertex in ring_vertices(pixel, outer * scale, inner * scale)
+        ], GUIDE_COLORS["TANGENT"])
         if typed is not None:
             draw_typed_input(shader, context, project, typed, scale)
         if pending is None or (pixel := project(pending[0])) is None:
             return
         solid_pixels(shader, ring_vertices(pixel, 9 * scale, 7.5 * scale), SNAP_COLOR)
         message = pending[1]
-        blf.size(0, 12 * scale)
-        width, height = blf.dimensions(0, message)
-        padding = 6 * scale
-        x = min(pixel.x + 13 * scale, context.region.width - width - 2 * padding)
-        y = min(pixel.y + 11 * scale, context.region.height - height - 2 * padding)
-        left, right, bottom, top = x - padding, x + width + padding, y - padding, y + height + padding
-        solid_pixels(shader, [(left, bottom), (right, bottom), (right, top),
-                              (left, bottom), (right, top), (left, top)], (0.04, 0.06, 0.08, 0.90))
-        blf.color(0, *SNAP_COLOR)
-        blf.position(0, x, y, 0)
-        blf.draw(0, message)
+        width, height = cad_ui.readout_size([message], scale)
+        x = max(0, min(pixel.x + 14 * scale, context.region.width - width))
+        y = min(pixel.y + 6 * scale, context.region.height - height)
+        cad_ui.draw_readout(shader, [(message, "snap")], x, y, scale)
     finally:
         gpu.state.blend_set(previous_blend)
 

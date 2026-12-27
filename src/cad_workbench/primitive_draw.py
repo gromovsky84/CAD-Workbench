@@ -106,14 +106,14 @@ def plane_point(context, event, frame, *, exact, project=False):
     else:
         clear_grid(context.area.as_pointer())
     if hit := snapping.spatial_hit(context, event, exact=exact, active=object_modes, visible_only=True,
-                                    curved_face=not project):
+                                    curved_face=not project, mesh_normal=not project):
         point, label, normal = hit[:3]
-        surface = hit[3] if not project else None
+        surface, on_mesh = hit[3:] if not project else (None, False)
         if project:
             local = frame.inverted_safe() @ point
             point = frame @ Vector((local.x, local.y, 0))
         snapping.show_axis_cue(context, point, label)
-        return point, normal, surface
+        return point, normal, surface, on_mesh
     point = curves.plane_point(context, event, frame)
     if point is None:
         snapping.show_axis_cue(context)
@@ -124,19 +124,23 @@ def plane_point(context, event, frame, *, exact, project=False):
         snapping.show_axis_cue(context, world, "Grid")
     else:
         snapping.show_axis_cue(context)
-    return world, None, None
+    return world, None, None, False
 
 
 def placement_frame(context, event, frame, *, exact):
     hit = plane_point(context, event, frame, exact=exact)
     if hit is None:
         return None, None
-    point, normal, surface = hit
+    point, normal, surface, on_mesh = hit
     if exact and surface and (accurate := snapping.exact_surface(context, surface, point)):
         point, normal = accurate
         snapping.show_axis_cue(context, point, "Face")
     if not context.scene.cad_workbench_primitive_align_surface:
         normal = surface = None
+    if on_mesh and normal is not None:
+        frame = sketch_editor.mesh_plane(context, point, normal)
+        frame.translation = point
+        return frame, None
     frame = (normal.to_track_quat("Z", "Y").to_matrix().to_4x4()
              if normal is not None and normal.length_squared > 1e-12 else frame.copy())
     frame.translation = point

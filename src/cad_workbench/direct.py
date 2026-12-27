@@ -13,6 +13,7 @@ from mathutils import Vector
 from . import (
     DIMENSIONS_KEY,
     DIRECT_KEY,
+    ORIGIN_KEY,
     PRIMITIVE_KEY,
     WORKSPACE_KEY,
     build_primitive,
@@ -56,6 +57,12 @@ def selected_cylinder_face(context):
     return face if obj is not None and obj.select_get() and face.object_name == obj.name else None
 
 
+def own_cylinder(obj):
+    """((radius, height), bottom) in mm, the bottom measured from the object's own origin."""
+    dimensions, bottom = cylinder_dimensions(obj[DIMENSIONS_KEY], direct_steps(obj))
+    return dimensions, bottom - (obj[ORIGIN_KEY][2] if ORIGIN_KEY in obj else 0.0)
+
+
 def update_cylinder(context, obj, steps):
     result = build_primitive(context, "CYLINDER", obj[DIMENSIONS_KEY], steps)
     rebuild_history(context, {obj: result})
@@ -69,7 +76,7 @@ def offset_axis(face):
 
 
 def handle_location(context, obj, face):
-    dimensions, bottom = cylinder_dimensions(obj[DIMENSIONS_KEY], direct_steps(obj))
+    dimensions, bottom = own_cylinder(obj)
     radius, height = dimensions
     scale = millimeters_per_unit(context.scene)
     if face.kind == "TOP":
@@ -105,7 +112,7 @@ def cylinder_handle_pose(context, obj, face):
     axis = offset_axis(face)
     if face.kind != "RADIUS":
         return point, obj.matrix_world.to_3x3() @ axis
-    (radius, height), bottom = cylinder_dimensions(obj[DIMENSIONS_KEY], direct_steps(obj))
+    (radius, height), bottom = own_cylinder(obj)
     scale = millimeters_per_unit(context.scene)
     center = Vector((0, 0, (bottom + height * face.height_fraction) / scale))
     return radial_handle(context, obj, center, Vector((0, 0, 1)), axis * (radius / scale))
@@ -126,7 +133,7 @@ def set_cylinder_face(context, obj, point, normal, surface_type=None):
     else:
         face.kind = "RADIUS"
         face.radial = Vector((point.x, point.y)).normalized()
-        (_, height), bottom = cylinder_dimensions(obj[DIMENSIONS_KEY], direct_steps(obj))
+        (_, height), bottom = own_cylinder(obj)
         fraction = (point.z * millimeters_per_unit(context.scene) - bottom) / height
         face.height_fraction = max(0.0, min(1.0, fraction))
 
@@ -161,9 +168,8 @@ class CADWORKBENCH_OT_pick_face(bpy.types.Operator):
         if not (0 <= coord[0] < region.width and 0 <= coord[1] < region.height):
             return {"RUNNING_MODAL"}
         region_3d = context.space_data.region_3d
-        origin = view3d_utils.region_2d_to_origin_3d(region, region_3d, coord)
-        ray = view3d_utils.region_2d_to_vector_3d(region, region_3d, coord)
         from . import viewport
+        origin, ray = viewport.mouse_ray(region, region_3d, coord)
         hit = viewport.ray_cast(obj, viewport.geometry(context, obj), origin, ray)
         if hit is None:
             return {"RUNNING_MODAL"}
@@ -230,7 +236,7 @@ class CADWORKBENCH_OT_face_offset(bpy.types.Operator):
         self.snap_origin = point
         self.snap_axis, self.snap_unit = snapping.face_snap_axis(obj.matrix_world, offset_axis(face), self.scale)
         self.snap_pointer = None
-        (self.radius, self.height), self.bottom = cylinder_dimensions(obj[DIMENSIONS_KEY], steps)
+        (self.radius, self.height), self.bottom = own_cylinder(obj)
         test_distance = max(self.radius, self.height)
         end = point + world_axis * (test_distance / self.scale)
         first = view3d_utils.location_3d_to_region_2d(context.region, context.region_data, point)
@@ -377,11 +383,13 @@ class CADWORKBENCH_GGT_face(bpy.types.GizmoGroup):
 
     @classmethod
     def poll(cls, context):
-        from . import cad_ui
+        from . import cad_ui, move_topology
 
         return bool(context.workspace.get(WORKSPACE_KEY) and selected_cylinder_face(context)
+                    and move_topology.cutout_pin(context) is None
                     and not cad_ui.menu_is_open(context)
-                    and cad_ui.active_tool_label(context) not in {"Extrude Face", "Split Face", "Edit Surface", "Move Vertex"})
+                    and cad_ui.active_tool_label(context) not in {"Extrude Face", "Split Face", "Edit Surface", "Move Vertex",
+                                                                     "Move Cutout"})
 
     def setup(self, context):
         arrow = self.gizmos.new("GIZMO_GT_arrow_3d")

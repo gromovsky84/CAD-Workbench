@@ -6,7 +6,7 @@ from itertools import pairwise
 
 import bpy
 from bpy.props import BoolProperty, IntProperty
-from bpy_extras.view3d_utils import location_3d_to_region_2d, region_2d_to_location_3d
+from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Matrix, Vector
 
 from . import BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, SURFACE_KEY, millimeters_per_unit, rebuild_history
@@ -15,12 +15,108 @@ from . import cad_interaction, curves, face_tools, sketch_editor, snapping, view
 
 _move_gizmo = {}
 _move_axes = {}   # area pointer -> axis (0, 1, 2) a running move is locked to with X / Y / Z
+_move_frames = {}   # area pointer -> the axes (3x3) that running move goes along
+_curve_shape = [None, None]   # the last curve geometry asked about and its `curve_shape`
 _moving = {}   # area -> {session uid: world matrix before the move}
 
 
 def locked_axis(context):
     """The axis a running move in this area is locked to, or None: the gizmo then shows only that arrow."""
     return _move_axes.get(context.area.as_pointer()) if context.area is not None else None
+
+
+def own_axes(matrix):
+    """The directions of an object's X, Y and Z in the world as the columns of a 3x3, or None for a flattened object."""
+    columns = [column.normalized() for column in matrix.to_3x3().col]
+    return Matrix(columns).transposed() if all(column.length_squared for column in columns) else None
+
+
+def curve_shape(model):
+    """("LINE", direction) of a straight curve, ("FLAT", normal) of one in a plane, in its own space, else None."""
+    if _curve_shape[0] is model:
+        return _curve_shape[1]
+    points = [point for path in model.edges for point in path]
+    shape = None
+    if points:
+        start = points[0]
+        span = max((point - start for point in points), key=lambda offset: offset.length_squared)
+        size = span.length
+        cross = max((span.cross(point - start) for point in points), key=lambda offset: offset.length_squared)
+        if size and cross.length <= 1e-4 * size * size:
+            shape = "LINE", span / size
+        elif size:
+            normal = cross.normalized()
+            if all(abs((point - start).dot(normal)) <= 1e-4 * size for point in points):
+                shape = "FLAT", normal
+    _curve_shape[:] = model, shape
+    return shape
+
+
+def local_axes(context, obj):
+    """`own_axes` of an object, turned for a curve to the shape it has inside its object: Z is the normal of a flat
+    curve's plane, X runs along a straight line. A line along one of the object's axes keeps them."""
+    axes = own_axes(obj.matrix_world)
+    if axes is None or not curves.is_profile(obj) or curves.CIRCLE_KEY in obj:   # a circle lies in its own XY
+        return axes
+    model = viewport.geometry(context, obj)
+    kind, vector = model is not None and curve_shape(model) or (None, None)
+    if kind is None:
+        return axes
+    if kind == "LINE":
+        x = (obj.matrix_world.to_3x3() @ vector).normalized()
+        if any(abs(x.dot(own)) > 1 - 1e-7 for own in axes.col):
+            return axes
+        if x.dot(max(axes.col, key=lambda own: abs(x.dot(own)))) < 0:
+            x.negate()
+        z = axes.col[2] if abs(x.dot(axes.col[2])) < .999 else axes.col[0]
+        z = (z - x * z.dot(x)).normalized()
+    else:
+        if abs(vector.z) > 1 - 1e-7:
+            return axes
+        z = (obj.matrix_world.to_3x3().inverted_safe().transposed() @ vector).normalized()
+        facing = z.dot(axes.col[2])
+        if facing < -1e-4 or abs(facing) <= 1e-4 and max(z, key=abs) < 0:
+            z.negate()
+        x = axes.col[0] if abs(z.dot(axes.col[0])) < .999 else axes.col[1]
+        x = (x - z * x.dot(z)).normalized()
+    return Matrix((x, z.cross(x), z)).transposed()
+
+
+def same_axes(a, b):
+    return all((one - other).length < 1e-6 for one, other in zip(a.col, b.col))
+
+
+def move_frames(context, obj):
+    """The axes X / Y / Z stand for, as Transform Orientation in Blender's header says: [(axes, name), ...].
+
+    The first frame is the chosen orientation; the second, for the same key pressed again, is Local after Global
+    and Global after any other, as in Blender. Aligned with the world, both are the same and there is only one.
+    """
+    world, local = Matrix.Identity(3), local_axes(context, obj)
+    slot = context.scene.transform_orientation_slots[0]
+    if slot.type in {"LOCAL", "NORMAL"}:   # Normal is Local for whole objects
+        chosen = local, "Local"
+    elif slot.type == "CURSOR":
+        chosen = own_axes(context.scene.cursor.matrix), "Cursor"
+    elif slot.type == "VIEW" and context.region_data is not None:
+        chosen = context.region_data.view_rotation.to_matrix(), "View"
+    elif slot.type == "PARENT" and context.active_object is not None and context.active_object.parent is not None:
+        chosen = own_axes(context.active_object.parent.matrix_world), "Parent"
+    elif slot.custom_orientation is not None:
+        chosen = own_axes(slot.custom_orientation.matrix), slot.custom_orientation.name
+    else:
+        chosen = world, "Global"
+    if chosen[0] is None or same_axes(chosen[0], world):
+        chosen = world, "Global"   # exact axes, without the rounding of an object's matrix
+    other = (local, "Local") if chosen[1] == "Global" else (world, "Global")
+    return [chosen] if other[0] is None or same_axes(chosen[0], other[0]) else [chosen, other]
+
+
+def next_axis(axis, turn, pressed, frames):
+    """Axis and frame number after X / Y / Z: the same key goes through the frames, then frees the move."""
+    if axis != pressed:
+        return pressed, 0
+    return (axis, turn + 1) if turn + 1 < len(frames) else (None, 0)
 
 
 def move_selection(context):
@@ -39,9 +135,17 @@ def pointer_position(context, event):
 
 
 def view_plane_offset(region, view, start, mouse, origin):
-    at = region_2d_to_location_3d(region, view, mouse, origin)
-    before = region_2d_to_location_3d(region, view, start, origin)
-    return at - before
+    """The world offset between two screen points, in the plane through `origin` that faces the view.
+
+    Taken from the projection's scale, not as a difference of two region_2d_to_location_3d() points: those come
+    from a point on the near clip plane, and far from the world origin or with a small Clip Start a pixel there
+    is below float32 precision, so the offset came out as zero at some view angles.
+    """
+    depth = (view.perspective_matrix @ origin.to_4d()).w
+    window, axes = view.window_matrix, view.view_matrix
+    right = 2 * (mouse[0] - start[0]) * depth / (region.width * window[0][0])
+    up = 2 * (mouse[1] - start[1]) * depth / (region.height * window[1][1])
+    return axes[0].xyz * right + axes[1].xyz * up
 
 
 def movement_pivot(context, obj):
@@ -76,12 +180,16 @@ def auto_move_gizmo(context):
 
 
 def body_axis_projection(region, view, pivot, direction):
-    center = location_3d_to_region_2d(region, view, pivot)
-    if center is None:
+    """How far a move along `direction` by one pixel's world size goes on screen, and that size."""
+    at = view.perspective_matrix @ pivot.to_4d()
+    if at.w <= 0:
         return None, 0.0
-    step = view_plane_offset(region, view, center, center + Vector((1, 0)), pivot).length
-    tip = location_3d_to_region_2d(region, view, pivot + direction * step)
-    return (tip - center if tip is not None else None), step
+    step = view_plane_offset(region, view, (0, 0), (1, 0), pivot).length
+    along = view.window_matrix @ (view.view_matrix.to_3x3() @ direction).to_4d()
+    along -= view.window_matrix.col[3]   # a direction, not a point: w = 0
+    scale = step / (2 * at.w * at.w)
+    return Vector(((along.x * at.w - at.x * along.w) * region.width * scale,
+                   (along.y * at.w - at.y * along.w) * region.height * scale)), step
 
 
 def screen_axis_distance(region, view, start, mouse, origin, direction):
@@ -150,7 +258,17 @@ def finish_transform(context, originals, moved):
     context.view_layer.update()
     changed = {obj for obj, matrix in originals.items() if obj.matrix_world != matrix}
     if changed:
-        rebuild_history(context, {}, moved=moved)
+        sketches = sketch_editor.MovedCurves(context, originals)
+        try:
+            rebuild_history(context, {}, moved=set(moved) | sketches.carried,
+                            shift=(0, 0, 0) if sketches.numbered else None)
+        except Exception as error:
+            sketches.restore()
+            if sketches.numbered and "Could not safely identify the original face" in str(error):
+                raise ValueError("A body is extruded from this curve. Move the body, or all curves of the sketch "
+                                 "together.") from error
+            raise
+        sketches.settle()
     return bool(changed)
 
 
@@ -188,7 +306,9 @@ class MoveModal:
         self.geometry = None if locked else MoveGeometry(context, selected)
         self.pointer = pointer_position(context, event)
         self.last_pointer = snapping.pointer_event(event)
-        self.axis = axis
+        self.axis, self.turn = axis, 0
+        # All selected objects go along the active one's axes, so they stay as they are to each other.
+        self.frames = move_frames(context, context.active_object)
         self.dragging_handle = drag
         self.typed = ""
         cad_ui.set_active_tool(context, self.move_label)
@@ -197,13 +317,16 @@ class MoveModal:
         return {"RUNNING_MODAL"}
 
     def move_header(self):
-        return f"{self.move_label} · Hold Ctrl to snap · X / Y / Z to constrain"
+        again = f" (twice: {self.frames[1][1]})" if len(self.frames) > 1 else ""
+        return f"{self.move_label} · Hold Ctrl to snap · X / Y / Z to constrain{again}"
 
     def reposition(self, context, event, *, exact):
+        axes, frame = self.frames[self.turn]
         _move_axes[self.area.as_pointer()] = self.axis
+        _move_frames[self.area.as_pointer()] = axes
         region, view = context.region, context.region_data
         mouse = pointer_position(context, event)
-        direction = None if self.axis is None else Vector(tuple(float(i == self.axis) for i in range(3)))
+        direction = None if self.axis is None else axes.col[self.axis].copy()
         active = (snapping.ctrl_geometry_modes(context, event, fallback=("VERTEX", "EDGE_MIDPOINT", "EDGE", "FACE"))
                   if not self.typed else set())
         if self.sketch_curves and event.ctrl and not event.alt and not self.typed:
@@ -252,7 +375,7 @@ class MoveModal:
                 scale = millimeters_per_unit(context.scene)
                 distance = snapping.step_value(context, distance * scale) / scale
             offset = direction * distance
-            self.area.header_text_set(f"Move {'XYZ'[self.axis]} · {distance:.4g} · Hold Ctrl to snap")
+            self.area.header_text_set(f"Move {frame} {'XYZ'[self.axis]} · {distance:.4g} · Hold Ctrl to snap")
         for obj, (location, inverse) in self.locations.items():
             moved = location + inverse @ offset
             if obj.location != moved:
@@ -269,8 +392,7 @@ class MoveModal:
         confirm = ((event.type == "LEFTMOUSE" and event.value == ("RELEASE" if self.dragging_handle else "PRESS"))
                    or (event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS"))
         if event.value == "PRESS" and event.type in {"X", "Y", "Z"}:
-            index = "XYZ".index(event.type)
-            self.axis = None if self.axis == index else index
+            self.axis, self.turn = next_axis(self.axis, self.turn, "XYZ".index(event.type), self.frames)
             self.typed = ""
         elif event.type == "BACK_SPACE" and event.value == "PRESS":
             self.typed = self.typed[:-1]
@@ -298,6 +420,7 @@ class MoveModal:
         from . import cad_ui
 
         _move_axes.pop(self.area.as_pointer(), None)
+        _move_frames.pop(self.area.as_pointer(), None)
         _moving.pop(self.area.as_pointer(), None)
         snapping.show_axis_cue(context)
         self.area.header_text_set(None)
@@ -314,7 +437,8 @@ class MoveModal:
 class CADWORKBENCH_OT_move_body(MoveModal, bpy.types.Operator):
     bl_idname = "cad_workbench.move_body"
     bl_label = "Move CAD"
-    bl_description = "Move selected CAD objects. Hold Ctrl to snap and use X, Y or Z to constrain the move"
+    bl_description = ("Move selected CAD objects. Hold Ctrl to snap and use X, Y or Z to constrain the move to the axes of "
+                      "Transform Orientation in the header. The same key again switches between Global and Local")
     bl_options = {"UNDO", "BLOCKING"}
     axis_handle: IntProperty(default=-1, min=-1, max=2, options={"HIDDEN", "SKIP_SAVE"})
     drag_handle: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -333,6 +457,15 @@ class CADWORKBENCH_OT_move_body(MoveModal, bpy.types.Operator):
                 and context.active_object in selected)
 
     def invoke(self, context, event):
+        from . import history_ui, move_topology
+
+        if not self.drag_handle and event.type == "G":
+            if history_ui.primitive_chosen(context):
+                # The primitive picked in History, not the body made from it.
+                bpy.ops.cad_workbench.history_move("INVOKE_DEFAULT", grab=True)
+                return {"CANCELLED"}
+            if move_topology.takes_move_key(context):
+                return {"PASS_THROUGH"}
         if not self.drag_handle:
             _move_gizmo.pop(context.area.as_pointer(), None)
         return self.start_move(context, event, axis=None if self.axis_handle < 0 else self.axis_handle,
@@ -421,8 +554,7 @@ class CADWORKBENCH_GGT_move_body(bpy.types.GizmoGroup):
             arrow.use_draw_modal = True
             props = arrow.target_set_operator(CADWORKBENCH_OT_move_body.bl_idname)
             props.drag_handle, props.axis_handle = True, axis
-            direction = Vector(tuple(float(index == axis) for index in range(3)))
-            self.arrows.append((arrow, direction))
+            self.arrows.append(arrow)
 
     def draw_prepare(self, context):
         obj = context.active_object
@@ -433,17 +565,19 @@ class CADWORKBENCH_GGT_move_body(bpy.types.GizmoGroup):
         self.center.matrix_basis = matrix
         locked = locked_axis(context)
         self.center.hide = locked is not None
-        for arrow, direction in self.arrows:
+        axes = _move_frames.get(context.area.as_pointer()) or move_frames(context, obj)[0][0]
+        for axis, arrow in enumerate(self.arrows):
+            direction = axes.col[axis].copy()
             basis = direction.to_track_quat("Z", "Y").to_matrix().to_4x4()
             basis.translation = origin
             arrow.matrix_basis = basis
             projected, _ = body_axis_projection(context.region, context.region_data, origin, direction)
             arrow.hide = (projected is None or projected.length < 0.13
-                          or (locked is not None and direction[locked] < 0.5))
+                          or (locked is not None and axis != locked))
 
 
 class CADWORKBENCH_GGT_move_point(bpy.types.GizmoGroup):
-    """Smart gizmo on a picked CAD curve point: arrows move it along X, Y or Z, the ring drags it freely.
+    """Smart gizmo on a picked CAD curve point: arrows move it along X, Y or Z of Transform Orientation, the ring drags it freely.
 
     It runs Move Curve Point, so joined curves and the other selected points follow as with a drag.
     """
@@ -483,8 +617,7 @@ class CADWORKBENCH_GGT_move_point(bpy.types.GizmoGroup):
             arrow.scale_basis = 0.6
             props = arrow.target_set_operator("cad_workbench.move_curve_point")
             props.drag, props.keep_group, props.axis_handle = True, True, "XYZ"[axis]
-            direction = Vector(tuple(float(index == axis) for index in range(3)))
-            self.arrows.append((arrow, direction))
+            self.arrows.append(arrow)
 
     def draw_prepare(self, context):
         origin = curves.selected_point_world(context)
@@ -496,15 +629,17 @@ class CADWORKBENCH_GGT_move_point(bpy.types.GizmoGroup):
         self.center.matrix_basis = matrix
         locked = locked_axis(context)
         self.center.hide = locked is not None
-        for arrow, direction in self.arrows:
+        axes = _move_frames.get(context.area.as_pointer()) or move_frames(context, context.active_object)[0][0]
+        for axis, arrow in enumerate(self.arrows):
+            direction = axes.col[axis].copy()
             basis = direction.to_track_quat("Z", "Y").to_matrix().to_4x4()
             basis.translation = origin
             arrow.matrix_basis = basis
             projected, _ = body_axis_projection(context.region, context.region_data, origin, direction)
             # An axis that leaves the sketch plane would not move the point: no arrow for it.
             arrow.hide = (projected is None or projected.length < 0.13
-                          or (normal is not None and abs(normal.dot(direction)) > 1e-6)
-                          or (locked is not None and direction[locked] < 0.5))
+                          or (normal is not None and abs(normal.dot(direction)) > 1e-5)
+                          or (locked is not None and axis != locked))
 
 
 def body_copy_poll(context):
@@ -716,6 +851,8 @@ def unregister():
     _moving.clear()
     _move_gizmo.clear()
     _move_axes.clear()
+    _move_frames.clear()
+    _curve_shape[:] = None, None
     bpy.utils.unregister_class(CADWORKBENCH_OT_align_by_surface)
     bpy.utils.unregister_class(CADWORKBENCH_OT_copy_bodies)
     bpy.utils.unregister_class(CADWORKBENCH_OT_duplicate_body)

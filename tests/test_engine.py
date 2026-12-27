@@ -1612,6 +1612,46 @@ def _():
     return f"r=1500 in {big_time:.2f} s; Clamp Size from 3000: {clamped['applied_distance']:.1f} mm in {clamp_time:.1f} s"
 
 
+@case("FILLET and CHAMFER by zones: a piece of the body without edges goes back as it is, and the next size reuses the split")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_Circle
+    from OCP.TopAbs import TopAbs_EDGE
+
+    body = box(120, 120, 10)["brep"]
+    for x, y in ((30, 30), (90, 30), (30, 90)):   # nothing in the fourth quarter
+        tool = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [8, 40], "start_mm": -20.0, "centered": False})
+        body = call({"action": "BOOLEAN", "kind": "CUT", "operands": [
+            {"brep": body, "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]},
+            {"brep": tool["brep"], "matrix": [[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, 0]]}]})["brep"]
+    shape = engine.read_shape(body)
+    edges = [engine.shape_cast("Edge")(edge) for edge in engine.unique_shapes(shape, TopAbs_EDGE)]
+    rims = [edge for edge in edges if BRepAdaptor_Curve(edge).GetType() == GeomAbs_Circle]
+    engine._split_bodies.clear()
+    for kind in ("FILLET", "CHAMFER"):
+        for size in (1.0, 2.0):
+            made = engine.blend_in_pieces(kind, shape, rims, size, [(0, 60.0), (1, 60.0)])
+            whole = engine.blend_or_none(kind, shape, rims, size)
+            assert made is not None, (kind, size)
+            assert len(made[1]) == len(whole[1]) == 6 and engine.is_valid(made[0])
+            assert math.isclose(engine.solid_volume(made[0]), engine.solid_volume(whole[0]), rel_tol=1e-9)
+    assert len(engine._split_bodies) == 1
+    return "4 pieces, one without edges"
+
+
+@case("FILLET helpers: a job stuck inside Open CASCADE is given up soon after the others are done")
+def _():
+    if engine.zone_workers() < 2:
+        return "skipped: no helpers"
+    engine.zone_pool()
+    started = time.perf_counter()
+    answers = engine.zone_run(time.sleep, [0.01, 60])
+    seconds = time.perf_counter() - started
+    assert answers == [None, engine.HUNG] and seconds < 5, (answers, seconds)
+    assert engine.zone_run(abs, [-1, -2]) == [1, 2]   # the helpers are back
+    return f"{seconds:.1f} s"
+
+
 @case("A large FILLET on 120 cutout edges, close to the gap between cutouts, still runs by zones")
 def _():
     brep = CUTOUT_ARRAY.read_text()
@@ -1923,7 +1963,102 @@ def fillet_face_rectangle():
     return ", ".join(out)
 
 
-@case("Dragging a FILLET past its limit without Clamp Size: a larger size than one that failed fails at once")
+@case("Clamp Size: a size Open CASCADE fails at by itself is not taken for the limit of larger ones")
+def _():
+    brep = box(40, 40, 20)["brep"]
+    build, tried = engine.build_edge_feature, []
+
+    def failing(request, *args, **kwargs):
+        size = request["distance"]
+        tried.append(size)
+        if 1.95 < size < 2.05 or size > 9:
+            raise engine.EdgeSizeError(f"Cannot chamfer at {size:.3f} mm.")
+        return build(request, *args, **kwargs)
+
+    def applied(size):
+        tried.clear()
+        return engine.run({**RES, "action": "CHAMFER", "brep": brep, "edge": 1, "distance": size,
+                           "clamp_size": True})["applied_distance"]
+
+    engine._worker_mode, engine.build_edge_feature = True, failing
+    engine._clamped_results.clear()
+    try:
+        assert 1 < applied(2.0) <= 1.95
+        assert applied(3.0) == 3.0
+        limit = applied(10.0)
+        assert 8 < limit <= 9, limit
+        for size in (11.0, 12.0):   # two larger sizes are tried once each, without another search
+            assert applied(size) == limit and tried == [size], (size, tried)
+        assert applied(13.0) == limit and not tried, tried
+    finally:
+        engine._worker_mode, engine.build_edge_feature = False, build
+        engine._clamped_results.clear()
+    return f"limit {limit:.3f} mm"
+
+
+@case("Without Clamp Size a size that fails by itself does not block the larger ones, and a real limit does")
+def _():
+    brep = box(40, 40, 20)["brep"]
+    build, tried = engine.build_edge_feature, []
+
+    def failing(request, *args, **kwargs):
+        size = request["distance"]
+        tried.append(size)
+        if 1.95 < size < 2.05 or size > 9:
+            raise engine.EdgeSizeError(f"Cannot chamfer at {size:.3f} mm.")
+        return build(request, *args, **kwargs)
+
+    def builds(size):
+        tried.clear()
+        try:
+            engine.run({**RES, "action": "CHAMFER", "brep": brep, "edge": 1, "distance": size})
+        except engine.EdgeSizeError as error:
+            assert f"{size:.3f} mm" in str(error), error
+            return False
+        return True
+
+    engine._worker_mode, engine.build_edge_feature = True, failing
+    engine._failed_sizes.clear()
+    try:
+        assert not builds(2.0) and builds(2.2) and builds(2.4)
+        assert not builds(10.0) and not builds(10.5) and not builds(11.0) and tried == [11.0]
+        assert not builds(11.5) and not tried, tried   # two larger sizes failed too: this one is not tried
+    finally:
+        engine._worker_mode, engine.build_edge_feature = False, build
+        engine._failed_sizes.clear()
+
+
+@case("FILLET and CHAMFER contour by contour: the foot and the rim of a boss come out as all at once, at every precision")
+def _():
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_SOLID
+    from OCP.gp import gp_Trsf, gp_Vec
+
+    plate = box(60, 40, 10)["brep"]
+    boss = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [6, 30], "start_mm": 0.0, "centered": False})
+    solid = engine.read_shape(plate)
+    middle = gp_Trsf()
+    middle.SetTranslation(gp_Vec(30, 20, 0))
+    tool = BRepBuilderAPI_Transform(engine.read_shape(boss["brep"]), middle, True).Shape()
+    joined = engine.unique_shapes(engine.boolean_operation("FUSE", solid, [tool]).Shape(), TopAbs_SOLID)[0]
+    edges = [engine.shape_cast("Edge")(edge) for edge in engine.unique_shapes(joined, TopAbs_EDGE)]
+    foot = [edge for edge in edges if engine.convex_edge(joined, edge) is False
+            and abs(engine.edge_bounds([edge], 0)[0][2] - 10) < 1e-6]
+    rims = [edge for edge in edges if engine.convex_edge(joined, edge) is True and engine.edge_bounds([edge], 0)[1][2] > 25]
+    groups = engine.connected_edge_groups(foot) + engine.connected_edge_groups(rims)
+    assert len(groups) == 2, len(groups)
+    for kind in ("FILLET", "CHAMFER"):
+        whole = engine.checked_try(kind, joined, groups, 1.0, engine.BlendTry(None))
+        volume = engine.solid_volume(whole[0])
+        for way in engine.BLEND_TRIES:
+            if way.precision == engine.FINEST_BLEND and kind == "CHAMFER" and not way.order:
+                continue
+            made = (engine.contours_in_turn if way.order else engine.checked_try)(kind, joined, groups, 1.0, way)
+            assert made is not None, (kind, way)
+            assert abs(engine.solid_volume(made[0]) - volume) < 1e-3 and len(made[1]) == len(whole[1]), (kind, way)
+
+
+@case("Dragging a FILLET past its limit without Clamp Size: a size larger than three that failed fails at once")
 def _():
     brep = CUTOUT_ARRAY.read_text()
     edges = [edge for loop in cutout_edges(brep) for edge in loop]
@@ -1933,6 +2068,8 @@ def _():
         started = time.perf_counter()
         first = _try({**request, "distance": 400.0})
         first_time = time.perf_counter() - started
+        for size in (410.0, 420.0):   # two larger sizes are tried before the limit is taken for the real one
+            assert "error" in _try({**request, "distance": size}), size
         started = time.perf_counter()
         second = _try({**request, "distance": 450.0})
         second_time = time.perf_counter() - started
@@ -2038,6 +2175,41 @@ def _():
     return f"one edge -> {len(one)}, opening pair -> {len(pair)}, opening + pocket edge -> {len(mixed)}"
 
 
+@case("Similar Edges and Repeat Cutout Edges on cutouts that run from a flat face onto the round beside it")
+def _():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Pnt
+
+    block = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), 100, 200, 500).Shape()
+    rounding = BRepFilletAPI_MakeFillet(block)
+    for edge in engine.unique_shapes(block, TopAbs_EDGE):
+        rounding.Add(24, engine.shape_cast("Edge")(edge))
+    body = rounding.Shape()
+    # Through cutouts across the border at y = 176; the lowest one also reaches the round at the bottom.
+    for level in range(4):
+        body = BRepAlgoAPI_Cut(body, BRepPrimAPI_MakeBox(gp_Pnt(-20, 140, 8 + 110 * level), 140, 45, 70).Shape()).Shape()
+    brep = engine.pack_shape(body)
+    profiles, _ = engine.edge_profiles(engine.read_shape(brep))
+    rims = [rim["edges"] for rim in engine.cutout_rims(profiles) if rim["normal"].X() < 0]
+    rims.sort(key=lambda rim: sum(profiles[edge]["point"].Z() for edge in rim) / len(rim))
+    assert [len(rim) for rim in rims] == [8, 6, 6, 6], [len(rim) for rim in rims]
+
+    def matched(mode, edges):
+        return set(engine.run({"action": "MATCH_TOPOLOGY", "brep": brep, "mode": mode,
+                               "index": edges[0], "edges": edges})["indices"])
+
+    whole = {edge for rim in rims[1:] for edge in rim}
+    for picked in (rims[1], rims[1] + rims[3]):   # one contour, and two of the three
+        assert matched("SIMILAR_EDGES", picked) == whole
+        assert matched("REPEAT_CUTOUT_EDGES", picked) == whole | set(rims[0])
+    single = matched("REPEAT_CUTOUT_EDGES", rims[1][:1])
+    assert all(len(single & set(rim)) == 1 for rim in rims[1:]), sorted(single)
+    return "3 equal contours and the one over the bottom round"
+
+
 @case("Preview lists cutout contours for Alt-click loop selection")
 def _():
     brep = CUTOUT_ARRAY.read_text()
@@ -2138,6 +2310,34 @@ def _():
     counts = [faces(offset(brep, face=6, mode="FACE", distance=-2, corners=c)) for c in ("ROUND", "SHARP")]
     assert counts == [7, 7], counts
     return f"faces {counts}"
+
+
+@case("OFFSET Curve: gap fill, contours that fall apart, circles")
+def _():
+    def loop(points):
+        ends = [[*point, 0.0] for point in points]
+        return {"kind": "POLY", "closed": True, "segments": [list(pair) for pair in zip(ends, ends[1:] + ends[:1])]}
+
+    def run(profile, distance, corners):
+        return call({"action": "OFFSET_CURVE", "kind": "OFFSET_CURVE", "mode": "CURVE", "profile": profile,
+                     "matrix": IDENTITY, "inverse": IDENTITY, "normal": [0, 0, 1], "distance": distance,
+                     "corners": corners})
+
+    h_shape = loop([(0, 0), (40, 0), (40, 30), (80, 30), (80, 0), (120, 0),
+                    (120, 80), (80, 80), (80, 50), (40, 50), (40, 80), (0, 80)])
+    # Out past half the notch it is a plain rectangle; in past half the bridge it is two.
+    for distance, corners, pieces, edges in ((10, "ROUND", 1, 20), (10, "LINEAR", 1, 12), (21, "LINEAR", 1, 4),
+                                             (-12, "NATURAL", 2, 8), (-12, "ROUND", 2, 14)):
+        result = run(h_shape, distance, corners)
+        assert (len(result["profiles"]), len(result["edges"])) == (pieces, edges), (distance, corners, len(result["edges"]))
+    dome = {"kind": "BEZIER", "closed": True, "segments": [
+        [[0, 0, 0], [0, 60, 0], [100, 60, 0], [100, 0, 0]], [[100, 0, 0], [66, 0, 0], [33, 0, 0], [0, 0, 0]]]}
+    for corners in ("LINEAR", "NATURAL"):
+        result = run(dome, 10, corners)
+        assert len(result["edges"]) == 9 and "warning" not in result, corners
+    circle = run({"kind": "CIRCLE", "closed": True, "radius": 4500.0}, -500, "LINEAR")
+    assert math.isclose(circle["radius"], 4000, rel_tol=1e-9)
+    return "H, dome, circle"
 
 
 @case("OFFSET Along Body: split box at shifted section")
@@ -2709,6 +2909,44 @@ def _():
                "segments": [[[0, 0, 0], [4, 0, 0]], [[4, 0, 0], [4, 4, 0]], [[4, 4, 0], [0, 4, 0]], [[0, 4, 0], [0, 0, 0]]]}
     curve = call({"action": "EXTRUDE", "profile": profile, "distance": 5, "back": 2, "direction": [0, 0, 1]})
     assert math.isclose(engine.solid_volume(engine.read_shape(curve["brep"])), 112, abs_tol=1e-6)
+
+
+@case("regions from separate lines whose ends miss each other by float32 rounding far from the scene's origin")
+def _():
+    def line(first, last):
+        return {"profile": {"kind": "POLY", "closed": False, "segments": [[[*first, 0], [*last, 0]]]},
+                "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]}
+
+    gap = 0.01   # mm: what placements some 20 m away are rounded by
+    curves = [line((0, 0), (200, 0)), line((200, gap), (200, 200)), line((200 - gap, 200), (0, 200)),
+              line((0, 200 - gap), (gap, gap)), line((gap, 0), (200, 200))]
+    assert engine.run({**RES, "action": "REGIONS", "allow_empty": True, "curves": curves[:4]}).get("empty")
+    result = call({"action": "REGIONS", "rounding": 0.02, "curves": curves})
+    assert len(result["surface_types"]) == 2, result["surface_types"]
+
+
+@case("regions between a circle and curves leaving it tangentially")
+def _():
+    unit = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    radius, square = 1580.0, [[5000, -500, 0], [6000, -500, 0], [6000, 500, 0], [5000, 500, 0]]
+    for skew in (0.0, 0.05, -0.05, -0.01, 1.0):   # degrees off the tangent; below zero the curve dips into the circle
+        for shift in (0.0, 1e-5, 1e-4):           # mm, the rounding of an object's place
+            angle = math.radians(73)
+            start = (radius * math.cos(angle), radius * math.sin(angle))
+            turn = angle + math.radians(skew)
+            bends = [start, (start[0] + 1500 * math.sin(turn), start[1] - 1500 * math.cos(turn)), (3500, 500), (5000, 500)]
+            curves = [{"kind": "CIRCLE", "closed": True, "radius": radius}, {"kind": "CIRCLE", "closed": True, "radius": 800},
+                      {"kind": "RECT", "closed": True, "segments": [[a, b] for a, b in zip(square, square[1:] + square[:1])]}]
+            curves += [{"kind": "BEZIER", "closed": False, "segments": [[[x, side * y, 0] for x, y in bends]]}
+                       for side in (1, -1)]
+            placed = [{"profile": curve, "matrix": [[1, 0, 0, shift * (index % 3 - 1)], [0, 1, 0, shift * (index % 2)], unit[2]]}
+                      for index, curve in enumerate(curves)]
+            result = call({"action": "REGIONS", "curves": placed})
+            areas = [engine.face_area(face) for face in engine.shape_faces(engine.read_shape(result["brep"]))]
+            large = sorted(area for area in areas if area > 1e4)
+            assert len(large) == 4, f"skew {skew}, shift {shift}: areas {large}"
+            ring = math.pi * (radius ** 2 - 800 ** 2)
+            assert any(abs(area - ring) < 1e-3 * ring for area in large), f"skew {skew}, shift {shift}: no ring"
 
 
 @case("EXTRUDE_FACE region along normals: adjacent box faces share mitred walls (Blender Extrude Along Normals)")
@@ -3435,6 +3673,72 @@ def duplicate_curves():
     return "outlines, chains, cylinder, located body"
 
 
+@case("Move Cutout slides holes and pockets over a body and closes their old places, at large size")
+def move_cutout():
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    def cylinder(point, direction, radius, height):
+        return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*point), gp_Dir(*direction)), radius, height).Solid()
+
+    def without(body, *cutters):
+        cut = engine.boolean_operation("CUT", body, list(cutters)).Shape()
+        return engine.unique_shapes(cut, TopAbs_SOLID)[0]
+
+    def wall(body, radius):
+        """The number of the cylinder face of this radius."""
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_Cylinder
+
+        for number, face in enumerate(engine.unique_shapes(body, TopAbs_FACE), 1):
+            surface = BRepAdaptor_Surface(engine.shape_cast("Face")(face))
+            if surface.GetType() == GeomAbs_Cylinder and abs(surface.Cylinder().Radius() - radius) < 1e-6 * radius:
+                return number
+        raise AssertionError("no such face")
+
+    def move(body, face, offset):
+        return call({"action": "MOVE_TOPOLOGY", "brep": engine.pack_shape(body), "face": face, "faces": [face],
+                     "offset": list(offset)})
+
+    def gained(body, result):
+        return engine.solid_volume(engine.read_shape(result["brep"])) - engine.solid_volume(body)
+
+    def refused(body, face, offset, words):
+        try:
+            move(body, face, offset)
+        except ValueError as error:
+            assert words in str(error), error
+            return
+        raise AssertionError("the move must be refused")
+
+    for scale in (1, 100):
+        size, small = scale ** 3, 1e-5 * scale ** 3
+        block = BRepPrimAPI_MakeBox(100.0 * scale, 60.0 * scale, 50.0 * scale).Solid()
+        area = math.pi * (10 * scale) ** 2
+        blind = without(block, cylinder((45 * scale, 30 * scale, 41 * scale), (0, 0, 1), 10 * scale, 20 * scale))
+        face, count = wall(blind, 10 * scale), len(engine.unique_shapes(blind, TopAbs_FACE))
+        slid = move(blind, face, (20 * scale, 5 * scale, 0))
+        assert abs(gained(blind, slid)) < small and slid["moved_faces"], gained(blind, slid)
+        assert len(engine.unique_shapes(engine.read_shape(slid["brep"]), TopAbs_FACE)) == count
+        found = engine.run({"action": "FIND_CUTOUT", "brep": slid["brep"], "faces": slid["moved_faces"]})
+        assert math.dist(found["pivot"], (65 * scale, 35 * scale, 50 * scale)) < 1e-6 * scale, found
+        deeper = move(blind, face, (0, 0, -5 * scale))
+        assert abs(gained(blind, deeper) + 5 * scale * area) < 1e-6 * size * 1e3, gained(blind, deeper)
+        refused(blind, face, (500 * scale, 0, 0), "leave the body")
+
+        # Over a round face the walls run on up to the surface, in their own cylinder.
+        rod = cylinder((0, 0, 0), (0, 0, 1), 40 * scale, 100 * scale)
+        pipe = without(rod, cylinder((0, 0, -scale), (0, 0, 1), 34 * scale, 110 * scale))
+        holed = without(pipe, cylinder((0, 0, 50 * scale), (-1, 0, 0), 8 * scale, 60 * scale))
+        moved = move(holed, wall(holed, 8 * scale), (0, 15 * scale, 0))
+        assert len(engine.unique_shapes(engine.read_shape(moved["brep"]), TopAbs_FACE)) == 5
+        assert gained(holed, moved) < 0
+
+    plain = engine.pack_shape(block)
+    assert not engine.run({"action": "FIND_CUTOUT", "brep": plain, "faces": [1]})["faces"]
+
+
 @case("Move Edge and Move Vertex rebuild the faces around them, Fillet/Chamfer still build, at large size")
 def move_edge_vertex():
     from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -3652,6 +3956,107 @@ def loop_split_t_junction():
     # A loop across the split face's halves goes on round all four faces of its ring.
     assert best >= 4, best
     return f"best loop splits {best} faces"
+
+
+@case("A contour imprinted on a smooth Loft keeps its line; the seams that cut a round in two stay hidden")
+def imprint_line_on_loft():
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse, BRepAlgoAPI_Splitter
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    def side(shape):
+        return next(face for face in engine.shape_faces(shape)
+                    if BRepAdaptor_Surface(face).GetType() == GeomAbs_Cylinder)
+
+    loft = call({"action": "LOFT", "sections": [wavy_section(0, 0, 8), wavy_section(60, 0, -8)],
+                 "continuity": ["G0", "G0"]})
+    cutter = side(BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(30, 0, -50), gp_Dir(0, 0, 1)), 8.0, 100.0).Shape())
+    split = BRepAlgoAPI_Splitter()
+    arguments, tools = engine.collection_type("shape_list")(), engine.collection_type("shape_list")()
+    arguments.Append(engine.read_shape(loft["brep"]))
+    tools.Append(cutter)
+    split.SetArguments(arguments)
+    split.SetTools(tools)
+    split.Build()
+    result = call({"action": "PREVIEW", "brep": engine.pack_shape(split.Shape())})
+    assert len(result["face_edges"]) == 2, f"{len(result['face_edges'])} faces"
+    assert not result["seam_edges"], f"hidden lines {result['seam_edges']}"
+
+    pipe = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-40, 0, 0), gp_Dir(1, 0, 0)), 20.0, 80.0).Shape()
+    branch = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 8.0, 50.0).Shape()
+    body = BRepAlgoAPI_Fuse(pipe, branch).Shape()
+    adjacency, edges = engine.edge_adjacency(body), engine.unique_shapes(body, TopAbs_EDGE)
+    junction = []
+    for number, edge in enumerate(edges, 1):
+        surfaces = [BRepAdaptor_Surface(engine.shape_cast("Face")(face)) for face in adjacency.FindFromKey(edge)]
+        if len(surfaces) == 2 and all(surface.GetType() == GeomAbs_Cylinder for surface in surfaces):
+            if abs(surfaces[0].Cylinder().Radius() - surfaces[1].Cylinder().Radius()) > 1:
+                junction.append(number)
+    rounded = call({"action": "FILLET", "brep": engine.pack_shape(body), "edge": junction[0], "edges": junction,
+                    "distance": 3.0, "radius": 3.0})
+    assert len(rounded["seam_edges"]) >= 2, "the seams across the round are drawn"
+    return f"{len(result['edges'])} lines drawn, {len(rounded['seam_edges'])} seams hidden on the round"
+
+
+@case("A round hole through a ball with a rounded rim: Push Face, Move Cutout, and the rim after its cutter changed")
+def _():
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt
+
+    size = 1945.0
+    ball = call({"action": "PRIMITIVE", "primitive": "SPHERE", "dimensions": [17000], "start_mm": 0.0, "centered": False})
+
+    def bored(radius, x=0.0, z=0.0):
+        cutter = call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [radius, 40000],
+                       "start_mm": 0.0, "centered": False})
+        # The hole runs along X, so the seam of the ball crosses its rim.
+        place = [[0, 0, 1, x - 20000], [0, 1, 0, 0], [-1, 0, 0, z]]
+        return call({"action": "BOOLEAN", "kind": "CUT", "operands": [
+            {"brep": ball["brep"], "matrix": IDENTITY3}, {"brep": cutter["brep"], "matrix": place, "cylinder": True}]})
+
+    def rims(brep, z=0.0):
+        """The edge numbers of the two rims of the hole."""
+        shape = engine.read_shape(brep)
+        numbers = engine.shape_index(shape, TopAbs_EDGE)
+        axis = gp_Ax1(gp_Pnt(0, 0, z), gp_Dir(1, 0, 0))
+        return [[numbers.FindIndex(edge) for edge in rim] for rim in engine.edge_rims(shape, lambda *_: True, axis)]
+
+    def wall(brep):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_Cylinder
+
+        surfaces = [(number, BRepAdaptor_Surface(face))
+                    for number, face in enumerate(engine.shape_faces(engine.read_shape(brep)), 1)]
+        (number, surface), = [item for item in surfaces if item[1].GetType() == GeomAbs_Cylinder]
+        return number, surface.Cylinder()
+
+    body = bored(5103.158)
+    edges = rims(body["brep"])[-1]
+    rounded = call({"action": "FILLET", "brep": body["brep"], "edge": edges[0], "edges": edges, "distance": size})
+    face, _ = wall(rounded["brep"])
+    for distance in (788.46, -600.0):
+        pushed = call({"action": "PUSH_FACE", "brep": rounded["brep"], "face": face, "faces": [face],
+                       "distance": distance, "round_sizes": [size]})
+        assert abs(wall(pushed["brep"])[1].Radius() - (5103.158 - distance)) < 1e-3, distance
+        assert pushed["solid"]
+    for offset in ((0, 0, 5000), (1500, 0, -1000)):
+        moved = call({"action": "MOVE_TOPOLOGY", "brep": rounded["brep"], "face": face, "faces": [face],
+                      "offset": offset, "round_sizes": [size]})
+        assert moved["solid"] and abs(wall(moved["brep"])[1].Location().Z() - offset[2]) < 1e-3, offset
+
+    for radius, x, z in ((4300, 0, 0), (5900, 0, 0), (5103.158, 1500, -1000), (4300, 1500, -1000)):
+        new = bored(radius, x, z)
+        found = call({"action": "REMAP_TOPOLOGY", "old": body["brep"], "new": new["brep"], "shift": (x, 0, z),
+                      "edges": edges})["edges"]
+        assert set(found) <= set(rims(new["brep"], z)[-1]), (radius, x, z, found)
+        again = call({"action": "FILLET", "brep": new["brep"], "edge": found[0], "edges": sorted(set(found)),
+                      "distance": size})
+        assert call({"action": "REMAP_TOPOLOGY", "old": rounded["brep"], "new": again["brep"], "shift": (x, 0, z),
+                     "face": face})["face"] == wall(again["brep"])[0]
+    return summary(moved)
 
 
 @case("Loop split round a cylinder crosses its seam")
@@ -3889,6 +4294,148 @@ def _():
             sides[frozenset(pair)] = sides.get(frozenset(pair), 0) + 1
     assert set(sides.values()) == {2}, "the mesh has a hole"
     return summary(result)
+
+
+@case("Overdrive FILLET and CHAMFER round the whole outline of a flat face, wider than its rounded corners and half the face")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopAbs import TopAbs_EDGE
+
+    def picked(brep, wanted):
+        found = []
+        for number, item in enumerate(engine.unique_shapes(engine.read_shape(brep), TopAbs_EDGE), 1):
+            curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(item))
+            middle = curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2)
+            if wanted(middle.X(), middle.Y(), middle.Z()):
+                found.append(number)
+        return found
+
+    width, height, corner = 148, 600, 45
+    block = box(width, 150, height)["brep"]
+    x0, x1 = min(v[0] for v in box(width, 150, height)["vertices"]), max(v[0] for v in box(width, 150, height)["vertices"])
+    z0, z1 = (pick(v[2] for v in box(width, 150, height)["vertices"]) for pick in (min, max))
+    y0 = min(v[1] for v in box(width, 150, height)["vertices"])
+    along = picked(block, lambda x, y, z: min(x - x0, x1 - x) < 1e-6 and min(z - z0, z1 - z) < 1e-6)
+    assert len(along) == 4, along
+    block = call({"action": "FILLET", "brep": block, "edge": along[0], "edges": along, "distance": corner})["brep"]
+    outline = picked(block, lambda x, y, z: y - y0 < 1e-6)
+    assert len(outline) == 8, outline
+    whole = solid_volume(block)
+
+    def removed(size, drop):
+        """The blend goes down by `drop` of the distance to the outline: integrated over the face."""
+        step, total = 0.5, 0.0
+        for i in range(int(width / step)):
+            for k in range(int(height / step)):
+                x, z = (i + 0.5) * step, (k + 0.5) * step
+                x, z = min(x, width - x), min(z, height - z)
+                depth = min(x, z)
+                if x < corner and z < corner:
+                    depth = corner - math.hypot(corner - x, corner - z)
+                if 0 < depth < size:
+                    total += drop(depth, size) * step * step
+        return total
+
+    result = None
+    for action, size, drop in (("FILLET", 75.0, lambda d, r: r - math.sqrt(r * r - (r - d) ** 2)),
+                               ("FILLET", 100.0, lambda d, r: r - math.sqrt(r * r - (r - d) ** 2)),
+                               ("CHAMFER", 75.0, lambda d, r: r - d)):
+        expected = removed(size, drop)
+        for edges in (outline, outline[:1]):
+            result = call({"action": action, "brep": block, "edge": edges[0], "edges": edges, "distance": size,
+                           "overdrive": True})
+            assert engine.is_valid(engine.read_shape(result["brep"])), (action, size)
+            taken = whole - solid_volume(result["brep"])
+            # A fillet closes the corners with smooth patches, which take a little more than the ball's own round.
+            assert -2e-3 * expected < taken - expected < (0.04 if action == "FILLET" else 2e-3) * expected, (
+                action, size, len(edges), taken, expected)
+    for size in (24.0, 60.0):
+        plain, over = (solid_volume(call({"action": "FILLET", "brep": block, "edge": outline[0], "edges": outline,
+                                          "distance": size, "overdrive": flag})["brep"]) for flag in (False, True))
+        assert abs(plain - over) < 1e-6 * whole, (size, plain, over)
+    return summary(result)
+
+
+@case("FILLET and CHAMFER on edges of several bodies: one size, Clamp Size on all, the failing body is named")
+def group_blend():
+    def cylinder(radius):
+        return call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [radius, 60], "start_mm": 0.0,
+                     "centered": False})
+
+    bodies = [cylinder(radius) for radius in (10, 6, 10)]
+    rims = [body["fillet_edges"] for body in bodies]
+
+    def group(action, size, **extra):
+        requests = [{"action": action, "brep": body["brep"], "edge": edges[0], "edges": edges, "distance": size}
+                    for body, edges in zip(bodies, rims)]
+        return call({**requests[0], **extra, "peers": requests[1:], "peer_names": ["A", "B", "C"]})
+
+    for action in ("FILLET", "CHAMFER"):
+        result = group(action, 2.0)
+        made = [result, *result["peers"]]
+        assert "group_error" not in result and len(made) == 3
+        for item, body, edges in zip(made, bodies, rims):
+            alone = call({"action": action, "brep": body["brep"], "edge": edges[0], "edges": edges, "distance": 2.0})
+            assert item["brep"] == alone["brep"], action
+
+    result = group("FILLET", 8.0)   # B is 6 mm in radius
+    assert result["group_error"].startswith("B: "), result["group_error"]
+    assert "error" in result["peers"][0] and result["peers"][1]["brep"] == result["brep"]
+
+    bodies.insert(0, bodies.pop(1))   # the leading body fails: it is shown as it is, the others with the blend
+    rims.insert(0, rims.pop(1))
+    result = group("FILLET", 8.0)
+    assert result["group_error"].startswith("A: ") and result["brep"] == bodies[0]["brep"] and result["triangles"]
+    assert all("error" not in item for item in result["peers"])
+
+    result = group("FILLET", 8.0, clamp_size=True)
+    sizes = {item["applied_distance"] for item in (result, *result["peers"])}
+    assert "group_error" not in result and result["clamped"] and len(sizes) == 1 and 4 < sizes.pop() < 6.001, sizes
+
+    try:
+        group("FILLET", 40.0)
+    except ValueError as error:
+        assert "A" not in str(error).split(":")[0], error   # the size fits none of them: no list of names
+    else:
+        raise AssertionError("40 mm fits a 10 mm cylinder")
+    return summary(result)
+
+
+
+@case("FILLET on the rims of cutouts in a round face: the rounds cross in every corner, no patches, scaled cutter too")
+def _():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    radius = 3000.0
+    block = BRepPrimAPI_MakeBox(gp_Pnt(-2900, -900, -1500), gp_Pnt(2900, 900, 1600)).Shape()
+    round_tool = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, -2000, radius), gp_Dir(0, 1, 0)), radius, 4000).Shape()
+    block = BRepAlgoAPI_Cut(block, round_tool).Shape()
+
+    def on_rim(edge):
+        curve = BRepAdaptor_Curve(engine.shape_cast("Edge")(edge))
+        first, last = curve.FirstParameter(), curve.LastParameter()
+        points = [curve.Value(first + (last - first) * step / 8) for step in range(9)]
+        return all(abs(math.hypot(point.X(), point.Z() - radius) - radius) < 0.5 and abs(point.X()) < 2600
+                   and abs(point.Y()) < 800 for point in points)
+
+    for scale in (1.0, 2.0):
+        for angle in (-28, -14, 0, 14, 28):
+            shift = radius * math.sin(math.radians(angle)), radius - radius * math.cos(math.radians(angle))
+            cutter = engine.transform_shape(
+                BRepPrimAPI_MakeBox(gp_Pnt(-200 / scale, -200, -500), gp_Pnt(200 / scale, 200, 900)).Shape(),
+                [[scale, 0, 0, shift[0]], [0, 1, 0, 0], [0, 0, 1, shift[1]]])
+            body = BRepAlgoAPI_Cut(block, cutter).Shape()
+            rim = [number for number, edge in enumerate(engine.unique_shapes(body, TopAbs_EDGE), 1) if on_rim(edge)]
+            result = call({"action": "FILLET", "brep": engine.pack_shape(body), "edge": rim[0], "edges": rim,
+                           "distance": 114.0})
+            added = len(engine.unique_shapes(engine.read_shape(result["brep"]), TopAbs_FACE)) - len(
+                engine.unique_shapes(body, TopAbs_FACE))
+            assert len(rim) == 4 and added == 4, (scale, angle, len(rim), added)
+    return "10 cutouts"
 
 
 print("\n===== ENGINE RESULTS")

@@ -28,6 +28,7 @@ from . import (
 
 
 _cache = OrderedDict()
+CACHE_SIZE = 1024   # meshed bodies kept: more visible bodies than this would be meshed again at every redraw
 _temporary = {}
 _feature_previews = {}
 _face_extrusions = {}
@@ -298,22 +299,28 @@ def outline_shader():
     return _outline_shader
 
 
+def screen_target(targets, region, name, format, *, depth=True):
+    """(framebuffer, texture) of the region's size, kept in `targets`. Not a GPUOffScreen: making one unbinds the
+    viewport, and everything drawn after it in that redraw is lost."""
+    key = region.as_pointer(), name
+    size = region.width, region.height
+    target = targets.get(key)
+    if target is None or target[0] != size:
+        color = gpu.types.GPUTexture(size, format=format)
+        buffer = gpu.types.GPUTexture(size, format="DEPTH_COMPONENT32F") if depth else None
+        framebuffer = gpu.types.GPUFrameBuffer(depth_slot=buffer, color_slots=(color,))
+        target = targets[key] = size, framebuffer, color, buffer
+    return target[1:3]
+
+
 def silhouette_mask(region, drawables):
     """Render the selected bodies (1) and every other body (0) as flat coverage with depth, so only the
     outer silhouette of what is selected and visible remains; cutouts and other inner contours vanish."""
-    key = region.as_pointer()
-    size = region.width, region.height
-    target = _outline_targets.get(key)
-    if target is None or target[0] != size:
-        if target is not None:
-            target[1].free()
-        target = size, gpu.types.GPUOffScreen(*size, format="RGBA8")
-        _outline_targets[key] = target
-    offscreen = target[1]
+    target, mask = screen_target(_outline_targets, region, "mask", "RGBA8")
     view = gpu.matrix.get_model_view_matrix()
     projection = gpu.matrix.get_projection_matrix()
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-    with offscreen.bind():
+    with target.bind():
         framebuffer = gpu.state.active_framebuffer_get()
         framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0), depth=1.0)
         gpu.state.depth_test_set("LESS_EQUAL")
@@ -329,7 +336,7 @@ def silhouette_mask(region, drawables):
                     shader.bind()
                     shader.uniform_float("color", (1.0, 1.0, 1.0, 1.0) if outlined else (0.0, 0.0, 0.0, 0.0))
                     batch.draw(shader)
-    return offscreen.texture_color
+    return mask
 
 
 def draw_silhouette_outline(mask, color, scale):
@@ -356,42 +363,163 @@ void main()
   if (!gl_FrontFacing) {
     N = -N;
   }
-  fragColor = vec4(N, body);
+  /* The normal's z is rebuilt from x and y, its sign travels with the body number. */
+  fragColor = vec4(N.xy, viewDepth, N.z < 0.0 ? -body : body);
 }
 """
 
-CAVITY_FRAGMENT = """
+# Reads the texture NORMAL_FRAGMENT writes. The view depth is stored as it is: taken back from the depth buffer it
+# is too coarse for occlusion a few millimetres deep in a big scene.
+CAVITY_LIBRARY = """
+vec3 surface_normal(vec4 surface)
+{
+  return vec3(surface.xy, sqrt(max(0.0, 1.0 - dot(surface.xy, surface.xy))) * sign(surface.a));
+}
+
+vec3 view_position(ivec2 pixel, float z)
+{
+  vec2 screen = (vec2(pixel) + 0.5) / vec2(textureSize(surfaces, 0)) * 2.0 - 1.0;
+  float w = projection[2][3] * z + projection[3][3];
+  return vec3((screen.x * w - projection[2][0] * z - projection[3][0]) / projection[0][0],
+              (screen.y * w - projection[2][1] * z - projection[3][1]) / projection[1][1], z);
+}
+"""
+
+# Blender's World Space cavity (Workbench, after the Alchemy ambient obscurance): r = occlusion, g = edges.
+# Blender hides the noise by adding up redraws; here 4 x 4 pixels share out the directions and CAVITY_FRAGMENT
+# averages them, so the picture is clean from the first redraw.
+OCCLUSION_FRAGMENT = CAVITY_LIBRARY + """
+void main()
+{
+  ivec2 size = textureSize(surfaces, 0);
+  ivec2 pixel = ivec2(gl_FragCoord.xy);
+  vec4 surface = texelFetch(surfaces, pixel, 0);
+  if (surface.a == 0.0) {
+    discard;
+  }
+  vec3 position = view_position(pixel, surface.z);
+  vec3 N = surface_normal(surface);
+  float w = projection[2][3] * position.z + projection[3][3];
+  vec2 reach = 0.5 * reachDistance * vec2(projection[0][0], projection[1][1]) / w * vec2(size);
+  int cell = (pixel.x & 3) + 4 * (pixel.y & 3);
+  float turn = (float((cell * 7) & 15) + 0.5) / 16.0;
+  float shift = (float((cell * 11 + 5) & 15) + 0.5) / 16.0;
+  float occlusion = 0.0;
+  float edges = 0.0;
+  for (int i = 0; i < samples; i++) {
+    float angle = 6.2831853 * turn + 2.3999632 * float(i);
+    float radius = (float(i) + shift) / float(samples);
+    ivec2 other = ivec2(floor(gl_FragCoord.xy + vec2(cos(angle), sin(angle)) * radius * reach));
+    if (other == pixel || any(lessThan(other, ivec2(0))) || any(greaterThanEqual(other, size))) {
+      continue;
+    }
+    vec4 hit = texelFetch(surfaces, other, 0);
+    bool background = hit.a == 0.0;
+    vec3 direction = view_position(other, background ? position.z : hit.z) - position;
+    if (background) {
+      direction.z -= reachDistance;
+    }
+    float far = length(direction);
+    float height = dot(direction, N);
+    float bias = 0.05 * far + 0.0001 * min(1.0, reachDistance);
+    float weight = 1.0 / max(far * (1.0 + far * far * attenuation), 1e-12);
+    if (height > bias) {
+      occlusion += height * weight;
+    }
+    else if (-height > bias) {
+      edges -= height * weight;
+    }
+  }
+  fragColor = vec4(occlusion, edges, 0.0, 0.0) / float(samples);
+}
+"""
+
+CAVITY_FRAGMENT = CAVITY_LIBRARY + """
 float soft_clamp(float curvature, float control)
 {
   return curvature < 0.5 / control ? curvature * (1.0 - curvature * control) : 0.25 / control;
 }
 
-void main()
+vec4 neighbour(ivec2 pixel)
 {
-  vec4 center = texture(normals, uv);
-  if (center.a <= 0.0) {
-    discard;
-  }
-  vec2 delta = texelSize * pixel;
-  vec4 up = texture(normals, uv + vec2(0.0, delta.y));
-  vec4 down = texture(normals, uv - vec2(0.0, delta.y));
-  vec4 right = texture(normals, uv + vec2(delta.x, 0.0));
-  vec4 left = texture(normals, uv - vec2(delta.x, 0.0));
+  return texelFetch(surfaces, clamp(pixel, ivec2(0), textureSize(surfaces, 0) - 1), 0);
+}
+
+float screen_curvature(ivec2 pixel, vec4 center)
+{
+  vec4 up = neighbour(pixel + ivec2(0, step));
+  vec4 down = neighbour(pixel - ivec2(0, step));
+  vec4 right = neighbour(pixel + ivec2(step, 0));
+  vec4 left = neighbour(pixel - ivec2(step, 0));
   /* Like Blender's screen-space curvature: nothing across the outline of a body. */
-  if (up.a != center.a || down.a != center.a || right.a != center.a || left.a != center.a) {
-    discard;
+  float body = abs(center.a);
+  if (abs(up.a) != body || abs(down.a) != body || abs(right.a) != body || abs(left.a) != body) {
+    return 0.0;
   }
   float difference = (up.g - down.g) + (right.r - left.r);
-  float curvature = difference < 0.0 ? -2.0 * soft_clamp(-difference, valley)
-                                     : 2.0 * soft_clamp(difference, ridge);
-  /* Blender multiplies the colour by (1 + curvature); alpha blending black darkens a valley by exactly
-     that much, white lightens a ridge. */
-  fragColor = curvature < 0.0 ? vec4(0.0, 0.0, 0.0, min(1.0, -curvature))
-                              : vec4(1.0, 1.0, 1.0, min(1.0, curvature) * 0.5);
+  return difference < 0.0 ? -2.0 * soft_clamp(-difference, screenFactors.y)
+                          : 2.0 * soft_clamp(difference, screenFactors.x);
+}
+
+/* The mean of the 4 x 4 pixels that share the directions, kept on the same surface so creases stay sharp. */
+vec2 world_occlusion(ivec2 pixel, vec4 center)
+{
+  vec3 position = view_position(pixel, center.z);
+  vec3 N = surface_normal(center);
+  vec2 total = vec2(0.0);
+  float weight = 0.0;
+  for (int y = -2; y < 2; y++) {
+    for (int x = -2; x < 2; x++) {
+      ivec2 other = clamp(pixel + ivec2(x, y), ivec2(0), textureSize(surfaces, 0) - 1);
+      vec4 surface = texelFetch(surfaces, other, 0);
+      if (abs(surface.a) != abs(center.a) || dot(surface_normal(surface), N) < 0.9) {
+        continue;
+      }
+      vec3 offset = view_position(other, surface.z) - position;
+      if (abs(dot(offset, N)) > 0.2 * length(offset) + 0.02 * reachDistance) {
+        continue;
+      }
+      total += texelFetch(occlusion, other, 0).rg;
+      weight += 1.0;
+    }
+  }
+  return total / max(weight, 1.0);
+}
+
+void main()
+{
+  ivec2 pixel = ivec2(uv * vec2(textureSize(surfaces, 0)));
+  vec4 center = texelFetch(surfaces, pixel, 0);
+  if (center.a == 0.0) {
+    discard;
+  }
+  float factor = 1.0;
+  if (screenFactors.x > 0.0) {
+    factor += screen_curvature(pixel, center);
+  }
+  if (reachDistance > 0.0) {
+    vec2 world = world_occlusion(pixel, center);
+    factor *= (1.0 - clamp(world.r * worldFactors.y, 0.0, 1.0)) * (1.0 + world.g * worldFactors.x);
+  }
+  /* Blender multiplies the colour by this factor; alpha blending black darkens a valley by exactly that much,
+     white lightens a ridge. */
+  fragColor = factor < 1.0 ? vec4(0.0, 0.0, 0.0, 1.0 - max(factor, 0.0))
+                           : vec4(1.0, 1.0, 1.0, min(1.0, factor - 1.0) * 0.5);
+  /* An ordinary mesh in front of the body keeps its own look. The body is pulled forward a little, so rounding
+     far from the scene's origin cannot hide the shading behind the body's own fill. */
+  float w = projection[2][3] * center.z + projection[3][3];
+  float z = center.z + 0.002 * w / projection[1][1];
+  float depth = (projection[2][2] * z + projection[3][2]) / (projection[2][3] * z + projection[3][3]) * 0.5 + 0.5;
+  gl_FragDepth = clamp(depth - 0.000001, 0.0, 1.0);
 }
 """
 
+SCREEN_VERTEX = "void main()\n{\n  uv = position * 0.5 + 0.5;\n  gl_Position = vec4(position, 0.0, 1.0);\n}\n"
+CAVITY_SAMPLES = 64   # per pixel; the 4 x 4 average multiplies them by 16
+CAVITY_BODIES = 1 << 20   # body numbers a 32-bit float tells apart with room to spare
+
 _normal_shader = None
+_occlusion_shader = None
 _cavity_shader = None
 _cavity_targets = {}
 
@@ -401,6 +529,7 @@ def normal_shader():
     if _normal_shader is None:
         interface = gpu.types.GPUStageInterfaceInfo("cad_normal_interface")
         interface.smooth("VEC3", "viewNormal")
+        interface.smooth("FLOAT", "viewDepth")
         info = gpu.types.GPUShaderCreateInfo()
         info.push_constant("MAT4", "modelView")
         info.push_constant("MAT4", "projection")
@@ -411,10 +540,31 @@ def normal_shader():
         info.vertex_out(interface)
         info.fragment_out(0, "VEC4", "fragColor")
         info.vertex_source("void main()\n{\n  viewNormal = mat3(normalMatrix) * nor;\n"
-                           "  gl_Position = projection * modelView * vec4(pos, 1.0);\n}\n")
+                           "  vec4 view = modelView * vec4(pos, 1.0);\n  viewDepth = view.z;\n"
+                           "  gl_Position = projection * view;\n}\n")
         info.fragment_source(NORMAL_FRAGMENT)
         _normal_shader = gpu.shader.create_from_info(info)
     return _normal_shader
+
+
+def occlusion_shader():
+    global _occlusion_shader
+    if _occlusion_shader is None:
+        interface = gpu.types.GPUStageInterfaceInfo("cad_occlusion_interface")
+        interface.smooth("VEC2", "uv")
+        info = gpu.types.GPUShaderCreateInfo()
+        info.push_constant("MAT4", "projection")
+        info.push_constant("FLOAT", "reachDistance")
+        info.push_constant("FLOAT", "attenuation")
+        info.push_constant("INT", "samples")
+        info.sampler(0, "FLOAT_2D", "surfaces")
+        info.vertex_in(0, "VEC2", "position")
+        info.vertex_out(interface)
+        info.fragment_out(0, "VEC4", "fragColor")
+        info.vertex_source(SCREEN_VERTEX)
+        info.fragment_source(OCCLUSION_FRAGMENT)
+        _occlusion_shader = gpu.shader.create_from_info(info)
+    return _occlusion_shader
 
 
 def cavity_shader():
@@ -423,49 +573,53 @@ def cavity_shader():
         interface = gpu.types.GPUStageInterfaceInfo("cad_cavity_interface")
         interface.smooth("VEC2", "uv")
         info = gpu.types.GPUShaderCreateInfo()
-        info.push_constant("VEC2", "texelSize")
-        info.push_constant("FLOAT", "pixel")
-        info.push_constant("FLOAT", "ridge")
-        info.push_constant("FLOAT", "valley")
-        info.sampler(0, "FLOAT_2D", "normals")
+        info.push_constant("MAT4", "projection")
+        info.push_constant("VEC2", "screenFactors")
+        info.push_constant("VEC2", "worldFactors")
+        info.push_constant("FLOAT", "reachDistance")
+        info.push_constant("INT", "step")
+        info.sampler(0, "FLOAT_2D", "surfaces")
+        info.sampler(1, "FLOAT_2D", "occlusion")
         info.vertex_in(0, "VEC2", "position")
         info.vertex_out(interface)
         info.fragment_out(0, "VEC4", "fragColor")
-        info.vertex_source("void main()\n{\n  uv = position * 0.5 + 0.5;\n  gl_Position = vec4(position, 0.0, 1.0);\n}\n")
+        info.depth_write("ANY")
+        info.vertex_source(SCREEN_VERTEX)
         info.fragment_source(CAVITY_FRAGMENT)
         _cavity_shader = gpu.shader.create_from_info(info)
     return _cavity_shader
 
 
 def cavity_settings(context):
-    """(ridge, valley) shader controls when the viewport's Solid shading has Cavity on, else None.
-    The Screen factors drive it; World cavity (ambient occlusion) is approximated by the same curvature."""
+    """(world, screen) when the viewport's Solid shading has Cavity on, else None. `world` is (ridge, valley,
+    distance, attenuation, samples) of World Space, `screen` the (ridge, valley) shader controls of Screen Space;
+    the part that Type leaves out is None."""
     shading = getattr(context.space_data, "shading", None)
     if shading is None or shading.type != "SOLID" or not shading.show_cavity:
         return None
-    if shading.cavity_type == "WORLD":
+    world = screen = None
+    if shading.cavity_type in {"WORLD", "BOTH"}:
+        display = context.scene.display
         ridge, valley = shading.cavity_ridge_factor, shading.cavity_valley_factor
-    else:
+        if display.matcap_ssao_distance > 0 and (ridge > 0 or valley > 0):
+            world = (ridge, valley, display.matcap_ssao_distance, display.matcap_ssao_attenuation,
+                     min(display.matcap_ssao_samples, CAVITY_SAMPLES))
+    if shading.cavity_type in {"SCREEN", "BOTH"}:
         ridge, valley = shading.curvature_ridge_factor, shading.curvature_valley_factor
-    return 0.5 / max(ridge * ridge, 1e-4), 0.7 / max(valley * valley, 1e-4)
+        if ridge > 0 or valley > 0:
+            screen = 0.5 / max(ridge * ridge, 1e-4), 0.7 / max(valley * valley, 1e-4)
+    return (world, screen) if world or screen else None
 
 
 def draw_cavity(region, drawables, settings, pixel=1.0):
-    """Screen-space curvature over the CAD bodies: render their view normals (and a body number, so no
-    ridge appears along an outline), then darken valleys and lighten ridges in the viewport."""
-    key = region.as_pointer()
-    size = region.width, region.height
-    target = _cavity_targets.get(key)
-    if target is None or target[0] != size:
-        if target is not None:
-            target[1].free()
-        target = size, gpu.types.GPUOffScreen(*size, format="RGBA16F")
-        _cavity_targets[key] = target
-    offscreen = target[1]
+    """Blender's Cavity over the CAD bodies: render their view normals, depths and body numbers, find the World
+    Space occlusion (also between bodies), then darken valleys and lighten ridges in the viewport."""
+    world, _ = settings
+    target, surfaces = screen_target(_cavity_targets, region, "surfaces", "RGBA32F")
     view = gpu.matrix.get_model_view_matrix()
     projection = gpu.matrix.get_projection_matrix()
     shader = normal_shader()
-    with offscreen.bind():
+    with target.bind():
         framebuffer = gpu.state.active_framebuffer_get()
         framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0), depth=1.0)
         gpu.state.depth_test_set("LESS_EQUAL")
@@ -474,7 +628,7 @@ def draw_cavity(region, drawables, settings, pixel=1.0):
         with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
             gpu.matrix.load_matrix(view)
             gpu.matrix.load_projection_matrix(projection)
-            for body, (matrix, geometry, vertices) in enumerate(drawables, 1):
+            for body, (matrix, geometry, vertices) in enumerate(drawables):
                 with gpu.matrix.push_pop():
                     gpu.matrix.multiply_matrix(matrix)
                     model_view = gpu.matrix.get_model_view_matrix()
@@ -483,36 +637,56 @@ def draw_cavity(region, drawables, settings, pixel=1.0):
                     shader.uniform_float("modelView", model_view)
                     shader.uniform_float("projection", projection)
                     shader.uniform_float("normalMatrix", model_view.to_3x3().inverted_safe().transposed().to_4x4())
-                    shader.uniform_float("body", float(body))
+                    shader.uniform_float("body", float(body % CAVITY_BODIES + 1))
                     batch.draw(shader)
-    composite_cavity(offscreen.texture_color, size, settings, pixel)
+    occlusion = surfaces
+    if world:
+        target, occlusion = screen_target(_cavity_targets, region, "occlusion", "RG16F", depth=False)
+        with target.bind():
+            gpu.state.active_framebuffer_get().clear(color=(0.0, 0.0, 0.0, 0.0))
+            draw_occlusion(surfaces, projection, world)
+    composite_cavity(surfaces, occlusion, projection, settings, pixel)
 
 
-def composite_cavity(normals, size, settings, pixel=1.0):
-    """Darken valleys and lighten ridges of the view normals in `normals` over the bound framebuffer."""
-    shader = cavity_shader()
-    quad = batch_for_shader(shader, "TRIS", {"position": ((-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1))})
+def draw_occlusion(surfaces, projection, world):
+    """World Space cavity of the bodies in `surfaces`, into the bound framebuffer."""
+    shader = occlusion_shader()
     gpu.state.depth_test_set("NONE")
     gpu.state.depth_mask_set(False)
+    gpu.state.blend_set("NONE")
+    shader.bind()
+    shader.uniform_float("projection", projection)
+    shader.uniform_float("reachDistance", world[2])
+    shader.uniform_float("attenuation", world[3])
+    shader.uniform_int("samples", world[4])
+    shader.uniform_sampler("surfaces", surfaces)
+    screen_quad(shader).draw(shader)
+
+
+def composite_cavity(surfaces, occlusion, projection, settings, pixel=1.0):
+    """Darken valleys and lighten ridges of the bodies in `surfaces` over the bound framebuffer."""
+    world, screen = settings
+    shader = cavity_shader()
+    gpu.state.depth_test_set("LESS_EQUAL")
+    gpu.state.depth_mask_set(False)
     gpu.state.blend_set("ALPHA")
-    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
-        gpu.matrix.load_identity()
-        gpu.matrix.load_projection_matrix(gpu.matrix.get_projection_matrix().Identity(4))
-        shader.bind()
-        shader.uniform_float("texelSize", (1.0 / size[0], 1.0 / size[1]))
-        shader.uniform_float("pixel", pixel)
-        shader.uniform_float("ridge", settings[0])
-        shader.uniform_float("valley", settings[1])
-        shader.uniform_sampler("normals", normals)
-        quad.draw(shader)
+    shader.bind()
+    shader.uniform_float("projection", projection)
+    shader.uniform_float("screenFactors", screen or (0.0, 0.0))
+    shader.uniform_float("worldFactors", world[:2] if world else (0.0, 0.0))
+    shader.uniform_float("reachDistance", world[2] if world else 0.0)
+    shader.uniform_int("step", max(1, round(pixel)))
+    shader.uniform_sampler("surfaces", surfaces)
+    shader.uniform_sampler("occlusion", occlusion)
+    screen_quad(shader).draw(shader)
+
+
+def screen_quad(shader):
+    return batch_for_shader(shader, "TRIS", {"position": ((-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1))})
 
 
 def free_outline_targets():
-    for _, offscreen in _cavity_targets.values():
-        offscreen.free()
     _cavity_targets.clear()
-    for _, offscreen in _outline_targets.values():
-        offscreen.free()
     _outline_targets.clear()
 
 
@@ -591,6 +765,15 @@ class Geometry:
         self.pivot = Vector()   # what X-ray sorts the bodies by, in the space of `vertices`
         self.welds = []         # (reflection, tolerance, joined twin or None), the newest last
         self.vertex_array = None
+        self.light_variants = 3   # colourings kept for other placements and lights, besides the one drawn
+
+    def for_copies(self, count):
+        """The same mesh to be drawn `count` times under different matrices. The buffers are shared; every turned
+        copy keeps its own lit colours instead of pushing out the others' on each redraw."""
+        shared = copy.copy(self)
+        shared.batches = dict(self.batches)
+        shared.light_variants = count + 3
+        return shared
 
     def welded(self, reflection, reach):
         """This mesh reflected and joined to itself at the mirror plane, or None when it does not touch the plane.
@@ -1056,7 +1239,7 @@ class Geometry:
             if not moving:
                 variants = [item for item in self.batches if isinstance(item, tuple) and item[0] == "solid"
                             and bool(item[2]) == bool(selected_faces)]
-                for old in variants if selected_faces else variants[:-3]:
+                for old in variants if selected_faces else variants[:-self.light_variants]:
                     del self.batches[old]
                 self.batches[key] = shader, batch
         else:
@@ -1160,7 +1343,7 @@ def remember(context, obj, data, stamp=None):
         data = {**data, "fillet_faces": json.loads(obj[FILLET_FACES_KEY])}
     _cache[identifier] = key, Geometry(data, scale)
     _cache.move_to_end(identifier)
-    if len(_cache) > 128:
+    if len(_cache) > CACHE_SIZE:
         _cache.popitem(last=False)
     return _cache[identifier][1]
 
@@ -1250,7 +1433,7 @@ def prefetch(context, objects):
             missing.append(obj)
     if len(missing) < 2:
         return
-    missing = missing[:96]   # stay well inside the 128-entry cache
+    missing = missing[:96]   # one round of requests
     started = time.perf_counter()
     results = run_engine_many(context, [preview_request(obj) for obj in missing])
     print(f"CAD Workbench: meshed {len(missing)} bodies side by side in {time.perf_counter() - started:.2f} s")
@@ -1306,7 +1489,18 @@ def reset():
 
 
 def mouse_ray(region, view, coord, clamp=None):
-    return region_2d_to_origin_3d(region, view, coord, clamp=clamp), region_2d_to_vector_3d(region, view, coord)
+    """Origin and direction of the view ray under a region pixel.
+
+    In perspective the direction comes from the projection's scale. region_2d_to_vector_3d() subtracts the eye from
+    a point on the near clip plane, which with a small Clip Start or a far camera misses the pixel in float32.
+    """
+    origin = region_2d_to_origin_3d(region, view, coord, clamp=clamp)
+    if not view.is_perspective:
+        return origin, region_2d_to_vector_3d(region, view, coord)
+    window, axes = view.window_matrix, view.view_matrix
+    right = (2 * coord[0] / region.width - 1 + window[0][2]) / window[0][0]
+    up = (2 * coord[1] / region.height - 1 + window[1][2]) / window[1][1]
+    return origin, (axes[0].xyz * right + axes[1].xyz * up - axes[2].xyz).normalized()
 
 
 def edge_depth_pull(region, projection, scale, perspective):
