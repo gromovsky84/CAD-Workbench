@@ -3,6 +3,7 @@
 Usage: vendor/runtime/python.exe tests/test_engine.py
 Exit code 0 when every case passes.
 """
+import json
 import math
 import sys
 import time
@@ -4162,6 +4163,63 @@ def bridge_surface():
     return summary(joined)
 
 
+@case("MIRROR MERGE of a boss with a stepped bore cut along its axis: whole rounds, no lines, no inner faces")
+def _():
+    def cylinder(radius, height):
+        return call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [radius, height]})["brep"]
+
+    def at(x, y, z):
+        return [[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z]]
+
+    # A 120 x 70 x 12 plate, a boss on it and a bore with a wider step, all round one axis; the cut runs along it.
+    body, matrix = box(120, 70, 12)["brep"], at(-60, -35, 0)
+    for kind, radius, height, z in (("FUSE", 25, 45, 0), ("CUT", 15, 60, -5), ("CUT", 20, 20, 35)):
+        body = call({"action": "BOOLEAN", "kind": kind, "operands": [
+            {"brep": body, "matrix": matrix}, {"brep": cylinder(radius, height), "matrix": at(0, 0, z)}]})["brep"]
+        matrix = IDENTITY
+    volume = solid_volume(body)
+    halves = engine.split_body({"brep": body, "mode": "SPLIT", "tool": {"kind": "PLANE", "plane": [[0, 0, 0], [1, 0, 0]]}})
+    assert len(halves) == 2
+    for half in halves:
+        source = {"brep": engine.pack_shape(half), "matrix": IDENTITY}
+        request = {"action": "MIRROR", "source": source, "plane": "YZ", "origin": [0, 0, 0], "mode": "MERGE"}
+        merged = call({**request, "rounds": True})
+        shape = engine.read_shape(merged["brep"])
+        faces = len(list(engine.shape_faces(shape)))
+        # 6 of the plate, the boss's side and top, two bores and the step between them.
+        assert merged["solid"] and engine.is_sound(shape) and faces == 11, faces
+        assert abs(solid_volume(merged["brep"]) - volume) < 1e-3
+        assert call(request)["solid"]   # a step saved before whole rounds
+    # A ball cut through its poles: Open CASCADE alone never came back from joining it.
+    ball = call({"action": "PRIMITIVE", "primitive": "SPHERE", "dimensions": [20]})["brep"]
+    for half in engine.split_body({"brep": ball, "mode": "SPLIT", "tool": {"kind": "PLANE", "plane": [[0, 0, 20], [1, 0, 0]]}}):
+        merged = call({"action": "MIRROR", "source": {"brep": engine.pack_shape(half), "matrix": IDENTITY},
+                       "plane": "YZ", "origin": [0, 0, 0], "mode": "MERGE", "rounds": True})
+        assert len(list(engine.shape_faces(engine.read_shape(merged["brep"])))) == 1
+        assert abs(solid_volume(merged["brep"]) / solid_volume(ball) - 1) < 1e-6
+    return f"{faces} faces"
+
+
+@case("MIRROR MERGE of a half bracket with slots, holes, a rib and stray 1e-6 mm edges, also about a slanted plane")
+def _():
+    brep = (ROOT / "tests" / "data" / "mirror_slots.brep64").read_text()   # the half on +X, cut at x = 0
+    half = solid_volume(brep)
+    turn = math.radians(33)
+    cos, sin = math.cos(turn), math.sin(turn)
+    counts = []
+    for matrix, plane in ((IDENTITY, {"plane": "YZ"}),
+                          ([[cos, -sin, 0, 0], [sin, cos, 0, 0], [0, 0, 1, 0]], {"plane": "CUSTOM", "normal": [cos, sin, 0]})):
+        merged = call({"action": "MIRROR", "source": {"brep": brep, "matrix": matrix}, "origin": [0, 0, 0],
+                       "mode": "MERGE", "rounds": True, **plane})
+        shape = engine.read_shape(merged["brep"])
+        assert merged["solid"] and "warning" not in merged and engine.is_sound(shape)
+        assert abs(solid_volume(merged["brep"]) / half - 2) < 1e-6
+        assert not engine.round_groups(shape)   # no line left across a round
+        counts.append(len(list(engine.shape_faces(shape))))
+    assert counts == [47, 47], counts
+    return f"{counts[0]} faces"
+
+
 @case("BOOLEAN on an open half: Union, Cut and Intersection keep it open, MIRROR MERGE closes it")
 def open_half_boolean():
     k = 100
@@ -4436,6 +4494,76 @@ def _():
                 engine.unique_shapes(body, TopAbs_FACE))
             assert len(rim) == 4 and added == 4, (scale, angle, len(rim), added)
     return "10 cutouts"
+
+
+@case("FILLET round a hub and its ribs builds at every size: no edge wound round a cylinder seam, no hang")
+def _():
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+
+    # Sizes between ones that build: 1.61 mm never came back from meshing, the others gave an invalid body.
+    brep = (ROOT / "tests" / "data" / "fillet_seam.brep64").read_text()
+    edges = [10, 15, 20, 25, 34, 37, 41, 42, 49, 53, 56, 61, 65, 66, 73, 74]
+    volumes, sharp = [], len(list(engine.shape_faces(engine.read_shape(brep))))
+    for size in (0.62, 0.63, 1.6, 1.61, 1.62, 1.81, 1.86, 1.88, 1.89, 1.9, 1.91, 1.95, 1.99):
+        result = call({"action": "FILLET", "brep": brep, "edge": edges[0], "edges": edges, "distance": size})
+        shape = engine.read_shape(result["brep"])
+        assert engine.is_valid(shape) and BRep_Tool.MaxTolerance_s(shape, TopAbs_EDGE) < 0.01, size
+        assert len(list(engine.shape_faces(shape))) == sharp + len(edges), (size, len(list(engine.shape_faces(shape))))
+        volumes.append(solid_volume(result["brep"]))
+    assert volumes == sorted(volumes) and volumes[0] > solid_volume(brep), volumes   # concave edges: material is added
+
+
+@case("REMAP_WITHOUT_STEP finds faces and edges again when a Fillet before them is gone")
+def _():
+    from OCP.TopAbs import TopAbs_EDGE
+
+    brep = (ROOT / "tests" / "data" / "fillet_seam.brep64").read_text()
+    edges = [10, 15, 20, 25, 34, 37, 41, 42, 49, 53, 56, 61, 65, 66, 73, 74]
+    result = call({"action": "FILLET", "brep": brep, "edge": edges[0], "edges": edges, "distance": 2.0})
+    shape, sharp = engine.read_shape(result["brep"]), engine.read_shape(brep)
+    faces, rounds = list(engine.shape_faces(shape)), set(result["fillet_faces"])
+    found = call({"action": "REMAP_WITHOUT_STEP", "old": result["brep"], "new": brep,
+                  "faces": list(range(1, len(faces) + 1)),
+                  "edges": list(range(1, len(engine.unique_shapes(shape, TopAbs_EDGE)) + 1))})
+    kept = {int(number): places for number, places in found["faces"].items() if int(number) not in rounds}
+    assert not any(found["faces"][str(number)] for number in rounds)
+    assert sorted(places[0] for places in kept.values()) == list(range(1, len(list(engine.shape_faces(sharp))) + 1))
+    assert all(len(places) == 1 for places in kept.values())
+    # An edge no round touched is the same curve on the sharp body; an edge of a round is gone.
+    before, after = (engine.unique_shapes(item, TopAbs_EDGE) for item in (shape, sharp))
+    same = gone = 0
+    for number, places in found["edges"].items():
+        samples = engine.edge_samples(engine.shape_cast("Edge")(before[int(number) - 1]))
+        equal = [index for index, edge in enumerate(after, 1)
+                 if engine.equal_samples(samples, engine.edge_samples(engine.shape_cast("Edge")(edge)))]
+        assert not equal or places == equal, (number, places, equal)
+        same, gone = same + bool(equal), gone + (not places)
+    assert same > 40 and gone >= len(edges), (same, gone)
+    return f"{len(kept)} faces, {same} edges kept, {gone} gone"
+
+
+@case("CURVE_CUT and SPLIT_BODY through the middle of a plate with a boss, ribs and holes a float32 step off the line")
+def _():
+    # In the first plate the edges' slack shows in the volume; from the second an exact split loses a half.
+    counts = []
+    for name in ("split_plate_volume", "split_plate_piece"):
+        brep = (ROOT / "tests" / "data" / f"{name}.brep64").read_text()
+        cutter = json.loads((ROOT / "tests" / "data" / f"{name}.json").read_text())   # the line, as Blender sends it
+        volume = solid_volume(brep)
+        for mode, wanted in (("SPLIT", 2), ("CUT", 1)):
+            pieces = call({"action": "CURVE_CUT", "mode": mode, "brep": brep,
+                           "cutter": cutter})["pieces"]
+            shapes = [engine.read_shape(piece["brep"]) for piece in pieces]
+            assert len(shapes) == wanted and all(map(engine.is_sound, shapes)), (name, mode, len(shapes))
+            assert abs(sum(map(engine.solid_volume, shapes)) / volume - 1) < 1e-6
+            if mode == "SPLIT":   # both halves, not a half and a sliver
+                assert min(map(engine.solid_volume, shapes)) > 0.45 * volume
+                counts.append([len(list(engine.shape_faces(shape))) for shape in shapes])
+        pieces = call({"action": "SPLIT_BODY", "mode": "SPLIT", "brep": brep,
+                       "tool": {"kind": "PLANE", "plane": [[0, 0, 0], [1, 0, 0]]}})["pieces"]
+        assert len(pieces) == 2, (name, "plane", len(pieces))
+    return f"faces {counts}"
 
 
 print("\n===== ENGINE RESULTS")

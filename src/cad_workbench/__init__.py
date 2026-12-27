@@ -23,6 +23,7 @@ from .engine_worker import EngineWorker
 ADDON_ID = __package__
 WORKSPACE_KEY = "cad_workbench_workspace"
 BREP_KEY = "cad_workbench_brep"
+OLD_MARKER_SIZE = 0.001   # the axes that CAD objects showed before hide_marker
 PRIMITIVE_KEY = "cad_workbench_primitive"
 DIMENSIONS_KEY = "cad_workbench_dimensions"
 BOX_CENTER_KEY = "cad_workbench_box_centered"
@@ -421,6 +422,24 @@ def creation_collection(context, role=None, *, reveal=True):
     return collection
 
 
+def hide_marker(obj):
+    """Hide the axes Blender draws at the origin of a CAD object's empty: the add-on draws the body or curve itself.
+    Every other kind of empty shows from some zoom on, since its size has a lower limit; an image empty has
+    switches that hide it at any scale."""
+    obj.empty_display_size = 0.0001
+    obj.empty_display_type = "IMAGE"
+    obj.show_empty_image_perspective = obj.show_empty_image_orthographic = False
+
+
+def hide_old_markers():
+    """The same for CAD objects saved by earlier versions. Empties of the user, and markers the user changed, stay."""
+    for obj in bpy.data.objects:
+        if (obj.type == "EMPTY" and obj.library is None and obj.empty_display_type == "PLAIN_AXES"
+                and abs(obj.empty_display_size - OLD_MARKER_SIZE) < 1e-7
+                and any(key.startswith("cad_workbench_") for key in obj.keys())):
+            hide_marker(obj)
+
+
 def origin_matrix(obj):
     """From the object's own space to the world its step was computed in (see ORIGIN_KEY)."""
     if ORIGIN_KEY not in obj:
@@ -492,10 +511,12 @@ def follow_source_origin(step, source, offset):
         return [float(a - b) for a, b in zip(point, offset)]
 
     step[ORIGIN_KEY] = moved(step.get(ORIGIN_KEY, (0.0, 0.0, 0.0)))
-    for key in (face_tools.SPLIT_KEY, move_topology.KEY):
+    for key in (face_tools.SPLIT_KEY, move_topology.KEY, revolve.REVOLVE_KEY):
         if key not in step:
             continue
         settings = json.loads(step[key])
+        if key == revolve.REVOLVE_KEY:
+            settings["origin"] = moved(settings["origin"])
         if "plane" in settings:
             settings["plane"] = [moved(settings["plane"][0]), settings["plane"][1]]
         if "endpoints" in settings:
@@ -578,7 +599,7 @@ def left_origin(result):
 
 def apply_solid(context, name, result, at_cursor=False, *, collection=None, center=False):
     obj = bpy.data.objects.new(name, None)
-    obj.empty_display_size = 0.001
+    hide_marker(obj)
     (collection if collection is not None else creation_collection(context, "OPERATION")).objects.link(obj)
     if at_cursor:
         obj.location = context.scene.cursor.location
@@ -688,9 +709,74 @@ def remap_rims(context, source, settings, pending):
     return updated
 
 
+def remap_without_step(context, source, settings, pending):
+    """The settings of a step on `source`, which lost an earlier step of its History. Faces and edges are found where
+    they were: their numbers shift with every face that is gone. `lost_parts` of the result counts by source what went
+    with the removed step; a step with nothing left to work on raises."""
+    numbers = {name: list(dict.fromkeys(items)) for name, items in (
+        ("edges", [*([settings["edge"]] if "edge" in settings else ()), *settings.get("edges", ()),
+                   *(edge for edge, _ in settings.get("endpoints", ()) if edge)]),
+        ("faces", [*([settings["face"]] if "face" in settings else ()), *settings.get("faces", ())]),
+        ("vertices", settings.get("vertices", ())),
+    )}
+    if not any(numbers.values()):
+        return settings
+    old, new = source.get(BREP_KEY), pending[source].get("brep")
+    if not (old and new):
+        raise ValueError("The original geometry is no longer available.")
+    blend = "distance" in settings and "edge" in settings and settings.get("kind", "CHAMFER") in {"FILLET", "CHAMFER"}
+    found = run_engine(context, {"action": "REMAP_WITHOUT_STEP", "old": old, "new": new, "blend": blend, **numbers})
+    edges, faces, vertices, chains = ({int(number): item for number, item in found[name].items()}
+                                      for name in ("edges", "faces", "vertices", "chains"))
+    gone = "What this step works on went with the removed step. Delete it too: turn on Also Delete Dependent Steps."
+    updated, lost = dict(settings), 0
+    if "edge" in settings:
+        picked = settings.get("edges") or [settings["edge"]]
+        runs = {edge: chains.get(edge) or edges[edge] for edge in dict.fromkeys([settings["edge"], *picked])}
+        left = list(dict.fromkeys(new for edge in picked for new in runs[edge]))
+        lost = sum(not runs[edge] for edge in dict.fromkeys(picked))
+        if not left or lost and not blend:
+            raise ValueError(gone)
+        updated["edge"] = (runs[settings["edge"]] or left)[0]
+        if "edges" in settings or blend and len(left) > 1:
+            updated["edges"] = left
+    if "face" in settings or "faces" in settings:
+        picked = settings.get("faces") or [settings["face"]]
+        left = list(dict.fromkeys(new for face in picked for new in faces[face]))
+        lost += sum(not faces[face] for face in dict.fromkeys(picked))
+        if not left:
+            raise ValueError(gone)
+        if "face" in settings:
+            updated["face"] = (faces[settings["face"]] or left)[0]
+        if settings.get("faces"):
+            updated["faces"] = left
+    if settings.get("vertices"):
+        moved = [vertices[number] for number in settings["vertices"]]
+        if None in moved:
+            raise ValueError(gone)
+        updated["vertices"] = [number for number, _ in moved]
+        updated["vertex_points"] = [point for _, point in moved]
+    if "face" in settings and (shift := found["face_shifts"].get(str(settings["face"]))):
+        if "plane" in settings:
+            point, normal = settings["plane"]
+            updated["plane"] = [[a + b for a, b in zip(point, shift)], normal]
+        if "endpoints" in settings:
+            ends = []
+            for edge, point in settings["endpoints"]:
+                if edge and not edges[edge]:
+                    raise ValueError(gone)
+                ends.append([edges[edge][0] if edge else edge, [a + b for a, b in zip(point, shift)]])
+            updated["endpoints"] = ends
+    if lost:
+        pending[source]["lost_parts"][source.name] = lost
+    return updated
+
+
 def remap_step(context, source, settings, pending, shift):
     if source is None or source not in pending or pending[source].get("brep") == source.get(BREP_KEY):
         return settings
+    if "lost_parts" in pending[source]:
+        return remap_without_step(context, source, settings, pending)
     if shift is None:
         if (face_tools.SPLIT_KEY not in source and curve_cut.CURVE_CUT_KEY not in source
                 and not pending[source].get("aligned_push")):
@@ -757,6 +843,8 @@ def build_on_cut(context, source, settings, pending, shift, only_user, build):
                 with step_output(context, source):
                     cut = build_boolean(context, "CUT", *boolean_operands(source), pending=pending,
                                         cut_phase=pending[source].get("cut_phase", 0.0) + turn)
+                if "lost_parts" in pending[source]:
+                    cut["lost_parts"] = pending[source]["lost_parts"]
                 trial = {**pending, source: cut}
                 mapped = remap_step(context, source, settings, trial, shift)
                 result = build(mapped, trial)
@@ -1060,6 +1148,10 @@ def rebuild_history(context, pending, changed_profiles=None, *, moved=(), shift=
                                                  cut_phase=obj.get(CUT_PHASE_KEY, 0.0))
                 if obj in pending:
                     pending[obj] = kept_from_origin(context, obj, pending[obj])
+                    lost = next((pending[source]["lost_parts"] for source in inputs
+                                 if "lost_parts" in pending.get(source, ())), None)
+                    if lost is not None:   # an earlier step is gone: the numbers on this one shift too
+                        pending[obj] = {**pending[obj], "lost_parts": lost}
             except engine_pool.Deferred:
                 # Builders only read state before their engine call: replaying the step later is safe.
                 pending.pop(obj, None)
@@ -1830,8 +1922,11 @@ def draw_history(layout, context, obj, seen, depth=0):
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)
     elif arrays.ARRAY_KEY in obj:
         choose(context, row, obj, obj.name, "MOD_ARRAY")
-        for source in operands(obj):
-            draw_history(layout, context, source, seen, depth + 1)
+        source, target = operands(obj)
+        draw_history(layout, context, source, seen, depth + 1)
+        # A radial or rectangular array in free space has no target; one that needs its target reports it missing.
+        if target is not None or not arrays.valid_inputs(obj, None, arrays.array_settings(obj)):
+            draw_history(layout, context, target, seen, depth + 1)
     elif face_tools.SPLIT_KEY in obj or face_tools.REMOVE_FACE_KEY in obj:
         choose(context, row, obj, obj.name, "TRASH" if face_tools.REMOVE_FACE_KEY in obj else "SCULPTMODE_HLT")
         draw_history(layout, context, obj.cad_workbench_operand_a, seen, depth + 1)

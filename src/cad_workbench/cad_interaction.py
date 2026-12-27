@@ -3,7 +3,7 @@
 
 from collections import Counter
 import json
-from itertools import pairwise
+from itertools import islice, pairwise
 from math import cos, degrees, floor, log10, radians, sin, tau
 import subprocess
 from time import monotonic
@@ -17,7 +17,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from . import (
-    BREP_KEY, FACE_ATTRIBUTE, FACE_TYPES_KEY, WORKSPACE_KEY, copy_materials,
+    BREP_KEY, FACE_ATTRIBUTE, FACE_TYPES_KEY, WORKSPACE_KEY, copy_materials, hide_marker,
     millimeters_per_unit, preview_mesh, preview_resolution, run_engine, viewport,
 )
 from . import curves, direct, mesh_copy, sketch_editor, viewport_dialog
@@ -1648,35 +1648,30 @@ class CADWORKBENCH_OT_mesh_copy(viewport_dialog.ViewportDialog, bpy.types.Operat
 
     def viewport_badges(self, context):
         """The segments of the chosen face at its sides: a click on the left half takes one away, on the right half
-        adds one."""
+        adds one. The badges stand on the CAD edges, not on the mesh, so they keep their places as it changes."""
         if self.preview is None or self.density != "ROWS" or (shown := self.preview.shown()) is None:
             return []
-        matrix, geometry = shown
+        matrix = shown[0]
         handle, face, found = self.preview.handle(), self.preview.marked, []
         if "sides" in handle:
             seen = []
             for k, line in enumerate(handle["sides"]):
                 if len(line) > 1 and sorted(line) not in seen:      # the seam of a cylinder is two sides at once
                     seen.append(sorted(line))
-                    found.append((f"{'ABCD'[k]} ", line, SegmentCount(self, "FACE", face, k % 2, len(line) - 1)))
+                    found.append((f"{'ABCD'[k]} ", handle["at"][k], SegmentCount(self, "FACE", face, k % 2, len(line) - 1)))
         else:
-            def size(line):
-                return sum((geometry.vertices[a] - geometry.vertices[b]).length for a, b in pairwise(line))
-
-            for direction, lines in enumerate(handle.get("borders", ())):
-                if lines and handle["lines"][direction]:
-                    found.append((f"{'UV'[direction]} ", max(lines, key=size),
+            for direction, place in enumerate(handle.get("lines_at", ())):
+                if place and handle["lines"][direction]:
+                    found.append((f"{'UV'[direction]} ", place,
                                   SegmentCount(self, "FACE", face, direction, handle["lines"][direction])))
             if self.edge_numbers or "lines" not in handle:
-                edges = sorted(handle.get("edges", ()), key=lambda edge: -size(edge[1]))[:MOST_BADGES]
-                found += [("", line, SegmentCount(self, "EDGE", tuple(numbers), 0, len(line) - 1))
-                          for numbers, line in edges]
+                edges = zip(handle.get("edges", ()), handle.get("at", ()))      # the longest first
+                found += [("", place, SegmentCount(self, "EDGE", tuple(numbers), 0, len(line) - 1))
+                          for (numbers, line), place in islice(edges, MOST_BADGES)]
         badges, values = [], range(1, MOST_SEGMENTS + 1)
-        for name, line, target in found:
-            half = len(line) // 2
-            points = [geometry.vertices[vertex] for vertex in line]
-            point = points[half] if len(line) % 2 else (points[half - 1] + points[half]) / 2
-            badges.append((matrix @ point, f"−  {name}{target.count}  +", (target, "count"), values))
+        scale = millimeters_per_unit(context.scene)
+        for name, place, target in found:
+            badges.append((matrix @ (Vector(place) / scale), f"−  {name}{target.count}  +", (target, "count"), values))
         return badges
 
     def face_event(self, context, event):
@@ -1944,7 +1939,7 @@ class CADWORKBENCH_OT_upgrade_previews(bpy.types.Operator):
                 continue
             name = old.name
             new = bpy.data.objects.new(f"{name} CAD", None)
-            new.empty_display_size = 0.001
+            hide_marker(new)
             new.parent = old.parent
             new.matrix_world = old.matrix_world
             for key, value in old.items():

@@ -14,7 +14,7 @@ import json
 import bpy
 import gpu
 import numpy as np
-from bpy.props import EnumProperty, FloatProperty, FloatVectorProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, StringProperty
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
@@ -56,6 +56,17 @@ def copies_of(scene, body):
             and not obj.get(HISTORY_HIDDEN_KEY) and settings_of(obj)["mode"] != "MERGE"]
 
 
+def halves_to_join(context):
+    """The Live and Copy mirrors that J may merge with their originals: every selected body must be the mirror or its
+    original. Several answers mean that the selection does not tell which one."""
+    bodies = [obj for obj in context.selected_objects if cad_interaction.is_body(obj)]
+    if not bodies:
+        return []
+    return [obj for obj in context.scene.objects if MIRROR_KEY in obj and not obj.get(HISTORY_HIDDEN_KEY)
+            and settings_of(obj)["mode"] != "MERGE" and obj.cad_workbench_operand_a is not None
+            and all(body in (obj, obj.cad_workbench_operand_a) for body in bodies)]
+
+
 def history_label(obj):
     step = settings_of(obj)
     plane = "Face" if step["plane"] == "CUSTOM" else step["plane"]
@@ -84,6 +95,8 @@ def mirror_request(context, source, settings, pending=None):
                "offset": settings.get("offset", 0.0), "mode": settings.get("mode", "COPY")}
     if settings["plane"] == "CUSTOM":
         request["normal"] = list(settings["normal"])
+    if settings["mode"] == "MERGE" and settings.get("rounds"):
+        request["rounds"] = True
     return request
 
 
@@ -697,6 +710,9 @@ class CADWORKBENCH_OT_mirror(viewport_dialog.ViewportDialog, bpy.types.Operator)
         if plane == "CUSTOM":
             keep = previous is not None and previous["plane"] == "CUSTOM" and not given("normal")
             settings["normal"] = list(previous["normal"] if keep else self.normal)
+        # Rounds cut along the mirror plane join into whole ones. A merge made before that keeps its faces and edges in
+        # their old order, or later steps built on it would land on other edges.
+        settings["rounds"] = previous is None or previous["mode"] != "MERGE" or previous.get("rounds", False)
         return settings
 
     def source_object(self, context, obj):
@@ -767,6 +783,7 @@ class CADWORKBENCH_OT_mirror_apply(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     target: StringProperty(options={"HIDDEN"})
+    touching: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})   # J: leave halves with a gap as they are
 
     def execute(self, context):
         obj = bpy.data.objects.get(self.target) if self.target else context.active_object
@@ -779,8 +796,11 @@ class CADWORKBENCH_OT_mirror_apply(bpy.types.Operator):
             if settings["mode"] == "LIVE":
                 follow_live(context)
             source = obj.cad_workbench_operand_a
-            settings["mode"] = "MERGE"
+            settings["mode"], settings["rounds"] = "MERGE", True
             result = run_engine(context, with_origin(obj, mirror_request(context, source, settings)))
+            if self.touching and result.get("warning"):
+                self.report({"ERROR"}, "The mirrored halves do not touch, so they stay two bodies.")
+                return {"CANCELLED"}
             rebuild_history(context, {obj: result})
             obj[MIRROR_KEY] = json.dumps(settings)
             hide_history_source(context, source)

@@ -12,7 +12,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 import numpy as np
 
-from . import BREP_KEY, cad_interaction, creation_collection, curves, millimeters_per_unit, mirror, operation_preview
+from . import BREP_KEY, cad_interaction, creation_collection, curves, hide_marker, millimeters_per_unit, mirror, operation_preview
 from . import run_engine, sketch_editor, snapping, viewport, viewport_dialog
 
 
@@ -224,7 +224,7 @@ def make_copies(context, objects, normal, distance):
                 copy[curves.SKETCH_KEY] = json.dumps(sketch)
                 shared.extend((obj, copy, index) for index in ends)
             if data is None:
-                copy.empty_display_size = 0.001
+                hide_marker(copy)
                 made[-1] = obj, copy, matrix, curves.wire_preview(context, copy)
     except curves.ERRORS:
         for _, copy, _, _ in made:

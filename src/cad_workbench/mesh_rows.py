@@ -554,24 +554,31 @@ class Rows:
         """The rows on a face without four sides in its two directions."""
         return [max(0, len(line) - 1) for line in self.lattices[face][1]] if face in self.lattices else [0, 0]
 
-    def border_shares(self, face):
-        """Segments for the CAD edges around a face without four sides, in step with the rows asked for on it."""
+    def border_ways(self, face):
+        """By CAD edge around a face without four sides: the direction it runs in, and how far it goes in that one.
+        And how far the face reaches in both."""
         surface, wires = self.layout[face - 1][1:3]
-        asked, runs = self.lines_asked(face), {}
+        runs, found = {}, {}
         for side in (side for wire in wires for side in wire if side.number):
             edge = self.edges[side.number]
             runs[side.number] = [side.at(edge.first + (edge.last - edge.first) * k / 16) for k in range(17)]
         spans = [(min(places), max(places)) for places in zip(*(at for run in runs.values() for at in run))]
         point, along = gp_Pnt(), [gp_Vec(), gp_Vec()]
         surface.D1(*(sum(span) / 2 for span in spans), point, *along)
-        shares = {}
         for number, run in runs.items():
             ways = [sum(abs(b[axis] - a[axis]) for a, b in zip(run, run[1:])) for axis in (0, 1)]
             axis = int(ways[1] * along[1].Magnitude() > ways[0] * along[0].Magnitude())
-            whole = spans[axis][1] - spans[axis][0]
-            if asked[axis] and whole:
+            found[number] = axis, ways[axis]
+        return found, [high - low for low, high in spans]
+
+    def border_shares(self, face):
+        """Segments for the CAD edges around a face without four sides, in step with the rows asked for on it."""
+        asked, shares = self.lines_asked(face), {}
+        ways, spans = self.border_ways(face)
+        for number, (axis, way) in ways.items():
+            if asked[axis] and spans[axis]:
                 # A bent piece, as around a hole, keeps its shape.
-                shares[number] = max(1, round(asked[axis] * ways[axis] / whole),
+                shares[number] = max(1, round(asked[axis] * way / spans[axis]),
                                      ceil(self.edges[number].turn / (pi / 3) - 1e-2))
         return shares
 
@@ -1417,22 +1424,31 @@ class Rows:
         """What can be asked for on each CAD face. {"sides": the vertices along its four sides}, or where it has no
         four sides {"edges": [numbers, vertices] of each line of CAD edges that runs on without a corner}. A curved
         face of these has its rows as well: "lines": their numbers in the two directions, "borders": the vertices of
-        the CAD edges that run in each of them."""
+        the CAD edges that run in each of them.
+        "at": the places for the numbers of the sides or edges, and "lines_at" for the two of the rows: on the CAD
+        edges themselves, so that they stay where they are while the numbers change."""
         found = []
         for face, item in enumerate(self.layout, 1):
             if face in self.four:
                 found.append({"sides": [[vertex for vertex in self.nodes(side) if vertex is not None]
-                                        for side in self.four[face]]})
+                                        for side in self.four[face]],
+                              "at": [self.middle(side) for side in self.four[face]]})
                 continue
             wires = [item[2][0]] if item[0] == "cap" else [] if item[0] == "ball" else item[2]
-            handle, seen = {"edges": []}, set()
+            lines, seen = [], set()
             for line in (line for wire in wires for line in self.smooth_lines(wire)):
                 line = [side for side in line if side.number not in seen]
                 seen.update(side.number for side in line)
                 if line:
-                    handle["edges"].append([[side.number for side in line], self.nodes(line)])
+                    lines.append(line)
+            lines.sort(key=self.span, reverse=True)
+            handle = {"edges": [[[side.number for side in line], self.nodes(line)] for line in lines],
+                      "at": [self.middle(line) for line in lines]}
             if self.has_lines(face) and any(counts := self.line_counts(face)):
-                handle.update(lines=counts, borders=self.borders(face))
+                borders = self.borders(face)
+                handle.update(lines=counts, borders=[[self.nodes([side]) for side in sides] for sides in borders],
+                              lines_at=[self.middle([max(sides, key=lambda side: self.span([side]))]) if sides else None
+                                        for sides in borders])
             found.append(handle)
         return found
 
@@ -1449,13 +1465,27 @@ class Rows:
         return [line for line in lines if line[0].number]
 
     def borders(self, face):
-        """The vertices of the CAD edges around a face, by the direction in which each one runs."""
-        steps, found = self.lattices[face][0], ([], [])
+        """The CAD edges around a face, by the direction in which each one runs."""
+        ways, found = self.border_ways(face)[0], ([], [])
         for side in {side.number: side for wire in self.layout[face - 1][2] for side in wire if side.number}.values():
-            line = self.traces([side])
-            ways = [sum(abs(b[axis] - a[axis]) for a, b in zip(line, line[1:])) / steps[axis] for axis in (0, 1)]
-            found[int(ways[1] > ways[0])].append(self.nodes([side]))
+            found[ways[side.number][0]].append(side)
         return found
+
+    def span(self, sides):
+        """The length of these sides together, on the CAD edges."""
+        return sum(self.edges[side.number].length for side in sides if side.number)
+
+    def middle(self, sides):
+        """The point halfway along these sides, on the CAD edges; None on a pole."""
+        way = self.span(sides) / 2
+        for side in sides:
+            if side.number:
+                edge = self.edges[side.number]
+                if way <= edge.length * (1 + 1e-9):
+                    way = way if side.forward else edge.length - way
+                    return xyz(edge.curve.Value(GCPnts_AbscissaPoint(edge.curve, way, edge.first).Parameter()))
+                way -= edge.length
+        return None
 
     def triangles(self):
         """The triangles of each polygon."""

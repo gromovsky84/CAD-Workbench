@@ -9,7 +9,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProp
 from mathutils import Matrix, Vector
 
 from . import (ACCEPTED_BOOLEAN_KEY, BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, PREVIEW_HINTS_KEY, apply_solid, cad_matrix,
-               hide_history_source, history_consumers, millimeters_per_unit, operands, placement, rebuild_history,
+               hide_history_source, hide_marker, history_consumers, millimeters_per_unit, operands, placement, rebuild_history,
                origin_matrix, run_engine, show_history_source, solid_payload, store_geometry, with_origin)
 from .curves import is_profile, profile_payload
 from . import operation_preview, viewport
@@ -685,7 +685,7 @@ def separate_bodies(context, obj):
     bodies = []
     for piece in pieces:
         body = bpy.data.objects.new(name, None)
-        body.empty_display_size = obj.empty_display_size
+        hide_marker(body)
         body.color = obj.color
         for collection in obj.users_collection:
             collection.objects.link(body)

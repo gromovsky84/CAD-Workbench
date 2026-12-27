@@ -15,8 +15,8 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
-from . import (BREP_KEY, apply_solid, creation_collection, hide_history_source, millimeters_per_unit, placement, rebuild_history,
-               run_engine, show_history_source, step_frame)
+from . import (BREP_KEY, apply_solid, creation_collection, hide_history_source, hide_marker, millimeters_per_unit, placement,
+               rebuild_history, run_engine, show_history_source, step_frame)
 from . import sketch_input, viewport_dialog
 
 
@@ -618,7 +618,7 @@ def create_profile(context, name, matrix, *, sketch=None, radius=None, spiral=No
         geometry = run_engine(context, {"action": "WIRE_PREVIEW", "profile": profile})
     collection = creation_collection(context, "SKETCH")
     obj = bpy.data.objects.new(name, None)
-    obj.empty_display_size = 0.001
+    hide_marker(obj)
     collection.objects.link(obj)
     obj.matrix_world = matrix
     if sketch is not None:
@@ -858,7 +858,7 @@ def commit_point_move(context, obj, points, index, links):
 
 
 def commit_points(context, updates):
-    from . import sketch_editor, viewport
+    from . import history_consumers, sketch_editor, viewport
 
     before = {obj: (key, obj[key]) for obj, (key, _) in updates.items()}
     try:
@@ -878,6 +878,12 @@ def commit_points(context, updates):
         if (not spatial_sketch and SKETCH_KEY in peer
                 and any(abs(point[2]) > 1e-4 for point in json.loads(peer[SKETCH_KEY])["points"])):
             peer.cad_workbench_sketch_group = None
+    # Points dragged away would leave the origin where the curve used to be. A hidden curve waits: Blender does not
+    # update its matrix_world, which the curves joined to it are placed by.
+    consumers = history_consumers(context.scene)
+    for peer in before:
+        if peer.visible_get(view_layer=context.view_layer) and can_recenter_curve(peer, consumers):
+            recenter_curve(context, peer, staged[peer])
 
 
 def plane_point(context, event, matrix):
@@ -2607,35 +2613,85 @@ def select_curve(context, obj):
     context.view_layer.objects.active = obj
 
 
-def recenter_curve(context, obj):
-    """Move a sketch or wire curve's origin to the middle of its bounds without moving the curve in the world:
-    its points are re-expressed from the new origin, and its children keep their world place. Returns True when
-    the origin moved. Curves a history step (or another curve) is built from must not be passed."""
-    from . import viewport
+def can_recenter_curve(obj, consumers):
+    """Whether the origin of the curve can move while every step built from it stays as it is. Left alone: curves
+    computed in place from others (Bridge Curve), joined sources, fills computed in the curve's own space, and a
+    profile revolved about its own origin."""
+    from . import history_inputs, is_placed_step, offset_tools, revolve
 
-    if obj.type != "EMPTY" or obj.get(TRIM_REMOVED_KEY) or not ((SKETCH_KEY in obj) ^ (TRIMMED_KEY in obj) or TRIMMED_KEY in obj):
+    if (obj.type != "EMPTY" or obj.get(TRIM_REMOVED_KEY) or obj.get(JOIN_SOURCE_KEY) or history_inputs(obj)
+            or not (SKETCH_KEY in obj or TRIMMED_KEY in obj) or obj.library is not None
+            or obj.override_library is not None):
         return False
-    children = [(child, child.matrix_world.copy()) for child in obj.children]
-    world = obj.matrix_world.copy()
-    try:
-        if TRIMMED_KEY in obj:
-            new_world, wire, moved = centered_wire(context, world, json.loads(obj[TRIMMED_KEY]))
-            if not moved:
+    for step in consumers.get(obj, ()):
+        if REGION_KEY in step:
+            if step.cad_workbench_operand_a in (None, obj):
                 return False
-            obj[TRIMMED_KEY] = json.dumps(wire)
-        else:
-            sketch = json.loads(obj[SKETCH_KEY])
-            new_world, sketch, offset = centered_sketch(context, world, sketch)
-            if offset.length < 1e-6:
+        elif is_placed_step(step) or step.cad_workbench_operand_a != obj:
+            continue   # it reads the curve's place in the world
+        elif not step.get(BREP_KEY):
+            return False
+        elif revolve.REVOLVE_KEY in step:
+            if json.loads(step[revolve.REVOLVE_KEY])["axis_source"] == "PROFILE":
                 return False
-            obj[SKETCH_KEY] = json.dumps(sketch)
-    except ERRORS:
+        elif EXTRUSION_KEY not in step and offset_tools.KEY not in step:
+            return False
+    return True
+
+
+def recenter_curve(context, obj, model=None):
+    """Move a sketch or wire curve's origin to the middle of its bounds without moving the curve in the world:
+    its points are re-expressed from the new origin, and its children and the steps built from it stay where they
+    are. Returns True when the origin moved. Only for curves that `can_recenter_curve` allows. `model` is the
+    curve's viewport data when it is known already."""
+    import numpy as np
+
+    from . import follow_source_origin, shifted_mesh, viewport
+
+    units = millimeters_per_unit(context.scene)
+    sketch = None
+    if TRIMMED_KEY in obj:
+        try:
+            result = run_engine(context, {"action": "CENTER_WIRE", "profile": json.loads(obj[TRIMMED_KEY])})
+        except ERRORS:
+            return False
+        center = Vector(result["offset"])
+    else:
+        sketch = json.loads(obj[SKETCH_KEY])
+        center = points_center(sketch["points"])
+    if center is None or center.length < 1e-4:
         return False
-    obj.matrix_world = new_world
+    before = obj.location.copy()
+    turn = obj.matrix_basis.to_3x3()
+    obj.location = before + turn @ (center / units)
+    if sketch is not None:
+        # Locations are float32: the points follow the step the origin really made, so that they stay exact and
+        # the contour stays closed.
+        step = [(new - old) * units for new, old in zip(obj.location, before)]
+        try:
+            offset = [float(value) for value in np.linalg.solve(np.array(turn, dtype=np.float64), step)]
+        except np.linalg.LinAlgError:   # flattened by a zero scale
+            obj.location = before
+            return False
+        if all(point[2] == 0 for point in sketch["points"]):
+            offset[2] = 0.0   # a flat curve stays exactly flat
+        sketch["points"] = [[value - shift for value, shift in zip(point, offset)] for point in sketch["points"]]
+        obj[SKETCH_KEY] = json.dumps(sketch)
+    else:
+        offset = result["offset"]
+        obj[TRIMMED_KEY] = json.dumps(result["profile"])
+    back = Vector([-value / units for value in offset])
+    for child in obj.children:
+        child.location += child.matrix_parent_inverse.to_3x3().inverted_safe() @ back
+    for step in context.scene.objects:
+        if step != obj:
+            follow_source_origin(step, obj, offset)
+    selection = context.window_manager.cad_workbench_selection
+    if selection.body == obj:   # the picked place is kept in the curve's own space
+        selection.point = Vector(selection.point) + back
     context.view_layer.update()
-    for child, matrix in children:
-        child.matrix_world = matrix
-    viewport.remember(context, obj, wire_preview(context, obj), viewport_stamp(obj))
+    viewport.remember(context, obj, wire_preview(context, obj) if model is None else shifted_mesh(model, offset),
+                      viewport_stamp(obj))
     return True
 
 
@@ -2643,8 +2699,7 @@ class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
     bl_idname = "cad_workbench.center_curve_origin"
     bl_label = "Center Origin"
     bl_description = ("Move the origin (pivot) of the selected curves and bodies to the middle of their bounds. They "
-                      "stay where they are, and so do all their History steps. Curves that a CAD operation is built from "
-                      "are skipped")
+                      "stay where they are, and so do all their History steps and the bodies built from them")
     bl_options = {"UNDO"}
 
     @classmethod
@@ -2654,7 +2709,7 @@ class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
             for obj in context.selected_objects)
 
     def execute(self, context):
-        from . import cad_interaction, can_center_body, center_body, history_consumers, history_inputs, sketch_editor
+        from . import cad_interaction, can_center_body, center_body, history_consumers, sketch_editor
 
         consumers = history_consumers(context.scene)
         moved = skipped = bodies = 0
@@ -2670,7 +2725,7 @@ class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
                 continue
             if obj.type != "EMPTY" or not (SKETCH_KEY in obj or TRIMMED_KEY in obj):
                 continue
-            if consumers.get(obj) or history_inputs(obj) or obj.get(JOIN_SOURCE_KEY):
+            if not can_recenter_curve(obj, consumers):
                 skipped += 1
                 continue
             if recenter_curve(context, obj):
@@ -2680,7 +2735,7 @@ class CADWORKBENCH_OT_center_curve_origin(bpy.types.Operator):
             cad_interaction.clear_selection(context)   # picked points are kept in the body's own space
         if context.area is not None:
             context.area.tag_redraw()
-        note = f" {skipped} left alone: a sketch's fill, linked, or a curve used by CAD operations." if skipped else ""
+        note = f" {skipped} left alone: a sketch's fill, a linked object, or a curve whose origin a CAD operation needs." if skipped else ""
         moved += bodies
         self.report({"INFO"}, f"Centered the origin of {moved} object{'s' if moved != 1 else ''}.{note}")
         return {"FINISHED"}
@@ -2736,7 +2791,7 @@ class CADWORKBENCH_OT_join_curves(bpy.types.Operator):
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         obj = bpy.data.objects.new("CAD Joined Curve", None)
-        obj.empty_display_size = 0.001
+        hide_marker(obj)
         creation_collection(context, "SKETCH").objects.link(obj)
         if moved:
             if reference.parent is not None:
@@ -3053,7 +3108,7 @@ class CADWORKBENCH_OT_edges_to_curves(bpy.types.Operator):
         created = []
         for body, frame, profile, model in made:
             obj = bpy.data.objects.new("CAD Edge Curve", None)
-            obj.empty_display_size = 0.001
+            hide_marker(obj)
             collection.objects.link(obj)
             obj.matrix_world = body.matrix_world @ frame
             obj[TRIMMED_KEY] = json.dumps(profile)

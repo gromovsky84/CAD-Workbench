@@ -251,8 +251,10 @@ def compatible_source(obj):
 
 
 def reconnect(context, node, source, graph):
+    """Rebuild what follows `node` from its `source`. Returns {step name: how many picked faces or edges it lost}."""
+    lost = {}
     result = run_engine(context, viewport.preview_request(source))
-    result.update(brep=source[BREP_KEY], solid=not source.get(SURFACE_KEY), removed_step=True)
+    result.update(brep=source[BREP_KEY], solid=not source.get(SURFACE_KEY), removed_step=True, lost_parts=lost)
     for field, key in (("junction_edges", JUNCTIONS_KEY), ("fillet_faces", FILLET_FACES_KEY)):
         if key in source:
             result[field] = json.loads(source[key])
@@ -268,6 +270,8 @@ def reconnect(context, node, source, graph):
         for item in obj.cad_workbench_region_sources:
             if item.curve == node:
                 item.curve = source
+    return {user.name: count for name, count in lost.items()
+            for user in graph if context.scene.objects[name] in graph[user]}
 
 
 class CADWORKBENCH_OT_history_remove(bpy.types.Operator):
@@ -342,7 +346,10 @@ class CADWORKBENCH_OT_history_remove(bpy.types.Operator):
         still_used = set().union(*(inputs for obj, inputs in graph.items() if obj not in affected))
         active_was_removed = context.active_object in affected
         if source is not None:
-            reconnect(context, node, source, graph)
+            lost = reconnect(context, node, source, graph)
+            if lost:
+                self.report({"WARNING"}, "Some picked faces or edges went with the removed step: " + ", ".join(
+                    f"{name} ({count})" for name, count in lost.items()))
             restored.discard(source)
         detach_regions(context, kept, pending)
         for entry in affected:

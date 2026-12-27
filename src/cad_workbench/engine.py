@@ -483,15 +483,6 @@ def mirror_shape(request, metadata=None):
     transform = gp_Trsf()
     transform.SetMirror(gp_Ax2(point, gp_Dir(direction)))
     merging = request.get("mode") == "MERGE"
-    lids = []
-    if merging:
-        try:
-            # Open halves are closed first: their lids meet in the plane and vanish, which leaves a solid.
-            source, lids = close_openings(source)
-        except ValueError:
-            pass   # an opening that is not flat: the surfaces are merged as they are
-    mirrored = BRepBuilderAPI_Transform(source, transform, True)
-    copy = mirrored.Shape()
     if metadata is not None:
         # The plane handle: the panel's double arrow sits on the plane, level with the body's centre, and drags
         # the plane's offset.
@@ -511,7 +502,67 @@ def mirror_shape(request, metadata=None):
                                      "value": request.get("offset", 0.0)}
         metadata["mirror_plane"] = [[point.X(), point.Y(), point.Z()], [direction.X(), direction.Y(), direction.Z()]]
     if not merging:
-        return copy
+        return BRepBuilderAPI_Transform(source, transform, True).Shape()
+    merged = merge_mirrored(source, transform, point, direction, request.get("rounds", False))
+    if merged is None:
+        raise ValueError("Merging the mirrored halves gave an invalid body.")
+    if metadata is not None and len(unique_shapes(merged, TopAbs_SOLID_kind())) > 1:
+        metadata["warning"] = "The halves do not touch: the result holds two separate solids."
+    return merged
+
+
+def merge_mirrored(source, transform, point, direction, rounds=True):
+    """The body and its mirror image as one, with the lines between them removed, or None when that gives no valid
+    body. A round that the mirror closes to a full turn (a boss or bore cut along its axis) needs its surface turned
+    first, see `aligned_rounds`; without it Open CASCADE makes an invalid face or, on a ball, never comes back. Rounds
+    that do not join even so keep their lines, everything else is joined. Without `rounds` (a step made before this)
+    the body comes out as it always did wherever that worked: later steps know its faces and edges by number."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+    from OCP.TopAbs import TopAbs_SOLID
+
+    if not rounds:
+        merged = unify_faces(fused_halves(source, transform))
+        if is_valid(merged):
+            return merged
+    # Edges and faces a few float32 steps wide, left by Booleans with slots and rounds that only just miss each other,
+    # are enough to spoil a joined flat face: the body goes without them first.
+    whole = []
+    for body in (without_specks(source), source):
+        if body is not None:
+            joined = joined_halves(body, transform, point, direction)
+            whole.append(joined if joined is not None else fused_halves(body, transform))
+    for prepare in (aligned_rounds, round_lines):
+        for shape in whole:
+            try:
+                # A copy for each try: both steps leave their marks on the edges of the shape they work on.
+                prepared, kept = prepare(BRepBuilderAPI_Copy(shape).Shape())
+                unifier = ShapeUpgrade_UnifySameDomain(prepared, True, True, False)
+                unifier.KeepShapes(kept)
+                unifier.Build()
+                merged = unifier.Shape()
+            except Exception as error:   # noqa: BLE001
+                if not occt_error(error):
+                    raise
+                continue
+            if (not merged.IsNull() and is_sound(merged)
+                    and len(unique_shapes(merged, TopAbs_SOLID)) == len(unique_shapes(shape, TopAbs_SOLID))):
+                return merged
+    return next((shape for shape in whole if is_valid(shape)), None)
+
+
+def fused_halves(source, transform):
+    """The Union of the body and its mirror image."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+
+    lids = []
+    try:
+        # Open halves are closed first: their lids meet in the plane and vanish, which leaves a solid.
+        source, lids = close_openings(source)
+    except ValueError:
+        pass   # an opening that is not flat: the surfaces are merged as they are
+    mirrored = BRepBuilderAPI_Transform(source, transform, True)
+    copy = mirrored.Shape()
     operation = boolean_operation("FUSE", source, copy)
     if not operation.IsDone():
         raise ValueError("Open CASCADE could not merge the mirrored halves.")
@@ -519,12 +570,298 @@ def mirror_shape(request, metadata=None):
     if lids:
         result = reopen("FUSE", operation, result, (source, copy),
                         (lids, [mirrored.ModifiedShape(lid) for lid in lids]))
-    merged = unify_faces(result)
-    if not is_valid(merged):
-        raise ValueError("Merging the mirrored halves gave an invalid body.")
-    if metadata is not None and len(unique_shapes(merged, TopAbs_SOLID_kind())) > 1:
-        metadata["warning"] = "The halves do not touch: the result holds two separate solids."
-    return merged
+    return result
+
+
+def joined_halves(source, transform, point, direction):
+    """The solid and its mirror image sewn along the plane, or None when the solid does not end with flat faces exactly
+    on the plane. Those faces are left out and nothing else changes: no Boolean has to work through the whole body,
+    where it could fail on a detail far from the plane."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepLib import BRepLib
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_SHELL, TopAbs_SOLID
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS_Shell
+    from OCP.gp import gp_Ax3, gp_Dir, gp_Trsf
+
+    if len(unique_shapes(source, TopAbs_SOLID)) != 1 or len(unique_shapes(source, TopAbs_SHELL)) != 1:
+        return None
+    outside = []
+    for item in shape_faces(source):
+        face = shape_cast("Face")(item)
+        if BRepAdaptor_Surface(face, False).GetType() == GeomAbs_Plane:
+            origin, normal = outward_plane(face)
+            if normal.IsParallel(direction, 1e-8) and on_plane(point, direction, origin, 1e-6):
+                continue
+        outside.append(face)
+    if len(outside) == len(list(shape_faces(source))):
+        return None
+    # The whole body on one side of the plane.
+    frame = gp_Trsf()
+    frame.SetTransformation(gp_Ax3(point, gp_Dir(direction)))
+    bounds = bounding_box(source.Moved(TopLoc_Location(frame)))
+    if bounds.CornerMin().Z() < -1e-3 and bounds.CornerMax().Z() > 1e-3:
+        return None
+    mirrored = BRepBuilderAPI_Transform(source, transform, True)
+    builder = BRep_Builder()
+    sewing = BRepBuilderAPI_Sewing(1e-5)
+    for faces in (outside, [mirrored.ModifiedShape(face) for face in outside]):
+        shell = TopoDS_Shell()
+        builder.MakeShell(shell)
+        for face in faces:
+            builder.Add(shell, face)
+        sewing.Add(shell)
+    sewing.Perform()
+    shells = unique_shapes(sewing.SewedShape(), TopAbs_SHELL)
+    if len(shells) != 1 or sewing.NbFreeEdges() or sewing.NbMultipleEdges():
+        return None
+    solid = BRepBuilderAPI_MakeSolid(shape_cast("Shell")(shells[0])).Solid()
+    BRepLib.OrientClosedSolid_s(solid)
+    return solid if is_valid(solid) else None
+
+
+def without_specks(shape):
+    """The shape without edges as short and faces as narrow as float32 noise, or None when it has none or does not
+    survive that."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.ShapeFix import ShapeFix_FixSmallFace, ShapeFix_Wireframe
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
+
+    def count(item, kind):
+        return len(unique_shapes(item, kind))
+
+    bounds = bounding_box(shape)
+    if bounds.IsVoid() or not count(shape, TopAbs_SOLID):
+        return None
+    size = max(1e-5, 1e-6 * max(abs(value) for corner in (bounds.CornerMin(), bounds.CornerMax())
+                                for value in corner.Coord()))
+    try:
+        faces = ShapeFix_FixSmallFace()
+        faces.Init(BRepBuilderAPI_Copy(shape).Shape())
+        faces.SetPrecision(size)
+        faces.SetMaxTolerance(size)
+        faces.Perform()
+        edges = ShapeFix_Wireframe(faces.FixShape())
+        edges.SetPrecision(size)
+        edges.SetMaxTolerance(size)
+        edges.ModeDropSmallEdges = True
+        edges.FixSmallEdges()
+        cleaned = edges.Shape()
+    except Exception as error:   # noqa: BLE001
+        if not occt_error(error):
+            raise
+        return None
+    if cleaned.IsNull() or all(count(cleaned, kind) == count(shape, kind) for kind in (TopAbs_FACE, TopAbs_EDGE)):
+        return None
+    if (count(cleaned, TopAbs_SOLID) != count(shape, TopAbs_SOLID) or not is_valid(cleaned)
+            or not math.isclose(solid_volume(cleaned), solid_volume(shape), rel_tol=1e-6)):
+        return None
+    return cleaned
+
+
+def is_sound(shape):
+    """Whether the shape is valid, no face runs past a full turn of its surface and none has lost its whole border (a
+    joined ring). Such faces pass the B-rep check, but their volume or mesh is wrong."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE
+
+    for face in shape_faces(shape):
+        if not unique_shapes(face, TopAbs_EDGE):
+            return False
+        surface = BRep_Tool.Surface_s(face)
+        if surface.IsUPeriodic():
+            low, high, _, _ = BRepTools.UVBounds_s(face)
+            if high - low > surface.UPeriod() + 1e-6:
+                return False
+    return is_valid(shape)
+
+
+def round_surface(face):
+    """(surface, frame, sizes) of a face on a cylinder, cone, ball or torus (a spline surface that is really one
+    included), None for any other face."""
+    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+
+    surface = analytic_surface(face)
+    adaptor = GeomAdaptor_Surface(surface)
+    kind = adaptor.GetType()
+    if kind == GeomAbs_Plane:
+        return None
+    if kind == GeomAbs_Cylinder:
+        item = adaptor.Cylinder()
+        return surface, item.Position(), (item.Radius(),)
+    if kind == GeomAbs_Cone:
+        item = adaptor.Cone()
+        return surface, item.Position(), (item.RefRadius(), item.SemiAngle())
+    if kind == GeomAbs_Sphere:
+        item = adaptor.Sphere()
+        return surface, item.Position(), (item.Radius(),)
+    if kind == GeomAbs_Torus:
+        item = adaptor.Torus()
+        return surface, item.Position(), (item.MajorRadius(), item.MinorRadius())
+    return None
+
+
+def same_round(first, second):
+    """Whether two `round_surface` answers are one cylinder, cone, ball or torus. The halves of a body that Blender's
+    float32 matrix put a hair off the mirror plane count as one, like in `mirror_plane_shift`."""
+    from OCP.Geom import Geom_ConicalSurface, Geom_SphericalSurface
+
+    if first is None or second is None or type(first[0]) is not type(second[0]):
+        return False
+    (surface, frame, sizes), (_, other, others) = first, second
+    limit = max(1e-4, 1e-6 * max(sizes))
+    if isinstance(surface, Geom_ConicalSurface):
+        if abs(abs(sizes[1]) - abs(others[1])) > 1e-6 or not frame.Axis().IsParallel(other.Axis(), 1e-6):
+            return False
+        # The same apex: the reference circles may lie at different heights.
+        apexes = [axes.Location().XYZ().Added(axes.Direction().XYZ().Multiplied(-size[0] / math.tan(size[1])))
+                  for axes, size in ((frame, sizes), (other, others))]
+        return apexes[0].Subtracted(apexes[1]).Modulus() <= limit / abs(math.sin(sizes[1]))
+    if any(abs(a - b) > limit for a, b in zip(sizes, others)):
+        return False
+    if isinstance(surface, Geom_SphericalSurface):
+        return frame.Location().Distance(other.Location()) <= limit
+    if not any(frame.Axis().IsCoaxial(axis, 1e-6, limit) for axis in (other.Axis(), other.Axis().Reversed())):
+        return False
+    return len(sizes) == 1 or frame.Location().Distance(other.Location()) <= limit
+
+
+def round_groups(shape):
+    """[(faces, lines, (surface, frame, sizes) of the first face)]: neighbouring faces of one round surface, and the
+    edges between them."""
+    adjacency = edge_adjacency(shape)
+    index = shape_index(shape, TopAbs_FACE_kind())
+    faces = [shape_cast("Face")(index.FindKey(number)) for number in range(1, index.Extent() + 1)]
+    rounds = [round_surface(face) for face in faces]
+    parent = list(range(len(faces)))
+
+    def root(number):
+        while parent[number] != number:
+            parent[number] = parent[parent[number]]
+            number = parent[number]
+        return number
+
+    lines = []
+    for number in range(1, adjacency.Extent() + 1):
+        pair = [index.FindIndex(face) - 1 for face in adjacency.FindFromIndex(number)]
+        if len(pair) == 2 and pair[0] != pair[1] and same_round(rounds[pair[0]], rounds[pair[1]]):
+            parent[root(pair[0])] = root(pair[1])
+            lines.append((pair[0], shape_cast("Edge")(adjacency.FindKey(number))))
+    groups = {}
+    for owner, line in lines:
+        groups.setdefault(root(owner), []).append(line)
+    result = []
+    for key, edges in groups.items():
+        members = [number for number in range(len(faces)) if root(number) == key]
+        result.append(([faces[number] for number in members], edges, rounds[members[0]]))
+    return result
+
+
+def round_lines(shape):
+    """(shape, the lines inside its round faces), to join only the other faces."""
+    kept = collection_type("shape_map")()
+    for _, lines, _ in round_groups(shape):
+        for line in lines:
+            kept.Add(line)
+    return shape, kept
+
+
+def aligned_rounds(shape):
+    """(shape, no lines to keep): every group of faces that goes all the way round one surface is laid on copies of
+    that surface turned so that its seam runs along a line between the halves. The halves bring two surfaces, mirrored
+    to each other, whose seams lie elsewhere: ShapeUpgrade then makes a face that starts at one seam and ends at
+    another, and the body is invalid. With the seam on such a line the joined face closes there."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools, BRepTools_ReShape
+    from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+
+    reshape = BRepTools_ReShape()
+    for faces, lines, (surface, frame, _) in round_groups(shape):
+        period = surface.UPeriod()
+        probe = ShapeAnalysis_Surface(surface)
+
+        def turns(line):
+            """The angles on the surface of three points of the line."""
+            curve = BRepAdaptor_Curve(line)
+            start, end = curve.FirstParameter(), curve.LastParameter()
+            return [probe.ValueOfUV(curve.Value(start + (end - start) * step), 1e-6).X() for step in (0.25, 0.5, 0.75)]
+
+        def apart(a, b):
+            return abs((a - b + period / 2) % period - period / 2)
+
+        # Lines that run along the axis, by their angle. The one in the fewest pieces makes the plainest seam.
+        columns = []
+        for line in lines:
+            angles = turns(line)
+            if max(apart(angle, angles[0]) for angle in angles) > 1e-6:
+                continue
+            column = next((column for column in columns if apart(column[0], angles[0]) < 1e-6), None)
+            if column is None:
+                columns.append((angles[0], [line]))
+            else:
+                column[1].append(line)
+        # Without such a line the faces are whole rings end to end (a bore along the mirror's normal): one surface for
+        # all of them is enough.
+        angle = 0.0 if not columns else min(columns, key=lambda column: len(column[1]))[0]
+        turned = surface.Rotated(frame.Axis(), angle if frame.Direct() else -angle)
+        try:
+            laid = [face_on_surface(face, turned) for face in faces]
+        except ValueError:
+            continue
+        spans = sorted(BRepTools.UVBounds_s(face)[:2] for face in laid)
+        reached = 0.0
+        for low, high in spans:
+            if low > reached + 1e-6:
+                break
+            reached = max(reached, high)
+        if reached < period - 1e-6:
+            continue   # not a full turn: joined as it is
+        for face, copy in zip(faces, laid):
+            reshape.Replace(face, copy)
+    return reshape.Apply(shape), collection_type("shape_map")()
+
+
+def face_on_surface(face, surface):
+    """`face` with the same edges on a copy of `surface`, which is the same round but starts elsewhere or is its mirror
+    image."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepTools import BRepTools
+    from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+    from OCP.ShapeFix import ShapeFix_Face
+    from OCP.TopAbs import TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_WIRE
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    def normal(item, u, v):
+        point, along, across = gp_Pnt(), gp_Vec(), gp_Vec()
+        item.D1(u, v, point, along, across)
+        return point, along.Crossed(across)
+
+    low, high, bottom, top = BRepTools.UVBounds_s(face)
+    middle, old = normal(BRep_Tool.Surface_s(face), (low + high) / 2, (bottom + top) / 2)
+    place = ShapeAnalysis_Surface(surface).ValueOfUV(middle, 1e-6)
+    flipped = old.Dot(normal(surface, place.X(), place.Y())[1]) < 0
+
+    plain = shape_cast("Face")(face.Oriented(TopAbs_FORWARD))
+    outer = BRepTools.OuterWire_s(plain)
+    wires = [outer, *(wire for wire in unique_shapes(plain, TopAbs_WIRE) if not wire.IsSame(outer))]
+    wires = [shape_cast("Wire")(wire.Reversed() if flipped else wire) for wire in wires]
+    # A copy for each face: two faces that meet at the seam would overwrite each other's curve on a shared surface.
+    maker = BRepBuilderAPI_MakeFace(surface.Copy(), wires[0], False)
+    for wire in wires[1:]:
+        maker.Add(wire)
+    if not maker.IsDone():
+        raise ValueError("Open CASCADE could not lay a face on the turned surface.")
+    fix = ShapeFix_Face(maker.Face())
+    fix.Perform()
+    laid = shape_cast("Face")(fix.Face())
+    reverse = (face.Orientation() == TopAbs_REVERSED) != flipped
+    return laid if (laid.Orientation() == TopAbs_REVERSED) == reverse else shape_cast("Face")(laid.Reversed())
 
 
 def boolean_fuzz(first, second):
@@ -4639,10 +4976,30 @@ def crossed_corners(body, edges, selected, patched, options):
                         fewer_patches=len(patched), **options)
 
 
-def fillet_shape(body, edges, selected, *, end_radius=None, faulty=None, precision=None, fewer_patches=None):
+# Where two rounds meet, the curve between them can start exactly on the seam of a round's cylinder. Rounding noise then
+# decides whether Open CASCADE reads that end as 0 or as a full turn; the wrong one winds the edge once round the
+# cylinder, at sizes here and there (1.88, 1.9 and 1.95 mm, but not 1.89). Such a body is mostly invalid; one that passes
+# (1.61 mm) hung BRepMesh for good. Finer tolerances do not help, a size this share larger does (the last, 0.00002 mm at
+# 2 mm, is rarely needed).
+SEAM_HAIRS = (1e-9, 1e-7, 1e-5)
+
+
+def wound_round(body, shape, size):
+    """Whether a fillet has an edge wound round a seam: its tolerance is then many times the radius (an imported body
+    may bring wide tolerances of its own)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+
+    widest = BRep_Tool.MaxTolerance_s(shape, TopAbs_EDGE)
+    return widest > size and widest > 2 * BRep_Tool.MaxTolerance_s(body, TopAbs_EDGE)
+
+
+def fillet_shape(body, edges, selected, *, end_radius=None, faulty=None, precision=None, fewer_patches=None,
+                 seam=True):
     """Round the edges with BRepFilletAPI. On failure returns None and, when `faulty` is a list,
     appends the edges of the contours Open CASCADE could not build. `precision`: see PRECISE_BLEND.
-    `fewer_patches`: None as well unless fewer corners than this end in a patch (see crossed_corners)."""
+    `fewer_patches`: None as well unless fewer corners than this end in a patch (see crossed_corners).
+    `seam`: try again a hair larger when an edge got wound round a seam (see SEAM_HAIRS)."""
     from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
     from OCP.TopAbs import TopAbs_EDGE
@@ -4682,8 +5039,16 @@ def fillet_shape(body, edges, selected, *, end_radius=None, faulty=None, precisi
                     faulty.extend(builder.Edge(contour, item) for item in range(1, builder.NbEdges(contour) + 1))
             return None
         result = builder.Shape()
-        if result.IsNull() or not is_valid(result):
+        if result.IsNull():
             return None
+        wound = wound_round(body, result, max(size for _, size in edges))
+        if wound or not is_valid(result):
+            if not seam or not wound:
+                return None
+            tries = (fillet_shape(body, [(edge, size * (1 + hair)) for edge, size in edges], selected,
+                                  end_radius=None if end_radius is None else end_radius * (1 + hair),
+                                  precision=precision, fewer_patches=fewer_patches, seam=False) for hair in SEAM_HAIRS)
+            return next((made for made in tries if made is not None), None)
         # Open CASCADE can report success and leave some of the edges sharp (three rounds meeting at a corner of
         # a long body): an edge that is still there was not rounded.
         left = shape_index(result, TopAbs_EDGE)
@@ -7171,6 +7536,261 @@ def remap_topology(request):
         result["face_shift"] = face_shifts[0] if len(face_shifts) == 1 else None
         result["face_kept"] = bool(exact)   # the same outline, not just an overlap
     return result
+
+
+def tangent_edges(shape, start):
+    """The numbers of the edges that run on smoothly from edge `start`, itself among them."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    edges = shape_index(shape, TopAbs_EDGE)
+    users = collection_type("shape_adjacency")()
+    TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_VERTEX, TopAbs_EDGE, users, False)
+
+    def leaving(number, corner):
+        """The directions the edge leaves this place in: two for a closed edge."""
+        edge = shape_cast("Edge")(edges.FindKey(number))
+        if BRep_Tool.Degenerated_s(edge):
+            return []
+        curve, found = BRepAdaptor_Curve(edge), []
+        for parameter, sense in ((curve.FirstParameter(), 1.0), (curve.LastParameter(), -1.0)):
+            point, direction = gp_Pnt(), gp_Vec()
+            curve.D1(parameter, point, direction)
+            if point.Distance(corner) < 1e-4 and direction.Magnitude() > 1e-9:
+                found.append(direction.Normalized().Multiplied(sense))
+        return found
+
+    chain, queue = {start}, [start]
+    while queue:
+        number = queue.pop()
+        for vertex in unique_shapes(edges.FindKey(number), TopAbs_VERTEX):
+            corner = BRep_Tool.Pnt_s(shape_cast("Vertex")(vertex))
+            own = leaving(number, corner)
+            for other in users.FindFromKey(vertex):
+                near = edges.FindIndex(other)
+                if near not in chain and any(a.Dot(b) < -1 + 1e-5 for a in own for b in leaving(near, corner)):
+                    chain.add(near)
+                    queue.append(near)
+    return chain
+
+
+class TopologyMatch:
+    """Where the faces, edges and vertices of `old` are on `new`, the same body without one of its earlier steps.
+
+    A face or an edge is found by the place it takes: it may have grown or shrunk where the step is gone. What moved
+    is found by its number when both bodies are built alike, else by the faces around it."""
+
+    def __init__(self, old, new):
+        from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_VERTEX
+
+        self.shapes = old, new
+        self.faces = tuple([shape_cast("Face")(face) for face in unique_shapes(shape, TopAbs_FACE)] for shape in (old, new))
+        self.edges = tuple([shape_cast("Edge")(edge) for edge in unique_shapes(shape, TopAbs_EDGE)] for shape in (old, new))
+        self.vertices = tuple([shape_cast("Vertex")(item) for item in unique_shapes(shape, TopAbs_VERTEX)]
+                              for shape in (old, new))
+        self.face_index = tuple(shape_index(shape, TopAbs_FACE) for shape in (old, new))
+        self.borders = tuple(self._borders(side) for side in (0, 1))   # edge number -> the numbers of its faces
+        self.boxes = {}
+        self.found = {}
+        self.kinds = tuple([self._face_kind(face) for face in faces] for faces in self.faces)
+        self.alike = (self.kinds[0] == self.kinds[1] and self.borders[0] == self.borders[1]
+                      and [self._edge_kind(edge) for edge in self.edges[0]] == [self._edge_kind(edge) for edge in self.edges[1]]
+                      and len(self.vertices[0]) == len(self.vertices[1]))
+        self._pairs = self._same = None
+
+    def _same_numbers(self):
+        """Both bodies are numbered alike. Two equal holes can swap their numbers without another sign of it, so
+        every face that is still at its place has to agree."""
+        if self._same is None:
+            self._same = self.alike and all(not (hits := self._place("face", number)) or number in hits
+                                            for number in range(1, len(self.faces[0]) + 1))
+        return self._same
+
+    def _borders(self, side):
+        adjacency = edge_adjacency(self.shapes[side])
+        return [tuple(sorted(self.face_index[side].FindIndex(face) for face in adjacency.FindFromKey(edge)))
+                if adjacency.Contains(edge) else () for edge in self.edges[side]]
+
+    @staticmethod
+    def _face_kind(face):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+
+        return BRepAdaptor_Surface(face).GetType()
+
+    @staticmethod
+    def _edge_kind(edge):
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+
+        return None if BRep_Tool.Degenerated_s(edge) else BRepAdaptor_Curve(edge).GetType()
+
+    def _near(self, shape, point):
+        """Whether `point` is on this face or edge."""
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+        if shape not in self.boxes:
+            box = Bnd_Box()
+            BRepBndLib.Add_s(shape, box, False)
+            box.Enlarge(1e-3)
+            self.boxes[shape] = box
+        if self.boxes[shape].IsOut(point):
+            return False
+        distance = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(point).Vertex(), shape)
+        return distance.IsDone() and distance.Value() < 1e-4
+
+    def _placed_face(self, number):
+        """{new number: how many points they share} of the faces that lie where the old one does."""
+        hits = {}
+        old = self.faces[0][number - 1]
+        samples = facing_samples(old)
+        for other, face in enumerate(self.faces[1], 1):
+            if self.kinds[1][other - 1] != self.kinds[0][number - 1]:
+                continue
+            count = sum(1 for point, normal in samples if self._near(face, point)
+                        and (there := face_normal_at(face, point)) is not None and there.Dot(normal) > 0.999)
+            if not count:   # the new face can be the smaller one
+                count = sum(1 for point, normal in facing_samples(face) if self._near(old, point)
+                            and (there := face_normal_at(old, point)) is not None and there.Dot(normal) > 0.999)
+            if count:
+                hits[other] = count
+        return hits
+
+    def _placed_edge(self, number):
+        old, kind = self.edges[0][number - 1], self._edge_kind(self.edges[0][number - 1])
+        if kind is None:
+            return {}
+
+        def points(edge):
+            from OCP.BRepAdaptor import BRepAdaptor_Curve
+
+            curve = BRepAdaptor_Curve(edge)
+            first, last = curve.FirstParameter(), curve.LastParameter()
+            return [curve.Value(first + (last - first) * (step + 0.5) / 9) for step in range(9)]
+
+        hits, samples = {}, points(old)
+        for other, edge in enumerate(self.edges[1], 1):
+            if self._edge_kind(edge) != kind:
+                continue
+            count = sum(self._near(edge, point) for point in samples)
+            if count < 2:
+                count = sum(self._near(old, point) for point in points(edge))
+            if count >= 2:   # one point is where two edges cross
+                hits[other] = count
+        return hits
+
+    def pairs(self):
+        """{old face: new face} for all faces, those that moved too: a face the match by place leaves over is paired
+        with one of its type and size that has the same faces around it."""
+        if self._pairs is not None:
+            return self._pairs
+        pairs = {}
+        for number in range(1, len(self.faces[0]) + 1):
+            if hits := self._place("face", number):
+                pairs[number] = max(hits, key=hits.get)
+        around = [{}, {}]
+        for side in (0, 1):
+            for border in self.borders[side]:
+                for face in border:
+                    around[side].setdefault(face, set()).update(set(border) - {face})
+        while True:
+            taken = set(pairs.values())
+            left = [face for face in range(1, len(self.faces[0]) + 1) if face not in pairs]
+            free = [face for face in range(1, len(self.faces[1]) + 1) if face not in taken]
+            options = {}
+            for face in left:
+                known = {pairs[near] for near in around[0].get(face, ()) if near in pairs}
+                size = face_area(self.faces[0][face - 1])
+                options[face] = [other for other in free if known and self.kinds[0][face - 1] == self.kinds[1][other - 1]
+                                 and known <= around[1].get(other, set())
+                                 and math.isclose(size, face_area(self.faces[1][other - 1]), rel_tol=0.02)]
+            added = {face: found[0] for face, found in options.items() if len(found) == 1
+                     and sum(found[0] in other for other in options.values()) == 1}
+            if not added:
+                break
+            pairs.update(added)
+        self._pairs = pairs
+        return pairs
+
+    def _place(self, kind, number):
+        if (kind, number) not in self.found:
+            self.found[kind, number] = (self._placed_face if kind == "face" else self._placed_edge)(number)
+        return self.found[kind, number]
+
+    def _check(self, kind, number, items):
+        if not 1 <= number <= len(items):
+            raise ValueError(f"The original {kind} {number} is missing.")
+
+    def face(self, number):
+        """The numbers of the faces it is now, the best match first; none when it went with the step."""
+        self._check("face", number, self.faces[0])
+        hits = self._place("face", number)
+        if self.alike and number in hits or not hits and self._same_numbers():
+            return [number]
+        if hits:
+            return sorted(hits, key=lambda other: (-hits[other], other))
+        return [self.pairs()[number]] if number in self.pairs() else []
+
+    def edge(self, number):
+        self._check("edge", number, self.edges[0])
+        hits = self._place("edge", number)
+        if self.alike and number in hits or not hits and self._same_numbers():
+            return [number]
+        if hits:
+            return sorted(hits, key=lambda other: (-hits[other], other))
+        sides = self.borders[0][number - 1]
+        if len(sides) != 2 or any(side not in self.pairs() for side in sides):
+            return []
+        # Both faces are still there, so the edge between them moved with one of them.
+        wanted = tuple(sorted(self.pairs()[side] for side in sides))
+        same = [other for other, border in enumerate(self.borders[0], 1) if border == sides]
+        now = [other for other, border in enumerate(self.borders[1], 1) if border == wanted]
+        return now if len(same) == len(now) == 1 else []
+
+    def vertex(self, number):
+        """The number of the vertex and its point (mm), or None."""
+        from OCP.BRep import BRep_Tool
+
+        self._check("vertex", number, self.vertices[0])
+        point = BRep_Tool.Pnt_s(self.vertices[0][number - 1])
+        near = [other for other, vertex in enumerate(self.vertices[1], 1) if BRep_Tool.Pnt_s(vertex).Distance(point) < 1e-3]
+        found = near[0] if len(near) == 1 else number if self._same_numbers() else None
+        return None if found is None else [found, list(BRep_Tool.Pnt_s(self.vertices[1][found - 1]).Coord())]
+
+    def face_shift(self, number, other):
+        """How far the face moved (mm)."""
+        if self._place("face", number):
+            return [0.0, 0.0, 0.0]
+        return list(_sub3(face_centre(self.faces[1][other - 1]).Coord(), face_centre(self.faces[0][number - 1]).Coord()))
+
+
+def remap_without_step(request):
+    """New numbers for a step whose source lost an earlier step of its History. {"edges": {old: [new, ...]}, "faces",
+    "vertices": {old: [new, point] or None}, "face_shifts": {old: [x, y, z]}}; what went with that step has none.
+
+    `blend`: the edges are those of a Fillet or Chamfer, which runs on along smooth edges. Where a part of such a run
+    is gone (the arcs of rounded corners), the "chains" name what is left of it, picked or not."""
+    match = TopologyMatch(read_shape(request["old"]), read_shape(request["new"]))
+    faces = {number: match.face(number) for number in request.get("faces", ())}
+    edges = {number: match.edge(number) for number in request.get("edges", ())}
+    chains = {}
+    if request.get("blend"):
+        for number in edges:
+            run = {other: match.edge(other) for other in sorted(tangent_edges(match.shapes[0], number))}
+            if len(run) > 1 and not all(run.values()):
+                chains[number] = list(dict.fromkeys(new for found in run.values() for new in found))
+    return {
+        "edges": {str(number): found for number, found in edges.items()},
+        "faces": {str(number): found for number, found in faces.items()},
+        "vertices": {str(number): match.vertex(number) for number in request.get("vertices", ())},
+        "chains": {str(number): found for number, found in chains.items()},
+        "face_shifts": {str(number): match.face_shift(number, found[0]) for number, found in faces.items() if found},
+    }
 
 
 def equivalent_solids(first, second):
@@ -11552,12 +12172,85 @@ def TopAbs_FACE_kind():
     return TopAbs_FACE
 
 
+def cut_allowance(body, volume):
+    """How far the volumes around a cut may differ from the body's. A body whose edges sit a float32 step off its
+    faces (a hole drilled on a boss, a rib set into a round one) has that much slack in its own volume, and its pieces
+    settle those edges a little differently: 1e-8..1e-6 of the volume, a little more where its tolerance is wide."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+
+    slack = BRep_Tool.MaxTolerance_s(body, TopAbs_EDGE) * sum(map(face_area, shape_faces(body)))
+    return max(1e-6, volume * 1e-6, min(slack, volume * 2e-5))
+
+
+def split_solid(body, tool, missed, exact, keep):
+    """The solids a sheet or a body `tool` divides `body` into, and the volume difference later steps may allow.
+
+    An exact split comes first and stands when it keeps the volume (within `exact` of it). A tool that runs through
+    cylinder axes and seams or along a rib a float32 step off can lose a piece there, or leave a micron-wide face; then
+    faces within that step meet (a fuzzy split), and the sound result with the fewest faces is taken. `keep` is the
+    first split's non-destructive flag: it changes the order of faces, which later History steps count on."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.TopAbs import TopAbs_SOLID
+
+    volume = solid_volume(body)
+    bounds = bounding_box(body)
+    reach = max(abs(value) for corner in (bounds.CornerMin(), bounds.CornerMax()) for value in corner.Coord())
+    step = max(BOOLEAN_FUZZ, reach * 1e-7)
+    first, body = body, BRepBuilderAPI_Copy(body, False).Shape()   # a split may widen the tolerances of what it gets
+    allowance = largest = None
+    found, most, invalid = [], 0, False
+    for order, fuzz in enumerate((0.0, step, 10 * step)):
+        if order == 2 and found:
+            break
+        source = body if order else first
+        splitter = BRepAlgoAPI_Splitter()
+        arguments, tools = collection_type("shape_list")(), collection_type("shape_list")()
+        arguments.Append(source)
+        tools.Append(tool)
+        splitter.SetArguments(arguments)
+        splitter.SetTools(tools)
+        splitter.SetNonDestructive(bool(order) or keep)
+        if fuzz:
+            splitter.SetFuzzyValue(fuzz)
+        splitter.Build()
+        if not splitter.IsDone():
+            continue
+        pieces = unique_shapes(splitter.Shape(), TopAbs_SOLID)
+        most = max(most, len(pieces))
+        if len(pieces) < 2:
+            continue
+        error = abs(sum(map(solid_volume, pieces)) - volume)
+        sound = all(map(is_valid, pieces))
+        if not order and sound and error <= max(1e-6, volume * exact):
+            return pieces, max(1e-6, volume * 1e-7)
+        if allowance is None:
+            allowance = cut_allowance(body, volume)
+            largest = sum(map(face_area, shape_faces(body))) * 1e-6
+        if error > allowance:
+            continue
+        if not sound:
+            invalid = True
+            continue
+        # The volume alone would not show a tiny hole or boss that went missing.
+        if any(splitter.IsDeleted(face) and face_area(face) > largest for face in shape_faces(source)):
+            continue
+        found.append((sum(len(list(shape_faces(piece))) for piece in pieces), order, pieces))
+    if found:
+        return min(found, key=lambda item: item[:2])[2], allowance
+    if invalid:
+        raise ValueError("The cut did not produce valid CAD geometry.")
+    if most < 2:
+        raise ValueError(missed)
+    raise ValueError("The cut could not preserve the body's volume.")
+
+
 def curve_cut(request):
     from OCP.Bnd import Bnd_Box
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse, BRepAlgoAPI_Splitter
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
-    from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.BRepGProp import BRepGProp
     from OCP.GProp import GProp_GProps
     from OCP.TopAbs import TopAbs_SOLID
@@ -11612,20 +12305,9 @@ def curve_cut(request):
         if len(pieces) != 1:
             raise ValueError("This contour separates the solid. Use Split Body to create separate pieces.")
     else:
-        operation = BRepAlgoAPI_Splitter()
-        arguments, tools = collection_type("shape_list")(), collection_type("shape_list")()
-        arguments.Append(body)
-        tools.Append(face_prism(wire, direction))
-        operation.SetArguments(arguments)
-        operation.SetTools(tools)
-        operation.Build()
-        if not operation.IsDone():
-            raise ValueError("The curve could not split the body.")
-        pieces = unique_shapes(operation.Shape(), TopAbs_SOLID)
-        if len(pieces) < 2:
-            raise ValueError("Draw the curve across the body so the cutting surface can separate it.")
-        if not math.isclose(sum(map(solid_volume, pieces)), volume, rel_tol=1e-8, abs_tol=1e-6):
-            raise ValueError("The cut could not preserve the body's volume.")
+        pieces, allowance = split_solid(
+            body, face_prism(wire, direction),
+            "Draw the curve across the body so the cutting surface can separate it.", exact=1e-8, keep=False)
         if mode == "CUT":
             # Join only the pieces of this cut and retain the new exterior boundaries.
             operation = BRepAlgoAPI_Fuse()
@@ -11641,7 +12323,7 @@ def curve_cut(request):
             imprinted = operation.Shape()
             if (len(unique_shapes(imprinted, TopAbs_SOLID)) != 1
                     or len(list(shape_faces(imprinted))) <= len(list(shape_faces(body)))
-                    or not math.isclose(solid_volume(imprinted), volume, rel_tol=1e-8, abs_tol=1e-6)):
+                    or abs(solid_volume(imprinted) - volume) > allowance):
                 raise ValueError("The curve did not create new face boundaries.")
             pieces = [imprinted]
     if not all(is_valid(piece) for piece in pieces):
@@ -11796,20 +12478,19 @@ def split_body(request):
                 builder.Add(grown, extended_tool_face(face, reach))
             tool = grown
 
-    splitter = BRepAlgoAPI_Splitter()
-    arguments, tools = collection_type("shape_list")(), collection_type("shape_list")()
-    arguments.Append(body)
-    tools.Append(tool)
-    splitter.SetArguments(arguments)
-    splitter.SetTools(tools)
-    splitter.SetNonDestructive(True)
-    splitter.Build()
-    if not splitter.IsDone():
-        raise ValueError("The tool could not split the body.")
-    result = splitter.Shape()
     mode = request["mode"]
-
     if not solids:
+        splitter = BRepAlgoAPI_Splitter()
+        arguments, tools = collection_type("shape_list")(), collection_type("shape_list")()
+        arguments.Append(body)
+        tools.Append(tool)
+        splitter.SetArguments(arguments)
+        splitter.SetTools(tools)
+        splitter.SetNonDestructive(True)
+        splitter.Build()
+        if not splitter.IsDone():
+            raise ValueError("The tool could not split the body.")
+        result = splitter.Shape()
         if len(list(shape_faces(result))) <= len(list(shape_faces(body))):
             raise ValueError("The tool does not cross the surface.")
         if mode == "CUT":
@@ -11820,11 +12501,9 @@ def split_body(request):
                 raise ValueError("The tool does not divide the surface into pieces.")
     else:
         volume = solid_volume(body)
-        pieces = unique_shapes(result, TopAbs_SOLID)
-        if len(pieces) < 2:
-            raise ValueError("The tool does not cross the body. Move it so it passes through.")
-        if not math.isclose(sum(map(solid_volume, pieces)), volume, rel_tol=1e-7, abs_tol=1e-6):
-            raise ValueError("The split could not preserve the body's volume.")
+        pieces, allowance = split_solid(
+            body, tool, "The tool does not cross the body. Move it so it passes through.", exact=1e-7,
+            keep=True)
         if mode == "CUT":
             fuse = BRepAlgoAPI_Fuse()
             arguments, tools = collection_type("shape_list")(), collection_type("shape_list")()
@@ -11839,7 +12518,7 @@ def split_body(request):
             imprinted = fuse.Shape()
             if (len(unique_shapes(imprinted, TopAbs_SOLID)) != 1
                     or len(list(shape_faces(imprinted))) <= len(list(shape_faces(body)))
-                    or not math.isclose(solid_volume(imprinted), volume, rel_tol=1e-7, abs_tol=1e-6)):
+                    or abs(solid_volume(imprinted) - volume) > allowance):
                 raise ValueError("The tool did not create new edges on the body's surface.")
             pieces = [imprinted]
     if not all(is_valid(piece) for piece in pieces):
@@ -22061,6 +22740,8 @@ def run(request):
         return loop_preview(request)
     if action == "REMAP_TOPOLOGY":
         return remap_topology(request)
+    if action == "REMAP_WITHOUT_STEP":
+        return remap_without_step(request)
     if action == "MATCH_TOPOLOGY":
         return {"indices": topology_matches(request)}
     if action == "CURVE_CUT" and request["mode"] == "IMPRINT":

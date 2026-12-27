@@ -45,7 +45,7 @@ def snap_point(context, event, *, exact=False):
     face = visibility.nearest_face(origin, ray, curved=True)
     host = None
     if face is not None:
-        _, world, normal, planar, surface = face
+        _, world, normal, planar, surface, _ = face
         host = planar if planar is not None else surface[0] if surface is not None else None
     normal = normal if host is not None else None
     if (center := arrays.circle_center_snap(context, pixel, (), hit)) is not None:

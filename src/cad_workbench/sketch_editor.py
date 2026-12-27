@@ -16,7 +16,7 @@ from mathutils import Matrix, Vector
 
 from . import curves, sketch_ops, viewport
 from . import (
-    BREP_KEY, WORKSPACE_KEY, creation_collection, millimeters_per_unit, preview_resolution, rebuild_history,
+    BREP_KEY, WORKSPACE_KEY, creation_collection, hide_marker, millimeters_per_unit, preview_resolution, rebuild_history,
     run_engine, start_engine_request,
 )
 from . import viewport_dialog
@@ -707,7 +707,7 @@ def new_sketch(context, plane):
     anchor = bpy.data.objects.new("CAD Sketch", None)
     anchor[SKETCH_GROUP] = True
     anchor[PROJECTION_KEY] = "FREE"
-    anchor.empty_display_size = 0.001
+    hide_marker(anchor)
     anchor.lock_location = anchor.lock_rotation = anchor.lock_scale = (True, True, True)
     creation_collection(context, "SKETCH").objects.link(anchor)
     anchor.matrix_world = planar_matrix(plane)
@@ -769,7 +769,7 @@ def switch_plane(context, plane, host=None):
         anchor = bpy.data.objects.new("CAD Sketch", None)
         anchor[SKETCH_GROUP] = True
         anchor[PROJECTION_KEY] = "FREE"
-        anchor.empty_display_size = 0.001
+        hide_marker(anchor)
         anchor.lock_location = anchor.lock_rotation = anchor.lock_scale = (True, True, True)
         creation_collection(context, "SKETCH").objects.link(anchor)
         if host is not None:
@@ -1054,7 +1054,7 @@ class CADWORKBENCH_OT_edit_sketch(bpy.types.Operator):
             anchor[SKETCH_GROUP] = True
             if not curves.is_profile(active) and (workplane is None or projection == "FREE"):
                 anchor[PROJECTION_KEY] = projection
-            anchor.empty_display_size = 0.001
+            hide_marker(anchor)
             anchor.lock_location = anchor.lock_rotation = anchor.lock_scale = (True, True, True)
             collection.objects.link(anchor)
             if workplane is not None:

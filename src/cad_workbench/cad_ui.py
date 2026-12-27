@@ -13,7 +13,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
-from . import ADDON_ID, BOOLEANS, PRIMITIVES, PRIMITIVE_ICONS, WORKSPACE_KEY, release_engine, warm_engine
+from . import ADDON_ID, BOOLEANS, PRIMITIVES, PRIMITIVE_ICONS, WORKSPACE_KEY, hide_old_markers, release_engine, warm_engine
 from . import arrays, bridge, bridge_surface, cad_interaction, curve_cut, curves, direct_features, face_tools, mirror_curves, sketch_editor, surface_edit, surfaces
 from . import offset_tools, snap_state
 
@@ -516,8 +516,10 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
             if mirror.MIRROR_KEY in obj and mirror.settings_of(obj)["mode"] != "MERGE":
                 commands.append(MenuCommand("Mirror Settings", "cad_workbench.mirror", "MOD_MIRROR",
                                             {"target": obj.name}))
-                commands.append(MenuCommand("Apply Mirror", "cad_workbench.mirror_apply", "CHECKMARK",
-                                            {"target": obj.name}))
+            halves = mirror.halves_to_join(context)
+            if len(halves) == 1:
+                commands.append(MenuCommand("Apply Mirror (J)", "cad_workbench.mirror_apply", "CHECKMARK",
+                                            {"target": halves[0].name}))
             if len([item for item in context.selected_objects if cad_interaction.is_body(item)]) >= 2:
                 commands.extend(command for command in CADWORKBENCH_MT_modify.commands(context)
                                 if command and command.operator == "cad_workbench.boolean")
@@ -766,6 +768,8 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
             if menu_is_open(context):
                 bpy.ops.cad_workbench.close_dock()
             return self.start(curve_tool, "EXEC_DEFAULT", True)
+        if operation == "SEW" and (outcome := self.join_mirror(context)) is not None:
+            return outcome
         if operation == "OFFSET":
             ready = offset_tools.shortcut_ready(context)
         else:
@@ -773,7 +777,8 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         if not ready:
             info = {"LOFT": surfaces.LOFT_SELECTION, "PATCH": surfaces.PATCH_SELECTION,
                     "OFFSET": "Select a curve, a planar face or edges of a CAD body, then press O to offset."}.get(
-                operation, "Select at least two curves with matching ends, or two open CAD bodies whose edges meet, then press J.")
+                operation, "Select at least two curves with matching ends, two open CAD bodies whose edges meet, "
+                "or a half with its Live mirror, then press J.")
             if operation == "PATCH" and sketch_editor.session(context) is not None:
                 info = "Pick the two ends of an open curve (Shift-click), or one whole open curve, then press F to close it."
             self.report({"INFO"}, info)
@@ -783,14 +788,30 @@ class CADWORKBENCH_OT_modeling_shortcut(bpy.types.Operator):
         operator = next(action for _, _, kind, _, action in MODELING_SHORTCUTS if kind == operation)
         return self.start(operator, "INVOKE_DEFAULT", operation == "PATCH")
 
-    def start(self, operator, *call):
+    def start(self, operator, *call, **settings):
         """Run a tool. When it refuses the selection, its message is shown as a hint, not as a Python traceback."""
         try:
-            outcome = getattr(bpy.ops.cad_workbench, operator)(*call)
+            outcome = getattr(bpy.ops.cad_workbench, operator)(*call, **settings)
         except RuntimeError as error:
             self.report({"WARNING"}, error_text(error))
             return {"CANCELLED"}
         return {"CANCELLED"} if "CANCELLED" in outcome else {"FINISHED"}
+
+    def join_mirror(self, context):
+        """J on a half with a Live or Copy mirror (either half or both picked) merges the two into one body. None when
+        the selection is something else; two open halves picked together are sewn like any surfaces."""
+        from . import mirror
+
+        found = mirror.halves_to_join(context)
+        bodies = [obj for obj in context.selected_objects if cad_interaction.is_body(obj)]
+        if not found or len(bodies) > 1 and all(obj.get(surfaces.SURFACE_KEY) for obj in bodies):
+            return None
+        if len(found) > 1:
+            self.report({"INFO"}, "This body has several mirrored copies. Select the copy to merge, then press J.")
+            return {"CANCELLED"}
+        if menu_is_open(context):
+            bpy.ops.cad_workbench.close_dock()
+        return self.start("mirror_apply", "EXEC_DEFAULT", True, target=found[0].name, touching=True)
 
     def mirror(self, context):
         """M mirrors the selected curves, or the active body. With ordinary Blender objects selected the key goes on
@@ -1653,6 +1674,7 @@ def on_load(_):
     _context_pies.clear()
     subscribe()
     update_active_workspaces()
+    hide_old_markers()
 
 
 @persistent
@@ -1784,6 +1806,8 @@ def register():
         bpy.app.handlers.undo_post.append(redraw_outliners_after_undo)
         bpy.app.handlers.redo_post.append(redraw_outliners_after_undo)
         update_active_workspaces()
+        # bpy.data is restricted while add-ons register: the file that is open now gets it a moment later.
+        bpy.app.timers.register(hide_old_markers, first_interval=0)
 
 
 def unregister():
@@ -1814,6 +1838,8 @@ def unregister():
         bpy.app.handlers.undo_post.remove(redraw_outliners_after_undo)
         bpy.app.handlers.redo_post.remove(redraw_outliners_after_undo)
         bpy.msgbus.clear_by_owner(_subscriptions)
+        if bpy.app.timers.is_registered(hide_old_markers):
+            bpy.app.timers.unregister(hide_old_markers)
         if bpy.app.timers.is_registered(apply_pending_layout):
             bpy.app.timers.unregister(apply_pending_layout)
         if bpy.app.timers.is_registered(watch_engine_workspace):

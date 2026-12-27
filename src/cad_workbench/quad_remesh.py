@@ -17,6 +17,10 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))    # python -I leaves this folder out
+
+import quad_sizes
+
 
 NAMES = ("openclare_capi.dll",) if os.name == "nt" else ("libopenclare_capi.so",)
 PATIENCE = 10.0     # seconds after which a run that starts over yet again settles for the best mesh it has
@@ -71,13 +75,22 @@ def remesh(request, on_stage):
     source = json.loads(Path(request["mesh"]).read_text(encoding="utf-8"))
     vertices = source["vertices"]
     triangles, owners = source["triangles"], source["face_indices"]
+    settings, angle = dict(request["settings"]), request.get("angle")
+    density = array("f")
+    # Along the borders of the CAD faces the quads follow them, and must be small enough to. By angle, or with sizes of
+    # its own, the body is taken as it is.
+    if angle is None and "quads" in settings:
+        vertices, triangles, owners, weights, contrast = quad_sizes.sizes(
+            vertices, triangles, owners, settings["quads"], float(settings.get("adaptivity", 0)))
+        if weights:
+            density = array("f", weights)
+            settings["density_contrast"] = f"{contrast:.6g}"
     # Single precision loses detail far from the origin, so the body is moved to it for the run.
     center = [(min(axis) + max(axis)) / 2 for axis in zip(*vertices)]
     positions = array("f", (value - middle for point in vertices for value, middle in zip(point, center)))
     corners = array("I", (index for triangle in triangles for index in triangle))
-    angle = request.get("angle")
     groups = array("I", (face - 1 for face in owners) if angle is None else ())
-    settings = "".join(f"{name} = {value}\n" for name, value in request["settings"].items())
+    settings = "".join(f"{name} = {value}\n" for name, value in settings.items())
     if angle is not None:
         settings += f"crease_angle = {angle:.6g}\n"
     hurry = library.openclare_hurry_new()
@@ -100,7 +113,7 @@ def remesh(request, on_stage):
 
     callback = ON_STAGE(stage)
     result = library.openclare_remesh_watched(
-        address(positions), len(vertices), address(corners), len(triangles), None, 0, None, address(groups),
+        address(positions), len(vertices), address(corners), len(triangles), None, 0, address(density), address(groups),
         None, 0, None, None, None, 0, None, None, 0, b"hard-surface", settings.encode(), callback,
         None, None, hurry, None, 0, None, 0, None)
     if closing is not None:

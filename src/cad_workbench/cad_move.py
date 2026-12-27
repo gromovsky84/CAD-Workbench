@@ -9,7 +9,7 @@ from bpy.props import BoolProperty, IntProperty
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Matrix, Vector
 
-from . import BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, SURFACE_KEY, millimeters_per_unit, rebuild_history
+from . import BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, SURFACE_KEY, hide_marker, millimeters_per_unit, rebuild_history
 from . import cad_interaction, curves, face_tools, sketch_editor, snapping, viewport
 
 
@@ -664,7 +664,7 @@ def make_body_copies(context, sources):
         for source in sources:
             obj = bpy.data.objects.new(source.name, None)
             copies[source] = obj
-            obj.empty_display_size = 0.001
+            hide_marker(obj)
             for collection in source.users_collection:
                 collection.objects.link(obj)
             for key in (BREP_KEY, SURFACE_KEY, JUNCTIONS_KEY, FILLET_FACES_KEY):
@@ -785,7 +785,7 @@ class CADWORKBENCH_OT_align_by_surface(bpy.types.Operator):
             self.area.tag_redraw()
             return False
 
-        _, point, normal, _, surface = hit
+        _, point, normal, _, surface, _ = hit
         if exact and surface is not None:
             if precise := snapping.exact_surface(context, surface, point):
                 point, normal = precise

@@ -9,7 +9,7 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 from mathutils import Vector
 
 from . import (
-    BREP_KEY, HISTORY_HIDDEN_KEY, SURFACE_KEY, apply_solid, creation_collection, hide_history_source,
+    BREP_KEY, HISTORY_HIDDEN_KEY, SURFACE_KEY, apply_solid, creation_collection, hide_history_source, hide_marker,
     millimeters_per_unit, placement, rebuild_history, run_engine, show_history_source,
     start_engine_request, viewport,
 )
@@ -612,7 +612,7 @@ def apply_curve_wires(context, obj, wires):
     pieces = []
     for wire in wires[1:]:
         piece = bpy.data.objects.new("CAD Trimmed Curve", None)
-        piece.empty_display_size = 0.001
+        hide_marker(piece)
         creation_collection(context, "SKETCH").objects.link(piece)
         piece.matrix_world = obj.matrix_world
         if obj.parent is not None:
