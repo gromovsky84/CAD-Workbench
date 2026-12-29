@@ -356,9 +356,9 @@ def primitive_live_edit():
 
 
 @step
-def primitive_cancel_restores():
-    dims = tuple(bpy.data.objects[state["box"]][module().DIMENSIONS_KEY])
-    log("PASS" if panel() is None and dims[0] == 20 else "FAIL", "Esc restores the primitive", dims)
+def primitive_cancel_removes():
+    left = bpy.data.objects.get(state["box"])
+    log("PASS" if panel() is None and left is None else "FAIL", "Esc removes the primitive that was just drawn", left)
     open_box_settings()
     return 0.5
 

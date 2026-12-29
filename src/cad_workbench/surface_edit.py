@@ -526,9 +526,9 @@ class CADWORKBENCH_OT_move_vertex(bpy.types.Operator):
                 and selected_vertex(context) is not None)
 
     def invoke(self, context, event):
-        from . import move_topology
+        from . import move_topology, subd_body
 
-        if move_topology.is_solid_body(context.active_object):
+        if move_topology.is_solid_body(context.active_object) or subd_body.moves_cage(context, context.active_object):
             # A solid's vertex moves itself; the faces around it follow (Move Edges / Vertices).
             result = bpy.ops.cad_workbench.move_topology("INVOKE_DEFAULT", drag_handle=self.drag)
             return {"FINISHED"} if result & {"RUNNING_MODAL", "FINISHED"} else {"CANCELLED"}

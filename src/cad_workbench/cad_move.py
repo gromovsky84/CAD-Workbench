@@ -2,21 +2,24 @@
 """Move and align CAD objects using visible geometry."""
 
 import math
-from itertools import pairwise
+from itertools import pairwise, product
+from types import SimpleNamespace
 
 import bpy
 from bpy.props import BoolProperty, IntProperty
 from bpy_extras.view3d_utils import location_3d_to_region_2d
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Vector
 
 from . import BREP_KEY, FILLET_FACES_KEY, JUNCTIONS_KEY, SURFACE_KEY, hide_marker, millimeters_per_unit, rebuild_history
-from . import cad_interaction, curves, face_tools, sketch_editor, snapping, viewport
+from . import cad_interaction, curves, exact_move, face_tools, sketch_editor, sketch_input, snapping, viewport
 
 
 _move_gizmo = {}
 _move_axes = {}   # area pointer -> axis (0, 1, 2) a running move is locked to with X / Y / Z
 _move_frames = {}   # area pointer -> the axes (3x3) that running move goes along
 _curve_shape = [None, None]   # the last curve geometry asked about and its `curve_shape`
+_move_lines = {}   # area pointer -> (point, axis number, direction): the axis line a locked move or rotation shows
+_rotations = {}   # area pointer -> what cad_feedback draws for a running rotation
 _moving = {}   # area -> {session uid: world matrix before the move}
 
 
@@ -277,8 +280,85 @@ def moving(area):
     return _moving.get(area.as_pointer(), {})
 
 
-class MoveModal:
+def axis_line(context):
+    """(world point, axis 0 / 1 / 2, direction) of the axis a running move or rotation is locked to, or None."""
+    return _move_lines.get(context.area.as_pointer())
+
+
+def show_axis_line(area, point=None, axis=None, direction=None):
+    if point is None or axis is None:
+        _move_lines.pop(area.as_pointer(), None)
+    else:
+        _move_lines[area.as_pointer()] = point.copy(), axis, direction.copy()
+
+
+def rotation_cue(context):
+    """The running rotation in this area: pivot (world), mouse (region), text, state."""
+    return _rotations.get(context.area.as_pointer())
+
+
+def rotation_pivots(context, objects):
+    """The world point each object turns around, as Transform Pivot Point in Blender's header says, and the point the
+    mouse turns around."""
+    origins = {obj: obj.matrix_world.translation.copy() for obj in objects}
+    center = sum(origins.values(), Vector()) / len(origins)
+    mode = context.scene.tool_settings.transform_pivot_point
+    if mode == "INDIVIDUAL_ORIGINS":
+        return origins, center
+    if mode == "CURSOR":
+        center = context.scene.cursor.location.copy()
+    elif mode == "ACTIVE_ELEMENT" and context.active_object is not None:
+        center = context.active_object.matrix_world.translation.copy()
+    elif mode == "BOUNDING_BOX_CENTER":
+        corners = []
+        for obj in objects:
+            model = viewport.geometry(context, obj)
+            if model is not None and model.bounds:
+                corners.extend(obj.matrix_world @ Vector(corner) for corner in product(*model.bounds))
+        if corners:
+            center = Vector([(min(values) + max(values)) / 2 for values in zip(*corners)])
+    return dict.fromkeys(objects, center), center
+
+
+def to_parent(obj):
+    """Turns a world offset into one of `obj.location`."""
+    if obj.parent is None:
+        return Matrix.Identity(3)
+    if obj.parent_type == "OBJECT":
+        return (obj.parent.matrix_world @ obj.matrix_parent_inverse).to_3x3().inverted_safe()
+    return obj.matrix_basis.to_3x3() @ obj.matrix_world.to_3x3().inverted_safe()
+
+
+PLACEMENT = "location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale"
+
+
+def own_placement(obj):
+    return {name: tuple(getattr(obj, name)) for name in PLACEMENT}
+
+
+def restore_placement(obj, placement):
+    for name, value in placement.items():
+        if tuple(getattr(obj, name)) != value:
+            setattr(obj, name, value)
+
+
+def turn_object(obj, base, turn, pivot, scale, offset=Vector()):
+    """Place an object as its world matrix `base` turned around `pivot`, then moved by `offset`."""
+    matrix = turn @ base
+    matrix.translation = pivot + turn.to_3x3() @ (base.translation - pivot) + offset
+    obj.matrix_world = matrix
+    if max(abs(one - other) for one, other in zip(obj.scale, scale)) < 1e-4 * max(map(abs, scale)):
+        obj.scale = scale   # the matrix gives it back rounded
+
+
+class MoveModal(exact_move.ExactMove):
     def start_move(self, context, event, *, axis=None, drag=False, sketch_curves=False):
+        self.start(context, drag=drag, sketch_curves=sketch_curves)
+        self.begin_move(context, event, axis)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def start(self, context, *, drag=False, sketch_curves=False):
         from . import cad_ui
 
         self.area, self.workspace, self.scene = context.area, context.workspace, context.scene
@@ -290,35 +370,33 @@ class MoveModal:
             obj: obj.matrix_world.copy() for obj in selected
             if not any(obj in parent.children_recursive for parent in selected if parent != obj)
         }
+        self.placements = {obj: own_placement(obj) for obj in self.originals}
         self.exclude = selected | {child for obj in selected for child in obj.children_recursive}
         _moving[self.area.as_pointer()] = {obj.session_uid: obj.matrix_world.copy() for obj in self.exclude}
-        self.locations = {}
-        for obj, world in self.originals.items():
-            if obj.parent is None:
-                inverse = Matrix.Identity(3)
-            elif obj.parent_type == "OBJECT":
-                inverse = (obj.parent.matrix_world @ obj.matrix_parent_inverse).to_3x3().inverted_safe()
-            else:
-                inverse = obj.matrix_basis.to_3x3() @ world.to_3x3().inverted_safe()
-            self.locations[obj] = obj.location.copy(), inverse
+        self.dragging_handle = drag
+        cad_ui.set_active_tool(context, self.move_label)
+
+    def begin_move(self, context, event, axis=None):
+        """Move on with the mouse from where the objects stand now."""
+        self.locations = {obj: (obj.location.copy(), to_parent(obj)) for obj in self.originals}
         self.pivot = movement_pivot(context, context.active_object)
         self.origin, locked = snap_anchor(context, event, context.active_object)
-        self.geometry = None if locked else MoveGeometry(context, selected)
+        self.geometry = None if locked else MoveGeometry(context, set(context.selected_objects))
         self.pointer = pointer_position(context, event)
         self.last_pointer = snapping.pointer_event(event)
+        self._fine_drag = None
         self.axis, self.turn = axis, 0
         # All selected objects go along the active one's axes, so they stay as they are to each other.
         self.frames = move_frames(context, context.active_object)
-        self.dragging_handle = drag
         self.typed = ""
-        cad_ui.set_active_tool(context, self.move_label)
         self.area.header_text_set(self.move_header())
-        context.window_manager.modal_handler_add(self)
-        return {"RUNNING_MODAL"}
 
     def move_header(self):
         again = f" (twice: {self.frames[1][1]})" if len(self.frames) > 1 else ""
-        return f"{self.move_label} · Hold Ctrl to snap · X / Y / Z to constrain{again}"
+        return f"{self.move_label} · Hold Ctrl to snap · X / Y / Z to constrain{again}{self.numbers_hint()}"
+
+    def numbers_hint(self):
+        return "" if self.dragging_handle else " · N for numbers"
 
     def reposition(self, context, event, *, exact):
         axes, frame = self.frames[self.turn]
@@ -327,6 +405,7 @@ class MoveModal:
         region, view = context.region, context.region_data
         mouse = pointer_position(context, event)
         direction = None if self.axis is None else axes.col[self.axis].copy()
+        show_axis_line(self.area, self.pivot, self.axis, direction)
         active = (snapping.ctrl_geometry_modes(context, event, fallback=("VERTEX", "EDGE_MIDPOINT", "EDGE", "FACE"))
                   if not self.typed else set())
         if self.sketch_curves and event.ctrl and not event.alt and not self.typed:
@@ -362,33 +441,104 @@ class MoveModal:
             offset = target - anchor if target is not None else free_offset
             self.area.header_text_set(self.move_header())
         else:
+            scale = millimeters_per_unit(context.scene)
             if self.typed:
                 try:
                     value = float(self.typed)
                     if math.isfinite(value):
-                        distance = value
+                        distance = value / scale   # typed in millimetres, like every other dimension
                 except ValueError:
                     pass
             elif target is not None:
                 distance = (target - anchor).dot(direction)
             elif active & snapping.GRID_MODES:
-                scale = millimeters_per_unit(context.scene)
                 distance = snapping.step_value(context, distance * scale) / scale
             offset = direction * distance
-            self.area.header_text_set(f"Move {frame} {'XYZ'[self.axis]} · {distance:.4g} · Hold Ctrl to snap")
+            shown = f"{self.typed} mm" if self.typed else sketch_input.format_value(distance * scale)
+            self.area.header_text_set(f"Move {frame} {'XYZ'[self.axis]} · {shown} · Hold Ctrl to snap"
+                                      f"{self.numbers_hint()}")
         for obj, (location, inverse) in self.locations.items():
             moved = location + inverse @ offset
             if obj.location != moved:
                 obj.location = moved
         self.area.tag_redraw()
 
+    def bring(self, context, event):
+        """Put the objects where the mouse has brought them, for the numbers to go on from there."""
+        shift = pointer_position(context, self.last_pointer) - self.pointer
+        if self.typed or self.last_pointer.ctrl or shift.length >= 20 * context.preferences.system.ui_scale:
+            self.reposition(context, self.last_pointer, exact=True)
+        else:   # the few pixels the hand has moved before N are not a move
+            for obj, (location, _) in self.locations.items():
+                obj.location = location
+
+    def open_numbers(self, context, event=None):
+        """Go on with the panel: X / Y / Z in mm from where the objects stood at the start, and for bodies degrees
+        around X, then Y, then Z of the same axes through Transform Pivot Point."""
+        if event is not None:
+            self.bring(context, event)
+        context.view_layer.update()
+        obj = context.active_object if context.active_object in self.originals else next(iter(self.originals))
+        reached, now = {one: own_placement(one) for one in self.originals}, obj.matrix_world.copy()
+        self.stop_cues(context)
+        for one, placement in self.placements.items():
+            restore_placement(one, placement)
+        context.view_layer.update()
+
+        base, scale = self.originals[obj], millimeters_per_unit(context.scene)
+        self.inverses = {one: to_parent(one) for one in self.originals}
+        self.pivots, center = rotation_pivots(context, list(self.originals))
+        frames, local = {"GLOBAL": (Matrix.Identity(3), range(3))}, local_axes(context, context.active_object)
+        if local is not None and not same_axes(local, frames["GLOBAL"][0]):
+            frames["LOCAL"] = local, range(3)
+        frame = "LOCAL" if self.frames[self.turn][1] == "Local" and "LOCAL" in frames else "GLOBAL"
+        axes = frames[frame][0]
+        turn, angles = Matrix.Identity(3), None
+        if not self.sketch_curves and all(cad_interaction.is_body(one) for one in self.originals):
+            turn = (now.to_3x3() @ base.to_3x3().inverted_safe()).normalized()
+            angles = [math.radians(round(math.degrees(angle), 4) + 0.0) for angle in (axes.inverted() @ turn @ axes).to_euler("XYZ")]
+            if not any(angles):
+                turn = Matrix.Identity(3)
+        pivot = self.pivots[obj]
+        offset = now.translation - (pivot + turn @ (base.translation - pivot) if angles and any(angles)
+                                    else base.translation)
+        size = scale * max(*map(abs, now.translation), *map(abs, base.translation), *map(abs, pivot))
+        self.start_exact(context, self.move_label if angles is None else "Transform CAD", frames, frame, center,
+                         [exact_move.rounded(value * scale, size) for value in axes.inverted() @ offset], angles)
+        for one, placement in reached.items():
+            restore_placement(one, placement)
+        return {"RUNNING_MODAL"}
+
+    def check(self, context):
+        """Place the objects by the panel's numbers."""
+        offset = Vector(self.exact_offset()) / millimeters_per_unit(context.scene)
+        angles, turn = (self.rotate_x, self.rotate_y, self.rotate_z), None
+        if self.exact_turns and any(angles):
+            axes = self.exact_frames[self.exact_axes][0]
+            turn = (axes @ Euler(angles, "XYZ").to_matrix() @ axes.inverted()).to_4x4()
+        for obj, placement in self.placements.items():
+            restore_placement(obj, placement)
+            if turn is not None:
+                turn_object(obj, self.originals[obj], turn, self.pivots[obj], placement["scale"], offset)
+            elif offset.length_squared:
+                obj.location = obj.location + self.inverses[obj] @ offset
+        self.area.tag_redraw()
+        return True
+
+    def finish_exact(self, context):
+        return self.confirm(context)
+
     def modal(self, context, event):
+        if self.viewport_panel is not None:
+            return self.exact_modal(context, event)
         if (context.area != self.area or context.workspace != self.workspace or context.scene != self.scene
                 or event.type in {"ESC", "RIGHTMOUSE"}):
             self.cancel(context)
             return {"CANCELLED"}
         if context.region is None or context.region_data is None:
             return {"RUNNING_MODAL"}
+        if event.type == "N" and event.value == "PRESS" and not self.dragging_handle:
+            return self.open_numbers(context, event)
         confirm = ((event.type == "LEFTMOUSE" and event.value == ("RELEASE" if self.dragging_handle else "PRESS"))
                    or (event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS"))
         if event.value == "PRESS" and event.type in {"X", "Y", "Z"}:
@@ -403,33 +553,37 @@ class MoveModal:
         if event.type in {"MOUSEMOVE", "LEFT_CTRL", "RIGHT_CTRL", "LEFT_ALT", "RIGHT_ALT", "LEFTMOUSE"}:
             self.last_pointer = snapping.pointer_event(snapping.fine_event(self, event))
         self.reposition(context, self.last_pointer, exact=confirm)
-        if confirm:
-            try:
-                if finish_transform(context, self.originals, self.exclude) and self.sketch_curves:
-                    curves.detach_moved_joints(context, self.exclude)
-                    sketch_editor.invalidate(context)
-            except curves.ERRORS + (ReferenceError,) as error:
-                self.cancel(context)
-                self.report({"ERROR"}, str(error))
-                return {"CANCELLED"}
-            self.finish(context)
-            return {"FINISHED"}
-        return {"RUNNING_MODAL"}
+        return self.confirm(context) if confirm else {"RUNNING_MODAL"}
+
+    def confirm(self, context):
+        try:
+            if finish_transform(context, self.originals, self.exclude) and self.sketch_curves:
+                curves.detach_moved_joints(context, self.exclude)
+                sketch_editor.invalidate(context)
+        except curves.ERRORS + (ReferenceError,) as error:
+            self.cancel(context)
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.finish(context)
+        return {"FINISHED"}
+
+    def stop_cues(self, context):
+        _move_axes.pop(self.area.as_pointer(), None)
+        _move_frames.pop(self.area.as_pointer(), None)
+        show_axis_line(self.area)
+        snapping.show_axis_cue(context)
 
     def finish(self, context):
         from . import cad_ui
 
-        _move_axes.pop(self.area.as_pointer(), None)
-        _move_frames.pop(self.area.as_pointer(), None)
+        self.stop_cues(context)
         _moving.pop(self.area.as_pointer(), None)
-        snapping.show_axis_cue(context)
         self.area.header_text_set(None)
         cad_ui.set_active_tool(context)
 
     def cancel(self, context):
-        for obj, (location, _) in self.locations.items():
-            if obj.location != location:
-                obj.location = location
+        for obj, placement in self.placements.items():
+            restore_placement(obj, placement)
         context.view_layer.update()
         self.finish(context)
 
@@ -438,8 +592,10 @@ class CADWORKBENCH_OT_move_body(MoveModal, bpy.types.Operator):
     bl_idname = "cad_workbench.move_body"
     bl_label = "Move CAD"
     bl_description = ("Move selected CAD objects. Hold Ctrl to snap and use X, Y or Z to constrain the move to the axes of "
-                      "Transform Orientation in the header. The same key again switches between Global and Local")
+                      "Transform Orientation in the header. The same key again switches between Global and Local. "
+                      "N opens a panel with exact numbers")
     bl_options = {"UNDO", "BLOCKING"}
+    numbers: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})   # open the panel at once
     axis_handle: IntProperty(default=-1, min=-1, max=2, options={"HIDDEN", "SKIP_SAVE"})
     drag_handle: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
 
@@ -468,6 +624,13 @@ class CADWORKBENCH_OT_move_body(MoveModal, bpy.types.Operator):
                 return {"PASS_THROUGH"}
         if not self.drag_handle:
             _move_gizmo.pop(context.area.as_pointer(), None)
+        if self.numbers:
+            if not exact_move.viewport_dialog.available(context):
+                return {"CANCELLED"}
+            self.start(context, sketch_curves=selected_sketch_curves(context))
+            self.frames, self.turn = move_frames(context, context.active_object), 0
+            context.window_manager.modal_handler_add(self)
+            return self.open_numbers(context)
         return self.start_move(context, event, axis=None if self.axis_handle < 0 else self.axis_handle,
                                drag=self.drag_handle, sketch_curves=selected_sketch_curves(context))
 
@@ -476,7 +639,7 @@ class CADWORKBENCH_OT_move_body(MoveModal, bpy.types.Operator):
         return header if self.drag_handle else f"{header} · G for gizmo"
 
     def modal(self, context, event):
-        if (not self.drag_handle and event.type == "G" and event.value == "PRESS" and not event.is_repeat
+        if (self.viewport_panel is None and not self.drag_handle and event.type == "G" and event.value == "PRESS" and not event.is_repeat
                 and context.area == self.area and context.workspace == self.workspace and context.scene == self.scene):
             self.cancel(context)
             _move_gizmo[self.area.as_pointer()] = move_selection(context)
@@ -681,10 +844,148 @@ def make_body_copies(context, sources):
         raise
 
 
-class CADWORKBENCH_OT_duplicate_body(MoveModal, bpy.types.Operator):
+class RotateModal(MoveModal):
+    """A move that R turns into a rotation and G back into a move. The angle, the pivot and the axis are shown in the
+    viewport (cad_feedback.draw_rotation)."""
+    rotation = None
+
+    def move_header(self):
+        return f"{super().move_header()} · R to rotate"
+
+    def begin_rotation(self, context, event):
+        """Turn the objects where the move has brought them."""
+        shift = pointer_position(context, self.last_pointer) - self.pointer
+        if self.axis is None and not self.last_pointer.ctrl and shift.length < 20 * context.preferences.system.ui_scale:
+            # R right after Shift+D: the few pixels the hand has moved are not a move, the copy turns in place.
+            for obj, (location, _) in self.locations.items():
+                obj.location = location
+        else:
+            self.reposition(context, self.last_pointer, exact=True)
+        context.view_layer.update()
+        snapping.show_axis_cue(context)
+        _move_axes.pop(self.area.as_pointer(), None)
+        _move_frames.pop(self.area.as_pointer(), None)
+        self.turn_here(context, event)
+
+    def turn_here(self, context, event):
+        pivots, center = rotation_pivots(context, list(self.originals))
+        self.pointer = pointer_position(context, event)
+        self.rotation = SimpleNamespace(
+            bases={obj: obj.matrix_world.copy() for obj in self.originals}, pivots=pivots, center=center,
+            placements={obj: own_placement(obj) for obj in self.originals},
+            turned=0.0, bearing=None)   # turned: by the mouse so far, counterclockwise on screen
+        self.frames = move_frames(context, context.active_object)
+        self.axis, self.turn, self.typed = None, 0, ""
+        self.follow_pointer(context, event)
+        self.rotate(context, event)
+
+    def follow_pointer(self, context, event):
+        """Add the mouse's way around the pivot, so that whole turns count too. Shift makes it ten times finer."""
+        state = self.rotation
+        center = location_3d_to_region_2d(context.region, context.region_data, state.center)
+        if center is None:
+            return
+        arm = pointer_position(context, event) - center
+        if arm.length < 2:
+            return   # on the pivot itself there is no direction
+        bearing = math.atan2(arm.y, arm.x)
+        if state.bearing is not None:
+            step = (bearing - state.bearing + math.pi) % math.tau - math.pi
+            state.turned += step * (snapping.FINE_FACTOR if event.shift else 1)
+        state.bearing = bearing
+
+    def rotate(self, context, event):
+        state, view = self.rotation, context.region_data
+        axes, frame = self.frames[self.turn]
+        toward = view.view_rotation @ Vector((0, 0, 1))
+        if self.axis is None:
+            direction, name, side = toward, "View", 1
+        else:
+            direction, name = axes.col[self.axis].copy(), f"{frame} {'XYZ'[self.axis]}"
+            if view.is_perspective:
+                toward = view.view_matrix.inverted_safe().translation - state.center
+            side = 1 if direction.dot(toward) >= 0 else -1   # the copy follows the mouse from either side of the axis
+        try:
+            angle, typed = math.radians(float(self.typed)), True
+        except ValueError:
+            angle, typed = state.turned * side, False
+            if event.ctrl:
+                settings = context.scene.tool_settings
+                step = (settings.snap_angle_increment_3d_precision if event.shift else settings.snap_angle_increment_3d)
+                if step > 0:
+                    angle = round(angle / step) * step
+        turn = Matrix.Rotation(angle, 4, direction)
+        for obj, base in state.bases.items():
+            if not angle:
+                restore_placement(obj, state.placements[obj])   # exactly, without the rounding of a matrix
+                continue
+            turn_object(obj, base, turn, state.pivots[obj], state.placements[obj]["scale"])
+        shown = f"{self.typed}°" if self.typed else sketch_input.format_value(math.degrees(angle), "°")
+        show_axis_line(self.area, state.center, self.axis, direction)
+        _rotations[self.area.as_pointer()] = SimpleNamespace(
+            pivot=state.center, mouse=pointer_position(context, event), text=shown,
+            state="typing" if self.typed else "snap" if event.ctrl and not typed else "live")
+        self.area.header_text_set(f"Rotate {name} · {shown} · Type an angle · X / Y / Z for the axis · "
+                                  "Hold Ctrl for steps · G to move · N for numbers")
+        self.area.tag_redraw()
+
+    def bring(self, context, event):
+        if self.rotation is None:
+            return super().bring(context, event)
+        travel = (pointer_position(context, event) - self.pointer).length
+        if not self.typed and not event.ctrl and travel < 20 * context.preferences.system.ui_scale:
+            for obj, placement in self.rotation.placements.items():
+                restore_placement(obj, placement)
+
+    def stop_cues(self, context):
+        _rotations.pop(self.area.as_pointer(), None)
+        super().stop_cues(context)
+
+    def modal(self, context, event):
+        if self.viewport_panel is not None:
+            return self.exact_modal(context, event)
+        here = (context.area == self.area and context.workspace == self.workspace and context.scene == self.scene
+                and context.region is not None and context.region_data is not None)
+        pressed = event.value == "PRESS"
+        if here and pressed and not event.is_repeat and not event.ctrl and not event.alt:
+            if event.type == "N":
+                return self.open_numbers(context, event)
+            if event.type == "R" and self.rotation is None:
+                self.begin_rotation(context, event)
+                return {"RUNNING_MODAL"}
+            if event.type == "G" and self.rotation is not None:
+                self.rotation = None
+                _rotations.pop(self.area.as_pointer(), None)
+                show_axis_line(self.area)
+                context.view_layer.update()
+                self.begin_move(context, event)
+                self.area.tag_redraw()
+                return {"RUNNING_MODAL"}
+        if self.rotation is None or not here or event.type in {"ESC", "RIGHTMOUSE"}:
+            return super().modal(context, event)
+        confirm = pressed and event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"}
+        if pressed and event.type in {"X", "Y", "Z"}:
+            self.axis, self.turn = next_axis(self.axis, self.turn, "XYZ".index(event.type), self.frames)
+        elif pressed and event.type == "BACK_SPACE":
+            self.typed = self.typed[:-1]
+        elif pressed and event.unicode == "-":
+            self.typed = self.typed[1:] if self.typed.startswith("-") else f"-{self.typed}"
+        elif pressed and event.unicode and event.unicode in "0123456789.,":
+            if event.unicode.isdigit() or "." not in self.typed:
+                self.typed += event.unicode.replace(",", ".")
+        elif event.type in {"MOUSEMOVE", "LEFTMOUSE"}:
+            self.follow_pointer(context, event)
+        elif not confirm and event.type not in {"LEFT_CTRL", "RIGHT_CTRL", "LEFT_SHIFT", "RIGHT_SHIFT"}:
+            return {"RUNNING_MODAL"}
+        self.rotate(context, event)
+        return self.confirm(context) if confirm else {"RUNNING_MODAL"}
+
+
+class CADWORKBENCH_OT_duplicate_body(RotateModal, bpy.types.Operator):
     bl_idname = "cad_workbench.duplicate_body"
     bl_label = "Duplicate CAD"
-    bl_description = "Duplicate the current CAD shape as an independent body and position it"
+    bl_description = ("Duplicate the current CAD shape as an independent body and position it. "
+                      "Press R to rotate the copy, G to move it again, N for exact numbers")
     bl_options = {"UNDO", "BLOCKING"}
 
     @classmethod
@@ -700,6 +1001,7 @@ class CADWORKBENCH_OT_duplicate_body(MoveModal, bpy.types.Operator):
         return {"FINISHED"}
 
     def invoke(self, context, event):
+        self.rotation = None
         self.execute(context)
         return self.start_move(context, event)
 
@@ -708,6 +1010,26 @@ class CADWORKBENCH_OT_duplicate_body(MoveModal, bpy.types.Operator):
             bpy.data.objects.remove(obj, do_unlink=True)
         select_objects(context, self.sources, self.source_active)
         self.finish(context)
+
+
+class CADWORKBENCH_OT_rotate_body(RotateModal, bpy.types.Operator):
+    bl_idname = "cad_workbench.rotate_body"
+    bl_label = "Rotate CAD"
+    bl_description = ("Rotate the selected CAD bodies around Transform Pivot Point with the angle shown at the mouse. "
+                      "X, Y or Z sets the axis, the same key again switches between Global and Local. Type an angle or "
+                      "hold Ctrl for steps, N opens a panel with exact numbers")
+    bl_options = {"UNDO", "BLOCKING"}
+
+    @classmethod
+    def poll(cls, context):
+        return body_copy_poll(context)
+
+    def invoke(self, context, event):
+        self.start(context)
+        _move_gizmo.pop(self.area.as_pointer(), None)
+        self.turn_here(context, event)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
 
 
 class CADWORKBENCH_OT_copy_bodies(bpy.types.Operator):
@@ -843,11 +1165,14 @@ def register():
     bpy.utils.register_class(CADWORKBENCH_GGT_move_body)
     bpy.utils.register_class(CADWORKBENCH_GGT_move_point)
     bpy.utils.register_class(CADWORKBENCH_OT_duplicate_body)
+    bpy.utils.register_class(CADWORKBENCH_OT_rotate_body)
     bpy.utils.register_class(CADWORKBENCH_OT_copy_bodies)
     bpy.utils.register_class(CADWORKBENCH_OT_align_by_surface)
 
 
 def unregister():
+    _move_lines.clear()
+    _rotations.clear()
     _moving.clear()
     _move_gizmo.clear()
     _move_axes.clear()
@@ -855,6 +1180,7 @@ def unregister():
     _curve_shape[:] = None, None
     bpy.utils.unregister_class(CADWORKBENCH_OT_align_by_surface)
     bpy.utils.unregister_class(CADWORKBENCH_OT_copy_bodies)
+    bpy.utils.unregister_class(CADWORKBENCH_OT_rotate_body)
     bpy.utils.unregister_class(CADWORKBENCH_OT_duplicate_body)
     bpy.utils.unregister_class(CADWORKBENCH_GGT_move_point)
     bpy.utils.unregister_class(CADWORKBENCH_GGT_move_body)

@@ -49,6 +49,13 @@ def continued(context):
     return shown[2] if session.continues is None else session.continues
 
 
+def ghosts(context):
+    """[(color, bodies)]: the bodies of a Boolean to draw see-through over its preview, else (). Without a result (not
+    ready yet, or an error) they colour the bodies themselves."""
+    session = _sessions.get(context.area.as_pointer())
+    return session.ghosts if session is not None else ()
+
+
 def mirrored(context):
     """(source, settings) when the preview on screen is a mirror copy of a visible body, else None."""
     session = _sessions.get(context.area.as_pointer())
@@ -68,6 +75,7 @@ class OperationPreview:
         self.replace = frozenset(obj.session_uid for obj in replace)
         self.continues = None   # None: every replaced body (see continued)
         self.overlay_only = overlay_only
+        self.ghosts = ()   # see ghosts()
         self.mirrors = None   # (source, settings) while the preview is a mirror copy (mirror.welded_operation)
         self.matrix = Matrix.Identity(4) if matrix is None else matrix.copy()
         self.request = self.completed = self.result = self.job = self.in_flight = None

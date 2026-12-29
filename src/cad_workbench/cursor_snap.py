@@ -7,13 +7,18 @@ and Shift + right-click, takes the point from the CAD geometry under the pointer
 
 Blender's Snap pie (Shift + S) knows only whole objects here, so Cursor to Selected went to the body's origin. The pie
 of the CAD workspace is the same one, except that both cursor items go to the picked vertices, edges and faces.
+
+Blender paints the cursor before the add-on draws, so a solid body covered it; draw_cursor repeats it on top.
 """
 
 from itertools import pairwise
+from math import cos, floor, sin, tau
 
 import bpy
 from bpy_extras.view3d_utils import location_3d_to_region_2d
-from mathutils import Vector
+import gpu
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
 from mathutils.geometry import closest_point_on_tri
 
 from . import arrays, cad_interaction, snapping, viewport
@@ -160,6 +165,59 @@ class CADWORKBENCH_OT_snap_cursor(bpy.types.Operator):
         if event.type in {"MOUSEMOVE", "LEFT_ALT", "RIGHT_ALT"}:
             self.place(context, event)
         return {"RUNNING_MODAL"}
+
+
+def cursor_axes(theme):
+    """The cursor's cross as (points, colors) of line pairs, one unit long, in the theme's colors like Blender's own."""
+    interface, inner = theme.user_interface, (*theme.view_3d.view_overlay[:3], 1.0)
+    points, colors = [], []
+    for index, color in enumerate((interface.axis_x, interface.axis_y, interface.axis_z)):
+        # The negative end is paler and darker.
+        negative = [min(max(floor(255 * (0.75 * value + 0.25)) - 60, 0), 255) / 255 for value in color[:3]]
+        for sign, tip in ((1, color[:3]), (-1, negative)):
+            axis = Vector((0, 0, 0))
+            axis[index] = sign
+            points += [axis, axis * 0.85, axis * 0.85, axis * 0.25]
+            colors += [(*tip, 1.0)] * 2 + [inner] * 2
+    return points, colors
+
+
+def draw_cursor(context):
+    """Draw Blender's 3D cursor again, over the CAD bodies, with the same look and size (POST_VIEW)."""
+    region, view, overlay = context.region, context.region_data, context.space_data.overlay
+    if (view is None or not (overlay.show_overlays and overlay.show_cursor)
+            or context.mode.startswith(("PAINT", "SCULPT"))):
+        return
+    cursor = context.scene.cursor
+    pixel = location_3d_to_region_2d(region, view, cursor.location)
+    if pixel is None:
+        return   # behind the view
+    system = context.preferences.system
+    unit = round(18 * system.ui_scale) + 2 * system.pixel_size   # Blender's widget unit
+    window = view.window_matrix
+    depth = -(view.view_matrix @ cursor.location).z if view.is_perspective else 1
+    size = unit * depth * 2 / (min(window[0].xyz.length, window[1].xyz.length) * max(region.width, region.height))
+    shader = gpu.shader.from_builtin("POLYLINE_FLAT_COLOR")
+    points, colors = cursor_axes(context.preferences.themes[0])
+    axes = batch_for_shader(shader, "LINES", {"pos": points, "color": colors})
+    ring = batch_for_shader(shader, "LINE_STRIP", {
+        "pos": [(0.5 * cos(tau * index / 12), 0.5 * sin(tau * index / 12), 0) for index in range(13)],
+        "color": [(1, 0, 0, 1) if index % 2 else (1, 1, 1, 1) for index in range(13)],
+    })
+    gpu.state.depth_test_set("NONE")
+    gpu.state.blend_set("ALPHA")
+    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+        # The ring always faces the view and sits on a whole pixel, as Blender's does.
+        across, up = 2 / region.width, 2 / region.height
+        gpu.matrix.load_projection_matrix(Matrix((
+            (unit * across, 0, 0, (floor(pixel.x) + 0.5) * across - 1),
+            (0, unit * up, 0, (floor(pixel.y) + 0.5) * up - 1), (0, 0, 0, 0), (0, 0, 0, 1))))
+        gpu.matrix.load_identity()
+        viewport.draw_polyline(shader, ring, None, system.pixel_size)
+    with gpu.matrix.push_pop():
+        rotation = cursor.matrix.to_quaternion()
+        gpu.matrix.multiply_matrix(Matrix.LocRotScale(cursor.location, rotation, Vector((size, size, size))))
+        viewport.draw_polyline(shader, axes, None, system.pixel_size)
 
 
 def edge_middle(lines):

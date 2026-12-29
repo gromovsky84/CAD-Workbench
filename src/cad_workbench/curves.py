@@ -17,7 +17,7 @@ from mathutils import Matrix, Vector
 
 from . import (BREP_KEY, apply_solid, creation_collection, hide_history_source, hide_marker, millimeters_per_unit, placement,
                rebuild_history, run_engine, show_history_source, step_frame)
-from . import sketch_input, viewport_dialog
+from . import exact_move, sketch_input, viewport_dialog
 
 
 CIRCLE_KEY = "cad_workbench_circle_radius"
@@ -1175,6 +1175,14 @@ def pending_input(context):
     return None
 
 
+def world_measure(frame, units, start, end, corner):
+    """A sketch_input.Measure in the world from points (mm) in `frame`."""
+    def world(point):
+        return frame @ (Vector(point) / units)
+
+    return sketch_input.Measure(world(start), world(end), None if corner is None else tuple(map(world, corner)))
+
+
 def clear_sketch(context):
     from . import cad_ui
 
@@ -1354,9 +1362,7 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return "Type width, Tab height, Enter"
         if self.kind == "CIRCLE":
             return "Type the radius, Enter"
-        if self.spatial:
-            return "Type a length, Enter"
-        hints = "" if self.kind == "ARC" else " · Shift snaps the angle"
+        hints = "" if self.kind == "ARC" or self.spatial else " · Shift snaps the angle"
         return f"Type a length, Tab angle, Enter{hints}"
 
     def input_fields(self):
@@ -1371,7 +1377,19 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return ("Angle",) if count == 2 else ("Radius",) if self.spatial else ("Radius", "Angle")
         if self.kind == "ARC" and count == 2 and self.start_tangent() is None:
             return ("Radius",)
-        return ("Length",) if self.spatial else ("Length", "Angle")
+        # The angle is to the segment before; for the first one it is from the X axis, counter-clockwise on a plane.
+        return ("Length", "Corner") if self.spatial or self.corner_reference() is not None else ("Length", "Angle")
+
+    def corner_reference(self):
+        """The start of the segment that the next one makes an angle with, or None."""
+        return self.points[-2] if self.kind == "POLY" and len(self.points) > 1 else None
+
+    def angle_leg(self):
+        """A point on the first leg of the shown angle: the segment before, or the X axis."""
+        if (reference := self.corner_reference()) is not None:
+            return reference
+        x, y, z = self.points[-1]
+        return [x + 1.0, y, z]
 
     def typed_point(self, point):
         values = self.typed.values()
@@ -1385,7 +1403,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             values["Length"] = values.get("Radius")
         elif "Radius" in values:
             return sketch_input.arc_bend(self.points[0], self.points[1], point, values["Radius"])
-        point = sketch_input.line_point(self.points[-1], point, values.get("Length"), values.get("Angle"))
+        point = sketch_input.line_point(self.points[-1], point, values.get("Length"), values.get("Angle"),
+                                        values.get("Corner"), self.angle_leg())
         if not self.spatial:
             point[2] = 0.0
         return point
@@ -1398,14 +1417,25 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
             return
         base = self.points[0] if self.kind in {"RECT", "CIRCLE"} else self.points[-1]
         live = sketch_input.live_values(names, base, point)
+        if "Corner" in names:
+            live["Corner"] = sketch_input.corner_angle(self.angle_leg(), base, point)
         if self.centered:
             if len(self.points) == 2:
                 live = {"Angle": degrees(abs(self.arc_sweep or 0))}
         elif names == ["Radius"] and self.kind == "ARC":
             radius = sketch_input.arc_radius(self.points[0], self.points[1], point)
             live = {} if radius is None else {"Radius": radius}
-        world = self.plane @ (Vector(point) / millimeters_per_unit(context.scene))
-        _input_display = context.area.as_pointer(), world, self.typed.rows(live)
+        units = millimeters_per_unit(context.scene)
+        world = self.plane @ (Vector(point) / units)
+        rows = self.typed.rows(live)
+        corner = (base, self.angle_leg(), point)
+        if self.kind in {"BEZIER", "ARC"} and not (self.centered and len(self.points) == 2):
+            # The angle of a chord says nothing about a curve: no arc, and no value until Tab goes to it. The sweep of
+            # a center arc is its own size and stays.
+            rows = [row for row in rows if row[0] != "Angle" or row[2] != "live"]
+            corner = None
+        measure = world_measure(self.plane, units, base, point, corner) if "Length" in names else None
+        _input_display = context.area.as_pointer(), world, rows, measure
 
     def hinted(self, context, event, result):
         """Horizontal / vertical / extension / perpendicular / parallel hints and point alignment for the next
@@ -1430,7 +1460,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
         start = None
         if len(self.points) == 1 and self.connections and self.connections[0] is not None:
             start = curve_endpoint_direction(self.connections[0], self.plane, spatial=False)
-        hint = sketch_input.infer(
+        reference = self.corner_reference() if event.shift else None
+        hint = sketch_input.snap_corner(reference, base, point) if reference is not None else sketch_input.infer(
             base, point, pixels_per_mm, sketch_input.hint_directions(segments, start),
             [*self.points[:-1], *self.reference_points(context)],
             step=sketch_input.ANGLE_STEP if event.shift else None,
@@ -1783,7 +1814,8 @@ class CADWORKBENCH_OT_curve(bpy.types.Operator):
                 typed_values = bool(self.points) and self.typed.has_values()
                 if typed_values:
                     point, link = self.typed_point(point), None
-                    if self.typed.values().get("Angle") is not None or self.guide is None:
+                    values = self.typed.values()
+                    if (values.get("Angle") is not None or values.get("Corner") is not None or self.guide is None):
                         self.guide, snapped = None, ""
                     else:
                         self.guide.point = self.plane @ (Vector(point) / millimeters_per_unit(context.scene))
@@ -3423,14 +3455,17 @@ class CADWORKBENCH_OT_point_axis(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
+class CADWORKBENCH_OT_move_curve_point(exact_move.ExactMove, bpy.types.Operator):
     bl_idname = "cad_workbench.move_curve_point"
     bl_label = "Move Curve Point"
-    bl_description = "Move this CAD curve point. Press X, Y or Z to constrain movement to an axis of Transform Orientation"
+    bl_description = ("Move this CAD curve point. Press X, Y or Z to constrain movement to an axis of Transform Orientation, "
+                      "then type an exact distance. For a line, type its length, press Tab and type its angle. "
+                      "N opens a panel with exact X, Y and Z")
     bl_options = {"UNDO"}
     drag: BoolProperty(options={"HIDDEN"})
     keep_group: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     axis_handle: StringProperty(options={"HIDDEN", "SKIP_SAVE"})   # X, Y or Z: a gizmo arrow drag
+    numbers: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})   # open the panel with X / Y / Z at once
 
     @classmethod
     def poll(cls, context):
@@ -3474,6 +3509,7 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
             return {"CANCELLED"}
         profile_points = (self.obj[CIRCLE_KEY], 0, 0) if self.circle else self.sketch["points"][self.index]
         self.original = Vector(profile_points)
+        self.exact_original = [float(value) for value in profile_points]   # a Vector rounds to float32
         self.scale = millimeters_per_unit(context.scene)
         self.origin = self.matrix @ (self.original / self.scale)
         self.inverse = self.matrix.inverted_safe()
@@ -3494,39 +3530,210 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
         self.dragged = False
         self.axis = self.axis_handle or (None if self.drag else _point_axes.pop(self.area.as_pointer(), None))
         self.frames, self.turn = cad_move.move_frames(context, self.obj), 0
+        self.typed = sketch_input.TypedInput(numpad=True)
+        self.measure = self.line_measure(editing)
+        if self.numbers:
+            if not viewport_dialog.available(context):
+                return {"CANCELLED"}
+            context.window_manager.modal_handler_add(self)
+            return self.open_numbers(context, self.exact_original)
         self.show_prompt()
         cad_ui.set_active_tool(context, "Move Curve Point")
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
+    def open_numbers(self, context, point):
+        """Go on with the panel: X / Y / Z in mm from where the point stood, starting at `point`. A curve that stays
+        in its plane gets only the axes in that plane."""
+        from . import cad_move, snapping
+
+        global _input_display
+
+        _input_display = None
+        cad_move._move_axes.pop(self.area.as_pointer(), None)
+        cad_move._move_frames.pop(self.area.as_pointer(), None)
+        cad_move.show_axis_line(self.area)
+        snapping.show_axis_cue(context)
+        world, local = Matrix.Identity(3), cad_move.local_axes(context, self.obj)
+        frames = {"GLOBAL": world}
+        if local is not None and not cad_move.same_axes(local, world):
+            frames["LOCAL"] = local
+        frames = {name: (axes, [axis for axis in range(3)
+                                if not self.planar or abs(self.normal.dot(axes.col[axis])) <= 1e-5])
+                  for name, axes in frames.items()}
+        frames = {name: frame for name, frame in frames.items() if frame[1]} or {"GLOBAL": (world, range(3))}
+        frame = "LOCAL" if self.frames[self.turn][1] == "Local" else "GLOBAL"
+        if frame not in frames or len(frames[frame][1]) < 2:
+            frame = max(frames, key=lambda name: len(frames[name][1]))
+        offset = self.matrix.to_3x3() @ Vector([new - old for new, old in zip(point, self.exact_original)])
+        self.start_exact(context, "Move Curve Points" if self.group else self.bl_label, frames, frame, self.origin,
+                         [round(value, 6) + 0.0 for value in frames[frame][0].inverted() @ offset])
+        self.exact_point = point
+        self.show_point(context, point)
+        return {"RUNNING_MODAL"}
+
+    def check(self, context):
+        """Show the point where the panel's numbers put it."""
+        step = exact_move.turned(self.inverse.to_3x3(), self.exact_offset())
+        point = [value + change for value, change in zip(self.exact_original, step)]
+        if self.planar or abs(step[2]) <= 1e-6 * max(map(abs, step)):   # rounding must not lift it off a flat curve's plane
+            point[2] = self.exact_original[2]
+        self.exact_point = point
+        self.show_point(context, point)
+        return True
+
+    def finish_exact(self, context):
+        return self.commit(context, self.exact_point)
+
     def axis_direction(self):
         return self.frames[self.turn][0].col["XYZ".index(self.axis)].copy()
+
+    def line_measure(self, editing):
+        """What a line's length and angle are measured from, for the moved point of a polyline: the frame that angles
+        are read in (the sketch's own, as while drawing), the neighbour the length starts at, the other end of the
+        corner (None: the X axis) and whether that corner is at the moved point or at the neighbour."""
+        if self.group or self.circle or self.sketch["kind"] != "POLY" or len(self.sketch["points"]) < 2:
+            return None
+        points, closed = self.sketch["points"], self.sketch["closed"]
+        count = len(points)
+        before = (self.index - 1) % count if closed or self.index else None
+        after = (self.index + 1) % count if closed or self.index < count - 1 else None
+        anchor = editing.anchor if editing is not None else None
+        frame = (self.matrix if anchor is None else anchor.matrix_world).normalized()
+        if before is not None and after is not None and before != after:
+            base, other, at_point = before, after, True
+        else:
+            base = after if before is None else before
+            other = base + (1 if before is None else -1)
+            other, at_point = other if 0 <= other < count and other != self.index else None, False
+        base, other = (None if index is None else point_in_frame(points[index], self.matrix, frame, self.scale)
+                       for index in (base, other))
+        return frame, base, other, at_point
+
+    def angle_leg(self):
+        """A point on the first leg of an angle at the measured line's fixed end."""
+        _, base, other, _ = self.measure
+        return [base[0] + 1.0, base[1], base[2]] if other is None else other
+
+    def input_fields(self):
+        if self.axis:
+            leaves = self.planar and abs(self.normal.dot(self.axis_direction())) > 1e-5
+            return () if leaves else (self.axis,)
+        if self.group:
+            return ()
+        if self.circle:
+            return ("Radius",)
+        if self.sketch["kind"] == "RECT":
+            return "Width", "Height"
+        if self.measure is None:
+            return ()
+        return ("Length", "Angle") if self.measure[2] is None and self.planar else ("Length", "Corner")
+
+    def in_curve_plane(self, point, snapped):
+        """A flat curve stays flat when its line is given a length or an angle, though a free move follows the view:
+        only a point snapped to geometry off the plane leaves it."""
+        if snapped in {"", "Grid"} and all(abs(z - self.exact_original[2]) < 0.0001 for _, _, z in self.sketch["points"]):
+            return [point[0], point[1], self.exact_original[2]]
+        return point
+
+    def typed_point(self, point, snapped=""):
+        """The point with the typed values applied. `point` is where the pointer puts it, or None."""
+        values = self.typed.values()
+        if self.axis:
+            step = self.inverse.to_3x3() @ self.axis_direction() * values[self.axis]
+            point = [value + change for value, change in zip(self.exact_original, step)]
+            if self.planar:
+                point[2] = self.exact_original[2]
+            return point
+        if point is None:
+            point = self.exact_original
+        if self.circle:
+            return sketch_input.circle_rim((0, 0, 0), point, values["Radius"])
+        if self.sketch["kind"] == "RECT":
+            opposite = self.sketch["points"][(self.index + 2) % 4]
+            return sketch_input.rectangle_corner(opposite, point, values["Width"], values["Height"])
+        frame, base, other, at_point = self.measure
+        local = point_in_frame(self.in_curve_plane(point, snapped), self.matrix, frame, self.scale)
+        length, corner = values["Length"], values.get("Corner")
+        if corner is not None and at_point:
+            local = sketch_input.corner_point(base, other, local, corner, length)
+        else:
+            local = sketch_input.line_point(base, local, length, values.get("Angle"), corner, self.angle_leg())
+        return self.line_end(local)
+
+    def line_end(self, local):
+        """A point in the measured line's frame as a point of the curve."""
+        point = point_in_frame(local, self.measure[0], self.matrix, self.scale)
+        # Float32 placements must not lift the point off a flat curve's plane.
+        if self.planar or abs(point[2] - self.exact_original[2]) < 0.0001:
+            point[2] = self.exact_original[2]
+        return point
+
+    def show_input(self, context, point):
+        """Show the length and angle on the moved line, or the distance, radius or size next to the point."""
+        global _input_display
+
+        _input_display = None
+        names = [item.name for item in self.typed.fields]
+        if not names or point is None:
+            return
+        measure, world = None, self.matrix @ (Vector(point) / self.scale)
+        if self.axis:
+            offset = self.matrix.to_3x3() @ Vector([new - old for new, old in zip(point, self.exact_original)])
+            live = {self.axis: offset.dot(self.axis_direction())}
+        elif self.circle:
+            live = {"Radius": Vector(point).length}
+        elif self.measure is None:
+            live = sketch_input.live_values(names, self.sketch["points"][(self.index + 2) % 4], point)
+        else:
+            frame, base, other, at_point = self.measure
+            local = point_in_frame(point, self.matrix, frame, self.scale)
+            corner = (local, base, other) if at_point else (base, self.angle_leg(), local)
+            live = sketch_input.live_values(names, base, local)
+            if "Corner" in names:
+                live["Corner"] = sketch_input.corner_angle(corner[1], corner[0], corner[2])
+            measure = world_measure(frame, self.scale, base, local, corner)
+        _input_display = context.area.as_pointer(), world, self.typed.rows(live), measure
 
     def show_prompt(self):
         from . import cad_move
 
+        self.typed.configure(self.input_fields())
         axes, frame = self.frames[self.turn]
         cad_move._move_frames[self.area.as_pointer()] = axes
         # The point gizmo shows only the locked axis' arrow while X / Y / Z holds the move.
         cad_move._move_axes[self.area.as_pointer()] = "XYZ".index(self.axis) if self.axis else None
-        if self.axis and self.planar and abs(self.normal.dot(self.axis_direction())) > 1e-5:
+        blocked = self.axis and self.planar and abs(self.normal.dot(self.axis_direction())) > 1e-5
+        if self.axis and not blocked:
+            cad_move.show_axis_line(self.area, self.origin, "XYZ".index(self.axis), self.axis_direction())
+        else:
+            cad_move.show_axis_line(self.area)
+        if blocked:
             message = f"{frame} {self.axis} leaves the sketch plane · Choose an in-plane axis"
         elif self.axis:
-            message = f"Move curve point along {frame} {self.axis} · Click or Enter to confirm"
+            message = f"Move curve point along {frame} {self.axis} · Type a distance · N for numbers · Click or Enter to confirm"
         elif self.drag:
-            message = "Move curve point · Release to confirm"
+            message = f"Move curve point{self.typing_prompt()} · Release to confirm"
         else:
             again = f" (twice: {self.frames[1][1]})" if len(self.frames) > 1 else ""
-            message = f"Move curve point · X / Y / Z to constrain{again} · Click or Enter to confirm"
+            message = f"Move curve point{self.typing_prompt()} · X / Y / Z to constrain{again} · N for numbers · Click or Enter to confirm"
         if self.group:
             message = message.replace("curve point", "curve points")
         self.area.header_text_set(f"{message} · Esc cancels")
+
+    def typing_prompt(self):
+        names = [sketch_input.LABELS.get(item.name, item.name).lower() for item in self.typed.fields]
+        if not names:
+            return ""
+        shift = " · Shift snaps the angle" if "angle" in names else ""
+        return f" · Type {', Tab '.join(names)}{shift}"
 
     def cancel(self, context):
         from . import cad_move, snapping
 
         cad_move._move_axes.pop(self.area.as_pointer(), None)
         cad_move._move_frames.pop(self.area.as_pointer(), None)
+        cad_move.show_axis_line(self.area)
         if context.area == self.area:
             snapping.show_axis_cue(context)
             clear_sketch(context)
@@ -3592,23 +3799,38 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
         return [point[0], point[1], self.original.z], snapped
 
     def modal(self, context, event):
-        from . import cad_move, sketch_editor
+        from . import cad_move
 
-        if (context.area != self.area or context.workspace != self.workspace or context.scene != self.scene
-                or (event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS")):
+        if self.viewport_panel is not None:
+            return self.exact_modal(context, event)
+        same_view = context.area == self.area and context.workspace == self.workspace and context.scene == self.scene
+        clear_typed = same_view and event.type == "ESC" and event.value == "PRESS" and self.typed.typing
+        if clear_typed:   # Esc first clears the typed values
+            self.typed.reset()
+        elif not same_view or (event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS"):
             self.cancel(context)
             return {"CANCELLED"}
         if context.region is None or context.region_data is None:
             return {"RUNNING_MODAL"}
+        if event.type == "N" and event.value == "PRESS" and not self.drag:
+            # The few pixels the hand has moved before N are not a move.
+            moved = (Vector((event.mouse_x, event.mouse_y)) - self.start_pixel).length
+            point = None
+            if self.typed.has_values() or event.ctrl or moved >= 20 * context.preferences.system.ui_scale:
+                point, _ = self.pointed(context, event, exact=True)
+            return self.open_numbers(context, self.exact_original if point is None else point)
         axis_pressed = not self.drag and event.type in WORLD_AXES and event.value == "PRESS"
         if axis_pressed:
             self.axis, self.turn = cad_move.next_axis(self.axis, self.turn, event.type, self.frames)
             self.show_prompt()
+        typed_event = not axis_pressed and self.typed.handle(event)
         confirm = ((event.type == "LEFTMOUSE" and event.value == ("RELEASE" if self.drag else "PRESS"))
                    or (event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS"))
-        if event.type not in {"MOUSEMOVE", "LEFT_CTRL", "RIGHT_CTRL", "LEFT_ALT", "RIGHT_ALT"} and not (confirm or axis_pressed):
+        if (event.type not in {"MOUSEMOVE", "LEFT_CTRL", "RIGHT_CTRL", "LEFT_ALT", "RIGHT_ALT", "LEFT_SHIFT", "RIGHT_SHIFT"}
+                and not (confirm or axis_pressed or typed_event or clear_typed)):
             return {"RUNNING_MODAL"}
-        if self.drag and not self.dragged:
+        typed_values = self.typed.has_values()
+        if self.drag and not self.dragged and not typed_values:
             distance = (Vector((event.mouse_x, event.mouse_y)) - self.start_pixel).length
             self.dragged = distance >= context.preferences.inputs.drag_threshold_mouse
             if not self.dragged:
@@ -3621,8 +3843,9 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
                                                                     self.obj, self.index + 1)
                     return {"CANCELLED"}
                 return {"RUNNING_MODAL"}
-        point, snapped = self.position(context, event, exact=confirm)
+        point, snapped = self.pointed(context, event, exact=confirm)
         if point is None:
+            self.show_input(context, None)
             if self.axis is not None:
                 original = [(0, 0, 0), self.original] if self.circle else self.sketch["points"]
                 sketch_display(context, original, "CIRCLE" if self.circle else self.sketch["kind"], self.matrix,
@@ -3636,18 +3859,44 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
                 return {"CANCELLED"}
             return {"RUNNING_MODAL"}
         if not confirm:
-            if self.group:
-                self.move_group(context, point, preview=True)
-            elif self.circle:
-                sketch_display(context, [(0, 0, 0), point], "CIRCLE", self.matrix,
-                               marker=point if snapped else None, marker_message=snapped)
-            else:
-                sketch_display(context, self.moved_points(point), self.sketch["kind"], self.matrix,
-                               marker=point if snapped else None, closed=self.sketch["closed"], marker_message=snapped,
-                               tangent=self.sketch.get("start_tangent"), spline_type=self.sketch.get("spline_type", "FIT"),
-                               spline_degree=self.sketch.get("spline_degree"), end_tangent=self.sketch.get("end_tangent"),
-                               spline_knots=self.sketch.get("spline_knots"))
+            self.show_input(context, point)
+            self.show_point(context, point, snapped)
             return {"RUNNING_MODAL"}
+        return self.commit(context, point)
+
+    def pointed(self, context, event, *, exact):
+        """Where the pointer and the typed values put the point, and what it is snapped to."""
+        from . import snapping
+
+        typed_values = self.typed.has_values()
+        if self.axis and typed_values:
+            snapping.show_axis_cue(context)
+            return self.typed_point(None), ""
+        point, snapped = self.position(context, event, exact=exact)
+        if typed_values:
+            snapping.show_axis_cue(context)
+            return self.typed_point(point, snapped), ""
+        if event.shift and point is not None and self.measure is not None and not self.axis:
+            snapping.show_axis_cue(context)
+            return self.snapped_angle(point, snapped)
+        return point, snapped
+
+    def show_point(self, context, point, snapped=""):
+        if self.group:
+            self.move_group(context, point, preview=True)
+        elif self.circle:
+            sketch_display(context, [(0, 0, 0), point], "CIRCLE", self.matrix,
+                           marker=point if snapped else None, marker_message=snapped)
+        else:
+            sketch_display(context, self.moved_points(point), self.sketch["kind"], self.matrix,
+                           marker=point if snapped else None, closed=self.sketch["closed"], marker_message=snapped,
+                           tangent=self.sketch.get("start_tangent"), spline_type=self.sketch.get("spline_type", "FIT"),
+                           spline_degree=self.sketch.get("spline_degree"), end_tangent=self.sketch.get("end_tangent"),
+                           spline_knots=self.sketch.get("spline_knots"))
+
+    def commit(self, context, point):
+        from . import sketch_editor
+
         self.cancel(context)
         if (Vector(point) - self.original).length < 1e-6:
             return {"CANCELLED"}
@@ -3669,8 +3918,22 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
         sketch_editor.invalidate(context)
         return {"FINISHED"}
 
+    def snapped_angle(self, point, snapped):
+        """`point` moved so that the line's angle falls on a step (Shift)."""
+        frame, base, other, at_point = self.measure
+        local = point_in_frame(self.in_curve_plane(point, snapped), self.matrix, frame, self.scale)
+        if at_point:
+            angle = sketch_input.corner_angle(base, local, other)
+            if angle is None:
+                return point, ""
+            angle = round(angle / sketch_input.ANGLE_STEP) * sketch_input.ANGLE_STEP
+            return self.line_end(sketch_input.corner_point(base, other, local, angle)), f"{angle:g}°"
+        hint = (sketch_input.snap_angle(base, local) if self.typed.fields[-1].name == "Angle"
+                else sketch_input.snap_corner(self.angle_leg(), base, local))
+        return (point, "") if hint is None else (self.line_end(hint.point), hint.label)
+
     def move_group(self, context, point, *, preview=False):
-        world_offset = self.matrix.to_3x3() @ (Vector(point) - self.original)
+        world_offset = self.matrix.to_3x3() @ Vector([new - old for new, old in zip(point, self.exact_original)])
         updates = {}
         _point_move_preview.clear()
         for obj, indices in self.group.items():
@@ -3685,7 +3948,7 @@ class CADWORKBENCH_OT_move_curve_point(bpy.types.Operator):
                 sketch = json.loads(obj[SKETCH_KEY])
                 if sketch["kind"] == "RECT" or self.planar:
                     offset.z = 0
-                positions = {i: list(Vector(sketch["points"][i]) + offset) for i in indices
+                positions = {i: [value + change for value, change in zip(sketch["points"][i], offset)] for i in indices
                              if 0 <= i < len(sketch["points"])}
                 points = moved_sketch_points(sketch, positions)
                 sketch["points"] = points

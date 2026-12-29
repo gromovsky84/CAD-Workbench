@@ -40,6 +40,15 @@ FACE_HANDLE_COLOR = (1.0, 0.79, 0.31)
 FACE_HANDLE_HIGHLIGHT = (1.0, 0.95, 0.73)
 
 
+_offset_drag = None   # the running drag of the cylinder's face arrow
+
+
+def pin_arrow(arrow):
+    """Leave the arrow's place to draw_prepare(). Blender's arrow gizmo adds the pointer's travel to it and never
+    clears that after a drag, so the arrow stayed away from its size and jumped back when it was taken again."""
+    arrow.target_set_handler("offset", get=lambda: 0.0, set=lambda value: None)
+
+
 def active_cylinder(context):
     obj = context.active_object
     if (
@@ -247,6 +256,9 @@ class CADWORKBENCH_OT_face_offset(bpy.types.Operator):
         else:
             self.screen_to_mm = Vector((0.0, test_distance / 100.0))
         cad_ui.set_active_tool(context, EDIT_LABELS[self.kind])
+        self.distance = 0.0
+        global _offset_drag
+        _offset_drag = self
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -287,6 +299,8 @@ class CADWORKBENCH_OT_face_offset(bpy.types.Operator):
         if not self.preview:
             return
         from . import cad_ui, snapping, viewport
+        global _offset_drag
+        _offset_drag = None
         snapping.show_axis_cue(context)
         context.area.header_text_set(None)
         cad_ui.set_active_tool(context)
@@ -400,12 +414,18 @@ class CADWORKBENCH_GGT_face(bpy.types.GizmoGroup):
         arrow.alpha_highlight = 1.0
         arrow.scale_basis = 0.85
         arrow.line_width = 3
+        pin_arrow(arrow)
         self.arrow = arrow
 
     def draw_prepare(self, context):
         obj = active_cylinder(context)
         face = context.window_manager.cad_workbench_face
         point, axis = cylinder_handle_pose(context, obj, face)
+        try:
+            if _offset_drag is not None and _offset_drag.target == obj.name:
+                point = point + axis * (_offset_drag.distance / millimeters_per_unit(context.scene))
+        except ReferenceError:
+            pass
         rotation = axis.normalized().to_track_quat("Z", "Y")
         matrix = rotation.to_matrix().to_4x4()
         matrix.translation = point

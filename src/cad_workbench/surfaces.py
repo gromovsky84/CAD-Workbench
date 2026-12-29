@@ -23,7 +23,8 @@ from . import viewport_dialog
 SURFACE_FEATURE = "cad_workbench_surface_feature"
 FEATURES = {"LOFT": "Loft", "PATCH": "Patch", "SEW": "Sew Surfaces"}
 SEW_SOLIDS = "Solid bodies stay separate: Sew Surfaces (J) joins only open surfaces. Use Union to merge solids."
-LOFT_SELECTION = "Select two sections for Loft. Shift-click to add edges, faces or curves."
+LOFT_SELECTION = ("Select two sections for Loft. Shift-click to add edges, faces or curves, or a curve through the middle "
+                  "of closed sections as their center line.")
 PATCH_SELECTION = ("Select CAD edges or curves forming one closed boundary, or two open sides facing each other. "
                    "Alt-click an open edge to select its loop. In the panel, Shift-click curves to add guides")
 QUAD_SIDES = (
@@ -168,6 +169,26 @@ def network_roles(context, items):
     return [items[i] for i in sections], [items[i] for i in guides]
 
 
+def center_role(context, items):
+    """Split Loft inputs into (sections, center line) when one open curve comes with closed sections, or None: that
+    curve cannot be a section of the same Loft, so it is the line the sections travel along."""
+    lines = []
+    for obj, face in items:
+        if face == 0:
+            try:
+                if not curves.profile_payload(context, obj)["closed"]:
+                    lines.append((obj, face))
+            except curves.ERRORS:
+                return None   # reported when the Loft is built
+        elif face < 0:
+            edge = input_polylines(context, obj, face)
+            if not edge or (edge[0][0] - edge[0][-1]).length > 1e-5 * max((p - edge[0][0]).length for p in edge[0]):
+                return None
+    if len(lines) != 1 or len(items) < 3:
+        return None
+    return [item for item in items if item != lines[0]], lines[0]
+
+
 def section_center(context, obj, face):
     model = viewport.geometry(context, obj)
     if model is not None:
@@ -242,6 +263,8 @@ def surface_request(context, sources, config, pending=None, changed_profiles=Non
     elif kind == "LOFT":
         if count := config.get("guide_count", 0):
             request["sections"], request["guides"] = items[:-count], items[-count:]
+            if config.get("center_line"):   # counted with the guides, last of them
+                request["center_line"] = request["guides"].pop()
         if "continuity" in config:
             request["continuity"] = tuple(config["continuity"])
         if "tension" in config:
@@ -309,11 +332,25 @@ def tension_property(name, update=None):
                          soft_min=0.25, soft_max=3.0, precision=2, step=1, update=update)
 
 
+def guide_chosen(item, _context):
+    if item.guide and item.center:
+        item.center = False
+
+
+def center_chosen(item, _context):
+    if item.center and item.guide:
+        item.guide = False
+
+
 class CADWORKBENCH_PG_loft_section(bpy.types.PropertyGroup):
     source: StringProperty()
     face: IntProperty(name="Face")
     order: IntProperty(name="Order", min=1)
-    guide: BoolProperty(name="Guide Curve", description="Use this curve along the loft instead of as a section")
+    guide: BoolProperty(name="Guide Curve", description="Use this curve along the loft instead of as a section",
+                        update=guide_chosen)
+    center: BoolProperty(name="Center Line", update=center_chosen,
+                         description="The sections travel along this curve and the sides bend with it. It runs through "
+                                     "the sections, not along their edges")
     edges: StringProperty(description="All picked edges of this body section, comma separated")
 
 
@@ -351,10 +388,13 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             if len(picked) < 2:
                 self.report({"ERROR"}, LOFT_SELECTION)
                 return {"CANCELLED"}
-            roles = network_roles(context, picked)
+            center = center_role(context, picked)
+            roles = network_roles(context, picked) if center is None else None
             guide_start = len(roles[0]) if roles else len(picked)
             if roles:
                 picked = [*roles[0], *roles[1]]
+            elif center:
+                picked = [*center[0], center[1]]
             self.edge_span = "EDGE" if roles else "SIDE"
             names = [(source.name, face, picked_edges(context, source, face)) for source, face in picked]
             bpy.ops.cad_workbench.finish_sketch()
@@ -363,7 +403,8 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                 item = self.sections.add()
                 item.source, item.face, item.order = name, face, order
                 item.edges = ",".join(map(str, edges))
-                item.guide = order > guide_start
+                item.center = center is not None and order == len(names)
+                item.guide = order > guide_start and not item.center
             return self.open_panel(context, None)
         if self.target:
             if obj is None or SURFACE_FEATURE not in obj or settings(obj)["kind"] != "LOFT":
@@ -378,11 +419,17 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             self.edge_span = "SIDE" if config.get("edge_chain", False) else "EDGE"
             self.tangent = False
             guide_start = len(config["faces"]) - config.get("guide_count", 0)
+            has_center = config.get("center_line", False)
             edge_sets = list(config.get("edge_sets", ()))
         else:
             sources = ordered_sections(context)
             guide_start = len(sources)
-            if (roles := network_roles(context, sources)) is not None:
+            center = center_role(context, sources)
+            has_center = center is not None
+            if has_center:
+                sources = [*center[0], center[1]]
+                self.edge_span = "SIDE"
+            elif (roles := network_roles(context, sources)) is not None:
                 # A curve network: the curves running across the sections become guides by themselves.
                 sources = [*roles[0], *roles[1]]
                 guide_start = len(roles[0])
@@ -395,11 +442,13 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                 # Several picked edges are the side itself: a chain on a body whose whole side would differ.
                 self.edge_span = "EDGE"
         self.sections.clear()
+        sources = list(sources)   # editing hands them over one by one, and the last one is counted below
         for order, (source, face) in enumerate(sources, 1):
             item = self.sections.add()
             item.source, item.face, item.order = source.name if source else "", face, order
             item.edges = ",".join(map(str, edge_sets[order - 1])) if order <= len(edge_sets) else ""
-            item.guide = order > guide_start
+            item.center = has_center and order == len(sources)
+            item.guide = order > guide_start and not item.center
         if len(self.sections) < 2:
             self.report({"ERROR"}, LOFT_SELECTION)
             return {"CANCELLED"}
@@ -428,13 +477,14 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
 
     def draw(self, context):
         sections = self.ordered()
-        if sections and sections[0].face < 0:
+        center = [item for item in self.sections if item.center]
+        if not center and sections and sections[0].face < 0:
             row = self.layout.row(align=True)
             row.label(text="Start Edge")
             row.prop(self, "start_continuity", expand=True)
             if self.start_continuity != "G0":
                 self.layout.prop(self, "start_tension", text="Start Tension")
-        if sections and sections[-1].face < 0:
+        if not center and sections and sections[-1].face < 0:
             row = self.layout.row(align=True)
             row.label(text="End Edge")
             row.prop(self, "end_continuity", expand=True)
@@ -444,14 +494,14 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             row = self.layout.row(align=True)
             row.label(text="Edges")
             row.prop(self, "edge_span", expand=True)
-            if self.edge_span == "SIDE" and any(
+            if self.edge_span == "SIDE" and not center and any(
                     section.face < 0 and mode != "G0" for section, mode in
                     ((sections[0], self.start_continuity), (sections[-1], self.end_continuity))):
                 self.layout.prop(self, "seam_smoothing", text="Seam Smoothing (deg)")
         row = self.layout.row()
-        row.enabled = not any(item.guide for item in self.sections) and self.start_continuity == self.end_continuity == "G0"
+        row.enabled = not any(item.guide or item.center for item in self.sections) and self.start_continuity == self.end_continuity == "G0"
         row.prop(self, "ruled", text="Ruled (straight between sections)")
-        for title, items in (("Sections", sections), ("Guide Curves", [item for item in self.sections if item.guide])):
+        for title, items in (("Sections", sections), ("Center Line", center), ("Guide Curves", self.guide_items())):
             if not items:
                 continue
             box = self.layout.box()
@@ -461,12 +511,13 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                 row = box.row(align=True)
                 name = section.source or "Missing curve"
                 row.label(text=f"{name} · Edge {-section.face}" if section.face < 0 else name, icon="CURVE_DATA")
-                if not section.guide:
+                if not (section.guide or center):   # along a center line the sections stand in its own order
                     row.prop(section, "order", text="#")
                 if section.face > 0:
                     row.prop(section, "face")
                 elif section.face == 0:
                     row.prop(section, "guide", text="Guide")
+                    row.prop(section, "center", text="Center")
         if (preview := getattr(self, "preview", None)) and preview.error:
             self.layout.label(text=preview.error, icon="ERROR")
 
@@ -475,6 +526,8 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
         sideways sets the tension of a G1/G2 end."""
         sections = self.ordered()
         badges = []
+        if any(item.center for item in self.sections):
+            return badges   # the ends of a Loft along a center line follow the line
         for section, prop, tension in ((sections[0] if sections else None, "start_continuity", "start_tension"),
                                        (sections[-1] if len(sections) > 1 else None, "end_continuity", "end_tension")):
             if section is not None and section.face < 0:
@@ -486,7 +539,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
 
     def toggle_input(self, context, event):
         """While the Loft panel is open, Shift-click on a curve in the viewport adds it to the Loft (a guide when
-        it runs across the sections, else one more section at the end) or takes it out again. True when handled."""
+        it runs across the sections, the center line when it is the only open curve, else one more section at the end) or takes it out again. True when handled."""
         from . import cad_ui
 
         panel = getattr(self, "viewport_panel", None)
@@ -502,7 +555,7 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             return False
         existing = next((index for index, item in enumerate(self.sections) if item.source == obj.name), None)
         if existing is not None:
-            if not self.sections[existing].guide and len(self.ordered()) <= 2:
+            if not (self.sections[existing].guide or self.sections[existing].center) and len(self.ordered()) <= 2:
                 self.report({"INFO"}, "A Loft needs at least two sections.")
                 return True
             self.sections.remove(existing)
@@ -510,9 +563,13 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                 item.order = order
         else:
             current = [(bpy.data.objects.get(item.source), item.face) for item in self.ordered()]
-            current += [(bpy.data.objects.get(item.source), 0) for item in self.sections if item.guide]
-            roles = network_roles(context, [*current, (obj, 0)]) if all(o is not None for o, _ in current) else None
-            guide = (roles is not None and any(o == obj for o, _ in roles[1])
+            current += [(bpy.data.objects.get(item.source), 0) for item in self.guide_items()]
+            whole = all(o is not None for o, _ in current)
+            lined = any(item.center for item in self.sections)
+            center = center_role(context, [*current, (obj, 0)]) if whole and not lined else None
+            center = center is not None and center[1][0] == obj
+            roles = network_roles(context, [*current, (obj, 0)]) if whole and not (lined or center) else None
+            guide = not center and (roles is not None and any(o == obj for o, _ in roles[1])
                      or (roles is None and any(item.guide for item in self.sections)))
             if roles is not None:
                 # The new curve made (or joined) a network: take its split for every input.
@@ -521,8 +578,8 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                     item.guide = item.source in guides and item.face == 0
             item = self.sections.add()
             item.source, item.face = obj.name, 0
-            item.guide = guide
-            item.order = len(self.ordered()) if not guide else 1
+            item.guide, item.center = guide, center
+            item.order = len(self.ordered()) if not (guide or center) else 1
             if roles is not None and any(section.face < 0 for section in self.sections):
                 self.edge_span = "EDGE"   # a network runs between the picked edges themselves, as on opening
         self.check(context)
@@ -534,14 +591,25 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
         return bpy.data.objects.get(getattr(data, "source", "") or "")
 
     def ordered(self):
-        return sorted((item for item in self.sections if not item.guide), key=lambda item: item.order)
+        return sorted((item for item in self.sections if not (item.guide or item.center)), key=lambda item: item.order)
+
+    def guide_items(self):
+        return [item for item in self.sections if item.guide and not item.center]
 
     def build_spec(self, context, target):
         guides = []
         edge_sets = []
+        center = False
         if self.sections:
             sections = [(bpy.data.objects.get(item.source), item.face) for item in self.ordered()]
-            guides = [(bpy.data.objects.get(item.source), 0) for item in self.sections if item.guide]
+            guides = [(bpy.data.objects.get(item.source), 0) for item in self.guide_items()]
+            lines = [(bpy.data.objects.get(item.source), 0) for item in self.sections if item.center]
+            if len(lines) > 1:
+                raise ValueError("A Loft has one center line. Turn Center off on the other curves.")
+            if lines and guides:
+                raise ValueError("Use either a center line or guide curves in one Loft.")
+            center = bool(lines)
+            guides += lines
             edge_sets = [[int(value) for value in item.edges.split(",") if value] for item in self.ordered()]
         elif target is not None:
             saved = settings(target)
@@ -549,14 +617,19 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
             edge_sets = [list(value) for value in saved.get("edge_sets", ())]
             if count := saved.get("guide_count", 0):
                 sections, guides = sections[:-count], sections[-count:]
+            center = saved.get("center_line", False)
         else:
             sections = ordered_sections(context)
+            if (roles := center_role(context, sections)) is not None:
+                sections, guides, center = roles[0], [roles[1]], True
             edge_sets = [list(picked_edges(context, obj, face)) for obj, face in sections]
         if len(sections) < 2:
             raise ValueError(LOFT_SELECTION)
         modes = ["G1", "G1"] if self.tangent else [self.start_continuity, self.end_continuity]
         if not self.tangent:
             modes = [mode if face < 0 else "G0" for mode, (_, face) in zip(modes, (sections[0], sections[-1]))]
+        if center:
+            modes = ["G0", "G0"]   # the sides leave the sections along the line
         all_inputs = [*sections, *guides]
         sources = tuple(obj for obj, _ in all_inputs)
         config = {"kind": "LOFT", "faces": [face for _, face in all_inputs], "guide_count": len(guides),
@@ -564,6 +637,8 @@ class CADWORKBENCH_OT_loft(bpy.types.Operator):
                   "tension": [round(self.start_tension, 4), round(self.end_tension, 4)],
                   "seam_smoothing": round(self.seam_smoothing, 4),
                   "edge_chain": self.edge_span == "SIDE"}
+        if center:
+            config["center_line"] = True
         edge_sets = (edge_sets + [[]] * len(all_inputs))[:len(all_inputs)]
         if any(len(edges) > 1 for edges in edge_sets):
             config["edge_sets"] = edge_sets

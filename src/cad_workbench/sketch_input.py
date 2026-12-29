@@ -2,15 +2,17 @@
 """Typed lengths/angles and direction hints while drawing sketch curves.
 
 Values are in sketch-plane millimetres (the drawing tool's local coordinates); angles are degrees from the
-sketch's X axis, counter-clockwise.
+sketch's X axis, counter-clockwise. "Corner" is an angle between two segments (180 is straight on), or between the
+first segment and the X axis where there is no sketch plane to turn in.
 """
 
 import ast
 from dataclasses import dataclass
-from math import atan2, cos, degrees, isfinite, radians, sin, sqrt
+from math import asin, atan2, cos, degrees, isfinite, pi, radians, sin, sqrt
 import operator
 
 from mathutils import Vector
+import numpy as np
 
 
 TYPE_CHARACTERS = {
@@ -30,7 +32,8 @@ OPERATORS = {
 ANGLE_STEP = 15.0          # degrees, while Shift is held
 HINT_PIXELS = 8            # how close the cursor must pass a hint line
 HINT_MIN_PIXELS = 18       # no hints right next to the last point
-UNITS = {"Angle": "°"}
+UNITS = {"Angle": "°", "Corner": "°"}
+LABELS = {"Corner": "Angle"}
 
 
 def evaluate(text):
@@ -76,9 +79,10 @@ class Field:
 class TypedInput:
     """The value fields of one drawing step: type a number, Tab locks it and moves on."""
 
-    def __init__(self):
+    def __init__(self, *, numpad=False):
         self.fields = []
         self.active = 0
+        self.numpad = numpad   # the numpad starts a value too: the tool does not leave it to the view
 
     def configure(self, names):
         if [item.name for item in self.fields] != list(names):
@@ -106,7 +110,7 @@ class TypedInput:
             return "." if event.unicode == "," else event.unicode
         if event.type in NUMPAD_CHARACTERS:
             # The numpad also turns and aligns the view: it types only once a value is being typed.
-            return NUMPAD_CHARACTERS[event.type] if self.typing else None
+            return NUMPAD_CHARACTERS[event.type] if self.typing or self.numpad else None
         if not event.shift:
             return TYPE_CHARACTERS.get(event.type)
         return None
@@ -139,13 +143,13 @@ class TypedInput:
         """Overlay rows: (name, text, state), state is 'typing', 'active', 'locked' or 'live'."""
         rows = []
         for index, item in enumerate(self.fields):
-            unit = UNITS.get(item.name, "")
+            unit, name = UNITS.get(item.name, ""), LABELS.get(item.name, item.name)
             if index == self.active and item.text:
-                rows.append((item.name, f"{item.text}|", "typing"))
+                rows.append((name, f"{item.text}|", "typing"))
             elif item.locked is not None:
-                rows.append((item.name, format_value(item.locked, unit), "locked"))
+                rows.append((name, format_value(item.locked, unit), "locked"))
             elif (value := live.get(item.name)) is not None:
-                rows.append((item.name, format_value(value, unit), "active" if index == self.active else "live"))
+                rows.append((name, format_value(value, unit), "active" if index == self.active else "live"))
         return rows
 
 
@@ -155,19 +159,84 @@ def angle_direction(angle):
     return Vector((cos(radians(angle)), sin(radians(angle)), 0.0))
 
 
-def line_point(base, point, length=None, angle=None):
-    """End of a segment from base: the typed length along the cursor direction, or along the typed angle."""
-    base, point = Vector(base), Vector(point)
-    offset = point - base
-    if angle is not None:
-        direction = angle_direction(angle)
+def side_directions(center, reference, point):
+    """The unit direction from center to reference, and the one across it on the side `point` lies on."""
+    center = np.array(center, dtype=np.float64)
+    along, offset = np.array(reference, dtype=np.float64) - center, np.array(point, dtype=np.float64) - center
+    along /= np.linalg.norm(along)
+    across = offset - along * offset.dot(along)
+    if np.linalg.norm(across) <= 1e-6 * max(1.0, np.linalg.norm(offset)):
+        # The point is on the line itself: turn in the sketch plane, or towards X from its normal.
+        across = np.array((-along[1], along[0], 0.0))
+        if np.linalg.norm(across) < 1e-6:
+            across = np.array((1.0, 0.0, 0.0))
+    across -= along * across.dot(along)   # exactly square, or a typed length would come out a little off
+    return along, across / np.linalg.norm(across)
+
+
+def corner_angle(before, corner, after):
+    """The angle (0 to 180 degrees) between the segments that meet at `corner`, or None for a segment of no length."""
+    corner = np.array(corner, dtype=np.float64)
+    a, b = np.array(before) - corner, np.array(after) - corner
+    if np.linalg.norm(a) < 1e-9 or np.linalg.norm(b) < 1e-9:
+        return None
+    return degrees(atan2(np.linalg.norm(np.cross(a, b)), a.dot(b)))
+
+
+def line_point(base, point, length=None, angle=None, corner=None, previous=None):
+    """End of a segment from base: the typed length along the cursor direction, or along the typed angle. `corner`
+    is a typed angle to the segment that comes to base from `previous`, on the cursor's side of that segment."""
+    # In doubles: a mathutils Vector would round a typed length to float32.
+    base, offset = np.array(base, dtype=np.float64), np.array(point, dtype=np.float64) - np.array(base, dtype=np.float64)
+    reach = np.linalg.norm(offset)
+    if corner is not None and previous is not None:
+        along, across = side_directions(base, previous, point)
+        direction = along * cos(radians(corner)) + across * sin(radians(corner))
+        if length is None:
+            length = reach
+    elif angle is not None:
+        direction = np.array((cos(radians(angle)), sin(radians(angle)), 0.0))
         if length is None:
             length = offset.dot(direction)
     elif length is None:
         return list(point)
     else:
-        direction = offset.normalized() if offset.length > 1e-9 else Vector((1.0, 0.0, 0.0))
-    return list(base + direction * length)
+        direction = offset / reach if reach > 1e-9 else np.array((1.0, 0.0, 0.0))
+    return (base + direction * length).tolist()
+
+
+def corner_point(before, after, point, corner, length=None):
+    """The point between two fixed neighbours whose two segments meet at the typed angle: on the line from `before`
+    to the cursor, or at the typed length from `before`. It stays on the cursor's side of the neighbours."""
+    before = np.array(before, dtype=np.float64)
+    offset, distance = np.array(point) - before, float(np.linalg.norm(np.array(after) - before))
+    if distance < 1e-9:
+        return list(point)
+    along, across = side_directions(before, after, point)
+    corner = abs((corner + 180.0) % 360.0 - 180.0)
+    if min(corner, 180.0 - corner) < 1e-6:
+        # Straight on, or folded back: the point is on the line through both neighbours.
+        return (before + along * (length if length is not None else offset.dot(along))).tolist()
+    corner = radians(corner)
+    current = atan2(offset.dot(across), offset.dot(along))
+    if length is None:
+        # The rest of the triangle's half turn is shared by the angles at the two neighbours.
+        turn = current if 1e-6 < current < pi - corner - 1e-6 else (pi - corner) / 2
+        length = distance * sin(pi - corner - turn) / sin(corner)
+    else:
+        far = asin(min(1.0, abs(length) * sin(corner) / distance))
+        turns = [turn for angle in (far, pi - far) if (turn := pi - corner - angle) > 1e-6]
+        turn = min(turns, key=lambda value: abs(value - current)) if turns else 0.0
+    return (before + (along * cos(turn) + across * sin(turn)) * length).tolist()
+
+
+@dataclass
+class Measure:
+    """What the shown length and angle belong to, for drawing them on the line: the measured segment, and the corner
+    as (center, point on the first leg, point on the second leg), or None for a curve."""
+    start: Vector
+    end: Vector
+    corner: tuple | None
 
 
 def rectangle_corner(first, point, width=None, height=None):
@@ -254,6 +323,16 @@ def snap_angle(base, point, step=ANGLE_STEP):
     direction = angle_direction(angle)
     label = f"{(angle + 180) % 360 - 180:g}°".replace("-180°", "180°")
     return Hint(list(base + direction * offset.dot(direction)), label, "ANGLE", direction)
+
+
+def snap_corner(previous, base, point, step=ANGLE_STEP):
+    """Like snap_angle, for the angle to the segment from `previous`."""
+    angle = corner_angle(previous, base, point)
+    if angle is None:
+        return None
+    angle = round(angle / step) * step
+    snapped = Vector(line_point(base, point, corner=angle, previous=previous))
+    return Hint(list(snapped), f"{angle:g}°", "ANGLE", (snapped - Vector(base)).normalized())
 
 
 def hint_directions(previous=(), start_direction=None):

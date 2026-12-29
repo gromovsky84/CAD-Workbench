@@ -15,7 +15,7 @@ from bpy_extras.view3d_utils import (
 )
 import gpu
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
+from mathutils import Color, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import closest_point_on_tri
 import numpy as np
@@ -36,6 +36,8 @@ BODY_COLOR = (0.57, 0.65, 0.73)   # unselected CAD bodies (Studio and Flat light
 BODY_TINT = (0.81, 0.69, 0.53, 1.0)
 SURFACE_CURVE_COLOR = (0.10, 0.30, 0.85, 1.0)   # curves a Loft or Patch is built from (dark blue)
 BODY_OUTLINE = (1.0, 0.56, 0.20, 1.0)
+SELECTED_FACE = (0.15, 0.59, 0.97)   # display colour, the same under Studio, Flat and every MatCap
+SELECTED_FACE_OUTLINE = (0.3, 0.72, 1.0, 1.0)
 SELECTED_EDGE = (1.0, 0.58, 0.15, 1.0)   # selected edges and selected curves alike
 WIRE_COLOR = (0.70, 0.79, 0.89, 0.86)
 CURVE_COLOR = (0.16, 0.44, 1.0, 1.0)   # sketch curves: blue, apart from the dark body edges (as in Plasticity)
@@ -87,6 +89,7 @@ void main()
   viewPosition = view.xyz;
   viewNormal = mat3(normalMatrix) * nor;
   vertexColor = color;
+  pickedFace = picked;
   gl_Position = projection * view;
 }
 """
@@ -116,9 +119,180 @@ void main()
   if (specular != 0) {
     light += texture(matcapSpecular, at).rgb;
   }
-  fragColor = vec4(light, vertexColor.a);
+  if (pickedFace > 0.5) {
+    /* A selected face keeps its own blue: multiplied by the MatCap it went black on a dark one and brown or
+       green on a coloured one. The MatCap only shades it, within limits, so its shape still reads. */
+    vec3 full = texture(matcap, at).rgb;
+    if (specular != 0) {
+      full += texture(matcapSpecular, at).rgb;
+    }
+    float level = max(dot(full, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    light = vertexColor.rgb * (0.55 + 0.6 * level / (level + 0.25));
+  }
+  fragColor = gather > 0.0 ? gathered(light, vertexColor.a, viewPosition.z, gather) : vec4(light, vertexColor.a);
 }
 """
+
+# Transparent bodies are drawn in two passes (draw_blended). Blending is not commutative: drawn once, the layers of
+# a body mix in the order of its triangles, and a wall seen through itself breaks into patches. The first pass adds
+# up the colours of all layers of a pixel, near ones weighing more; the second blends every layer with that one
+# mean colour, so their order cannot show, while the viewport's own depth still hides what is behind other objects.
+GATHERED = """
+vec4 gathered(vec3 color, float alpha, float depth, float reach)
+{
+  return vec4(color, 1.0) * alpha * exp(clamp(depth / reach + 1.0, -2.0, 2.0));
+}
+"""
+
+GATHER_VERTEX = """
+void main()
+{
+  vec4 view = modelView * vec4(pos, 1.0);
+  viewDepth = view.z;
+  vertexColor = color;
+  gl_Position = projection * view;
+}
+"""
+
+GATHER_FRAGMENT = GATHERED + """
+void main()
+{
+  fragColor = gathered(vertexColor.rgb, vertexColor.a, viewDepth, gather);
+}
+"""
+
+BLEND_FRAGMENT = """
+void main()
+{
+  vec2 at = (gl_FragCoord.xy - origin) / extent;
+  ivec2 size = textureSize(layers, 0);
+  vec4 sum = texelFetch(layers, clamp(ivec2(at * vec2(size)), ivec2(0), size - 1), 0);
+  vec3 mean = sum.rgb / max(sum.a, 1e-6);
+  /* Blender's own colour shaders, which Studio and Flat used, turn their colours linear for an sRGB target. */
+  if (srgbTarget && displayColors != 0) {
+    mean = mix(pow((mean + 0.055) / 1.055, vec3(2.4)), mean / 12.92, lessThan(mean, vec3(0.04045)));
+  }
+  fragColor = vec4(mean, layerAlpha);
+}
+"""
+
+_transparent_targets = {}
+_gather_shader = None
+_blend_shaders = {}
+
+
+def gather_shader():
+    """Studio and Flat colours for the first pass of draw_blended."""
+    global _gather_shader
+    if _gather_shader is None:
+        interface = gpu.types.GPUStageInterfaceInfo("cad_gather_interface")
+        interface.smooth("VEC4", "vertexColor")
+        interface.smooth("FLOAT", "viewDepth")
+        info = gpu.types.GPUShaderCreateInfo()
+        info.push_constant("MAT4", "modelView")
+        info.push_constant("MAT4", "projection")
+        info.push_constant("FLOAT", "gather")
+        info.vertex_in(0, "VEC3", "pos")
+        info.vertex_in(1, "VEC4", "color")
+        info.vertex_out(interface)
+        info.fragment_out(0, "VEC4", "fragColor")
+        info.vertex_source(GATHER_VERTEX)
+        info.fragment_source(GATHER_FRAGMENT)
+        _gather_shader = gpu.shader.create_from_info(info)
+    return _gather_shader
+
+
+def blend_shader(colored):
+    """Second pass of draw_blended; the opacity comes from the batch's colours or, without them, a uniform."""
+    if colored not in _blend_shaders:
+        interface = gpu.types.GPUStageInterfaceInfo(f"cad_blend_interface_{int(colored)}")
+        interface.smooth("FLOAT", "layerAlpha")
+        info = gpu.types.GPUShaderCreateInfo()
+        info.push_constant("MAT4", "modelView")
+        info.push_constant("MAT4", "projection")
+        info.push_constant("VEC2", "origin")
+        info.push_constant("VEC2", "extent")
+        info.push_constant("INT", "displayColors")
+        info.push_constant("BOOL", "srgbTarget")   # Blender sets it itself when the shader is bound
+        info.sampler(0, "FLOAT_2D", "layers")
+        info.vertex_in(0, "VEC3", "pos")
+        if colored:
+            info.vertex_in(1, "VEC4", "color")
+        else:
+            info.push_constant("FLOAT", "alpha")
+        info.vertex_out(interface)
+        info.fragment_out(0, "VEC4", "fragColor")
+        info.vertex_source("void main()\n{\n  layerAlpha = %s;\n  gl_Position = projection * (modelView * vec4(pos, 1.0));"
+                           "\n}\n" % ("color.a" if colored else "alpha"))
+        info.fragment_source(BLEND_FRAGMENT)
+        _blend_shaders[colored] = gpu.shader.create_from_info(info)
+    return _blend_shaders[colored]
+
+
+def draw_blended(region, view_distance, layers):
+    """Draw see-through surfaces so that the order of bodies and triangles does not show. `layers`: (matrix, draw)
+    pairs; draw(gather) adds the surface's colours up and returns what Geometry.draw_surfaces returns."""
+    depth_test = gpu.state.depth_test_get()
+    target, colors = screen_target(_transparent_targets, region, "layers", "RGBA32F", depth=False)
+    view = gpu.matrix.get_model_view_matrix()
+    projection = gpu.matrix.get_projection_matrix()
+    drawn = []
+    with target.bind():
+        gpu.state.active_framebuffer_get().clear(color=(0.0, 0.0, 0.0, 0.0))
+        gpu.state.depth_test_set("NONE")
+        gpu.state.depth_mask_set(False)
+        gpu.state.blend_set("ADDITIVE_PREMULT")
+        with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+            gpu.matrix.load_matrix(view)
+            gpu.matrix.load_projection_matrix(projection)
+            for matrix, draw in layers:
+                with gpu.matrix.push_pop():
+                    gpu.matrix.multiply_matrix(matrix)
+                    if (surface := draw(max(view_distance, 1e-6))) is not None:
+                        drawn.append((matrix, *surface))
+    gpu.state.depth_test_set(depth_test)
+    gpu.state.blend_set("ALPHA")
+    x, y, width, height = gpu.state.viewport_get()
+    for matrix, batch, alpha, display_colors in drawn:
+        shader = blend_shader(alpha is None)
+        shader.bind()
+        shader.uniform_float("modelView", view @ matrix)
+        shader.uniform_float("projection", projection)
+        shader.uniform_float("origin", (x, y))
+        shader.uniform_float("extent", (width, height))
+        shader.uniform_int("displayColors", int(display_colors))
+        shader.uniform_sampler("layers", colors)
+        if alpha is not None:
+            shader.uniform_float("alpha", alpha)
+        batch.draw(shader)
+
+
+GHOST_BASE = (0.42, 0.72, 0.22, 0.30)     # Union and Intersection: the first body (green) ...
+GHOST_TOOL = (0.16, 0.34, 1.0, 0.30)      # ... and the others (blue)
+GHOST_REMOVED = (0.95, 0.20, 0.16, 0.30)  # Cut: the cutters
+
+
+def draw_ghosts(region, view_distance, ghosts, scale, *, wireframe=False, show_edges=True):
+    """The bodies of a Boolean over its preview, see-through, each group in one colour. `ghosts`: (color, [(matrix,
+    geometry)]) groups. Each group is blended by itself: draw_blended gives a pixel the mean colour of all its layers,
+    hidden ones included, and the colours would run into each other. Call it with the edges' projection, pulled
+    towards the viewer: the bodies' faces lie exactly on the result's, and would flicker."""
+    for color, bodies in ghosts:
+        line = (*color[:3], 0.8) if wireframe else (*(0.45 * value for value in color[:3]), 0.75)
+        if not wireframe:
+            draw_blended(region, view_distance, [
+                (matrix, lambda gather, matrix=matrix, model=model: model.draw_surfaces(
+                    model.vertices, color, (), False, matrix=matrix, gather=gather))
+                for matrix, model in bodies if model.triangles])
+        if show_edges:
+            for matrix, model in bodies:
+                with gpu.matrix.push_pop():
+                    gpu.matrix.multiply_matrix(matrix)
+                    model.prepare_edge_batches()
+                    for key in ("edges", "transitions", "junctions"):
+                        if model.batches.get(key) is not None:
+                            model.draw_lines(key, None, line, 1.2 * scale)
+
 
 _matcap_shader = None
 _matcaps = {}          # MatCap file path -> (diffuse GPUTexture, specular GPUTexture or None)
@@ -133,6 +307,7 @@ def matcap_shader():
         interface.smooth("VEC3", "viewPosition")
         interface.smooth("VEC3", "viewNormal")
         interface.smooth("VEC4", "vertexColor")
+        interface.smooth("FLOAT", "pickedFace")
         info = gpu.types.GPUShaderCreateInfo()
         info.push_constant("MAT4", "modelView")
         info.push_constant("MAT4", "projection")
@@ -140,15 +315,17 @@ def matcap_shader():
         info.push_constant("INT", "perspective")
         info.push_constant("INT", "flip")
         info.push_constant("INT", "specular")
+        info.push_constant("FLOAT", "gather")
         info.sampler(0, "FLOAT_2D", "matcap")
         info.sampler(1, "FLOAT_2D", "matcapSpecular")
         info.vertex_in(0, "VEC3", "pos")
         info.vertex_in(1, "VEC3", "nor")
         info.vertex_in(2, "VEC4", "color")
+        info.vertex_in(3, "FLOAT", "picked")
         info.vertex_out(interface)
         info.fragment_out(0, "VEC4", "fragColor")
         info.vertex_source(MATCAP_VERTEX)
-        info.fragment_source(MATCAP_FRAGMENT)
+        info.fragment_source(GATHERED + MATCAP_FRAGMENT)
         _matcap_shader = gpu.shader.create_from_info(info)
     return _matcap_shader
 
@@ -687,6 +864,7 @@ def screen_quad(shader):
 
 def free_outline_targets():
     _cavity_targets.clear()
+    _transparent_targets.clear()
     _outline_targets.clear()
 
 
@@ -1019,7 +1197,8 @@ class Geometry:
     def whole_selected(selection, selected):
         return selected and not selection.index and selection.mode in {"AUTO", "BODY"}
 
-    def draw_fill(self, selection, selected, temporary, *, transparent=False, extrusion=False, matrix=None):
+    def draw_fill(self, selection, selected, temporary, *, transparent=False, extrusion=False, matrix=None,
+                  gather=0.0):
         if self.triangles:
             vertices = self.vertices if temporary is None else temporary
             color = BODY_TINT if self.whole_selected(selection, selected) else (*BODY_COLOR, 1.0)
@@ -1028,7 +1207,9 @@ class Geometry:
             if transparent:
                 color = (*color[:3], 0.28)
             faces = selection.faces if selection.mode == "FACE" else ()
-            self.draw_surfaces(vertices, color, faces, temporary is not None, analysis=True, matrix=matrix)
+            return self.draw_surfaces(vertices, color, faces, temporary is not None, analysis=True, matrix=matrix,
+                                      gather=gather)
+        return None
 
     def normal_batch(self, shader, vertices=None):
         if vertices is not None:
@@ -1065,14 +1246,15 @@ class Geometry:
                     if key not in self.batches else None)
             if line or key in self.batches:
                 self.draw_lines(key, line, SELECTED_EDGE, 3 * scale)
-        if wireframe and selection.mode == "FACE" and selection.faces:
+        if selection.mode == "FACE" and selection.faces:
+            # In every mode: on a MatCap as blue as the selection, or under Zebra, the outline tells the face.
             key = "edge", ("face", selection.faces)
             boundary = {edge for face in selection.faces if 0 < face <= len(self.face_edges)
                         for edge in self.face_edges[face - 1]}
             line = ([point for index in boundary if index not in self.seam_edges for point in self.line_vertices(index)]
                     if key not in self.batches else None)
             if line or key in self.batches:
-                self.draw_lines(key, line, (0.3, 0.72, 1, 1), 2.7 * scale)
+                self.draw_lines(key, line, SELECTED_FACE_OUTLINE, 2.7 * scale)
         if selection.mode == "POINT" and self.points and (selected or not self.triangles):
             self.draw_points(("points", selected), self.shown_points(selected), (0.96, 0.83, 0.46, 1) if selected else (0.93, 0.96, 1, 1), 6)
             indices = getattr(selection, "points", ()) or (selection.index,)
@@ -1173,7 +1355,7 @@ class Geometry:
             normals[slot] = normal.normalized()
         return positions, faces, normals, triangles, sources
 
-    def draw_analysis(self, vertices, color, moving):
+    def draw_analysis(self, vertices, color, moving, gather=0.0):
         """Diagnostics > Surface Analysis (zebra, curvature, draft) in place of the normal shading."""
         from . import diagnostics
 
@@ -1191,16 +1373,18 @@ class Geometry:
                 self.batches["analysis"] = (diagnostics.build_batch(positions, normals, triangles, values),
                                             diagnostics.auto_scales(values if self.surface_curvatures else ()))
             batch, auto = self.batches["analysis"]
-        diagnostics.draw(batch, auto, color[3])
+        diagnostics.draw(batch, auto, color[3], gather)
+        return batch, color[3], False
 
-    def draw_surfaces(self, vertices, color, selected_faces, moving, *, analysis=False, matrix=None):
-        """`matrix`: the body's placement in the world, which the Studio light needs."""
+    def draw_surfaces(self, vertices, color, selected_faces, moving, *, analysis=False, matrix=None, gather=0.0):
+        """`matrix`: the body's placement in the world, which the Studio light needs. `gather`: the view distance
+        in the first pass of draw_blended, else 0. Returns (batch, opacity or None when the batch's colours hold it,
+        whether the colours are display colours) for its second pass."""
         if analysis:
             from . import diagnostics
 
             if diagnostics.mode() != "NONE":
-                self.draw_analysis(vertices, color, moving)
-                return
+                return self.draw_analysis(vertices, color, moving, gather)
         lighting = surface_lighting()
         turn = studio_turn(matrix) if lighting[0] == "STUDIO" else None
         key = "solid", color, selected_faces, lighting[0], lighting[-1], turn
@@ -1218,19 +1402,20 @@ class Geometry:
                         np.array(normals, dtype=np.float32).reshape((-1, 3)),
                         np.array(triangles, dtype=np.int32).reshape((-1, 3)))
                 _, positions, faces, normals, triangles = self.shading_arrays
-            selected_color = (0.15, 0.59, 0.97, min(1, color[3] * 1.7))
-            selected = set(selected_faces)
+            opacity = min(1, color[3] * 1.7)
+            picked = np.isin(np.asarray(faces), list(selected_faces))
             if lighting[0] == "MATCAP":
                 # Blender's MatCap multiplies the base colour; the texture gives the light.
                 base = (*MATCAP_BASE, color[3]) if tuple(color[:3]) == BODY_COLOR else color
-                colors = [selected_color if face in selected else base for face in faces]
+                colors = np.tile(np.array(base, dtype=np.float32), (len(positions), 1))
+                # The MatCap shader works in linear light, the other two in display colours.
+                colors[picked] = (*Color(SELECTED_FACE).from_srgb_to_scene_linear(), opacity)
                 shader = matcap_shader()
-                batch = batch_for_shader(shader, "TRIS", {"pos": positions, "nor": normals, "color": colors},
-                                         indices=triangles)
+                batch = batch_for_shader(shader, "TRIS", {"pos": positions, "nor": normals, "color": colors,
+                                                          "picked": picked.astype(np.float32)}, indices=triangles)
             else:
                 colors = np.tile(np.array(color, dtype=np.float32), (len(positions), 1))
-                if selected:
-                    colors[np.isin(np.asarray(faces), list(selected))] = selected_color
+                colors[picked] = (*SELECTED_FACE, opacity)
                 if turn is not None:
                     colors[:, :3] *= studio_brightness(normals, turn, self.solid_count)[:, None]
                 colors = colors.astype(np.float32, copy=False)
@@ -1262,7 +1447,15 @@ class Geometry:
             shading = getattr(getattr(bpy.context, "space_data", None), "shading", None)
             shader.uniform_int("specular", int(specular is not None and bool(
                 getattr(shading, "show_specular_highlight", True))))
+            shader.uniform_float("gather", gather)
+        elif gather:
+            shader = gather_shader()
+            shader.bind()
+            shader.uniform_float("modelView", gpu.matrix.get_model_view_matrix())
+            shader.uniform_float("projection", gpu.matrix.get_projection_matrix())
+            shader.uniform_float("gather", gather)
         batch.draw(shader)
+        return batch, None, lighting[0] != "MATCAP"
 
     def silhouette_indices(self, eye, perspective, *, face=0):
         if self.silhouette_data is None:
@@ -1348,8 +1541,14 @@ def remember(context, obj, data, stamp=None):
     return _cache[identifier][1]
 
 
+def forget(objects):
+    """Mesh these bodies afresh the next time they are drawn."""
+    for obj in objects:
+        _cache.pop(obj.session_uid, None)
+
+
 def preview_request(obj):
-    from . import bridge_surface, chamfers, direct_features, face_tools, offset_tools, surfaces
+    from . import bridge_surface, chamfers, direct_features, face_tools, offset_tools, subd_body, surfaces
 
     surface_kind = surfaces.settings(obj)["kind"] if surfaces.SURFACE_FEATURE in obj else ""
     pipe = offset_tools.is_feature(obj, "PIPE")
@@ -1363,7 +1562,7 @@ def preview_request(obj):
 
     request = {"action": "PREVIEW", "brep": obj[BREP_KEY],
                "loft": face_tools.SPLIT_KEY in obj or surface_kind in {"LOFT", "SEW"} or bridge_surface.KEY in obj
-               or (pipe and not pipe_extent),
+               or subd_body.KEY in obj or (pipe and not pipe_extent),
                "pipe": pipe, "pipe_extent": pipe_extent,
                "adaptive": adaptive}
     if PREVIEW_HINTS_KEY in obj:   # a body whose history was accepted meshes as the step that made it
@@ -1442,6 +1641,47 @@ def prefetch(context, objects):
             remember(context, obj, result, obj[BREP_KEY])
 
 
+class _Triangles(np.ndarray):
+    """An array that is true when it is not empty, as the lists of Geometry are."""
+
+    def __bool__(self):
+        return self.size > 0
+
+
+class DrawnSurface(Geometry):
+    """A mesh given as arrays, for a surface that changes on every redraw. It can be drawn, not picked."""
+
+    def __init__(self, positions, normals, triangles, lines, solid):
+        super().__init__({"edges": (), "points": ()}, 1.0)
+        self.vertices = positions.astype(np.float32)
+        self.triangles = triangles.astype(np.int32).view(_Triangles)
+        self.faces = np.zeros(len(positions), np.int32)
+        self.surface_shading = (self.vertices, self.faces, normals.astype(np.float32), self.triangles,
+                                np.arange(len(positions)))
+        self.shading_arrays = (self.surface_shading, *self.surface_shading[:1], self.faces, self.surface_shading[2],
+                               self.triangles)
+        self.lines = lines.astype(np.float32)
+        self.solid_count = int(solid)
+
+    def prepare_edge_batches(self):
+        if "edges" not in self.batches:
+            if len(self.lines):
+                self.prepare_lines("edges", self.lines)
+            else:
+                self.batches["edges"] = None
+
+    def welded(self, reflection, reach):
+        return None
+
+    def mirrored(self):
+        twin = copy.copy(self)
+        twin.triangles = self.triangles[:, (0, 2, 1)]
+        twin.surface_shading = (*self.surface_shading[:3], twin.triangles, self.surface_shading[4])
+        twin.shading_arrays = (twin.surface_shading, *self.shading_arrays[1:4], twin.triangles)
+        twin.batches, twin.silhouette_data, twin.silhouette_view = {}, None, None
+        return twin
+
+
 def deform(obj, vertices=None):
     if vertices is None:
         _temporary.pop(obj.session_uid, None)
@@ -1458,6 +1698,10 @@ def feature_preview(obj, geometry=None):
         _feature_previews.pop(obj.session_uid, None)
     else:
         _feature_previews[obj.session_uid] = geometry
+
+
+def drop_feature_preview(uid):
+    _feature_previews.pop(uid, None)
 
 
 def get_feature_preview(obj):

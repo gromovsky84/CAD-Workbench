@@ -14,8 +14,8 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from . import ADDON_ID, BOOLEANS, PRIMITIVES, PRIMITIVE_ICONS, WORKSPACE_KEY, hide_old_markers, release_engine, warm_engine
-from . import arrays, bridge, bridge_surface, cad_interaction, curve_cut, curves, direct_features, face_tools, mirror_curves, sketch_editor, surface_edit, surfaces
-from . import offset_tools, snap_state
+from . import arrays, bridge, bridge_surface, cad_interaction, curve_cut, curves, direct_features, face_tools, mirror_curves, sketch_editor, subd_body, surface_edit, surfaces
+from . import measure, offset_tools, snap_state
 
 
 _subscriptions = object()
@@ -25,6 +25,7 @@ _dock_keymap = None
 _context_keymap = None
 _box_keymap = None
 _hovered = {}
+_hot_buttons = {}   # region pointer -> the corner button under the mouse
 _active_tools = {}
 _open_menus = {}
 _context_pies = {}
@@ -215,7 +216,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
                                       properties={"kind": "FILLET", "edit_selected": True})
         planar = face_tools.selected_face(context, multiple=True)
         commands.extend((
-            MenuCommand("Chamfer Edge", "cad_workbench.chamfer", "SHARPCURVE", enabled=current == "FILLET"),
+            MenuCommand("Chamfer Edge", "cad_workbench.direct_feature", "SHARPCURVE", {"kind": "CHAMFER"},
+                        current == "FILLET"),
             MenuCommand("Move Edges / Vertices (G)", "cad_workbench.move_topology", "EDGESEL",
                         enabled=bpy.ops.cad_workbench.move_topology.poll()),
             MenuCommand("Move Cutout (G)", "cad_workbench.move_cutout", "FACESEL",
@@ -257,6 +259,8 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
             MenuCommand("Pipe", "cad_workbench.pipe", "MOD_SKIN", enabled=bpy.ops.cad_workbench.pipe.poll()),
             MenuCommand("Bridge Surface", "cad_workbench.bridge_surface", "SMOOTHCURVE",
                         enabled=bridge_surface.available(context)),
+            MenuCommand("Subdivision to CAD", "cad_workbench.subdivision_body", "MOD_SUBSURF",
+                        enabled=subd_body.available(context)),
         ]
 
     @staticmethod
@@ -292,15 +296,15 @@ class CADWORKBENCH_MT_modify(bpy.types.Menu):
         topology = CADWORKBENCH_MT_modify.topology_commands(context)
         surface = CADWORKBENCH_MT_modify.surface_commands(context)
         body = CADWORKBENCH_MT_modify.body_commands(context)
-        # topology: Fillet, Push, Chamfer, Move, Extrude, Split Face, Loop Split, Cut / Split Body, Remove Face,
-        # Shell, Edges to Curves, Edit Surface, Remove Cut. surface: Loft, Revolve, Patch, Sew, Offset Curve, Thicken, Pipe,
-        # Bridge Surface.
+        # topology: Fillet, Push, Chamfer, Move Edges, Move Cutout, Extrude, Split Face, Loop Split, Cut / Split Body,
+        # Remove Face, Shell, Edges to Curves, Edit Surface, Remove Cut. surface: Loft, Revolve, Patch, Sew, Offset Curve, Thicken, Pipe,
+        # Bridge Surface, Subdivision to CAD.
         # body: Mirror, Align, Union, Cut, Intersection, separator, four arrays, Center Origin, Separate.
         return [
-            [menu_heading("Edges & Faces"), *topology[:7], topology[8], topology[12],
-             menu_heading("Solid"), topology[9], topology[7]],
-            [menu_heading("Surfaces"), *surface[:4], surface[7], topology[11], surface[5], surface[6],
-             menu_heading("Curves"), surface[4], topology[10]],
+            [menu_heading("Edges & Faces"), *topology[:8], topology[9], topology[13],
+             menu_heading("Solid"), topology[10], topology[8]],
+            [menu_heading("Surfaces"), *surface[:4], surface[7], surface[8], topology[12], surface[5], surface[6],
+             menu_heading("Curves"), surface[4], topology[11]],
             [menu_heading("Transform"), *body[:2], body[10], menu_heading("Boolean"), *body[2:5],
              menu_heading("Array"), *body[6:10], body[11]],
         ]
@@ -484,6 +488,8 @@ class CADWORKBENCH_MT_sketch_actions(bpy.types.Menu):
                 commands.insert(1, MenuCommand("Scale Curve Points (S)", "cad_workbench.scale_curve_points", "FULLSCREEN_ENTER"))
         elif bpy.ops.cad_workbench.move_body.poll():
             commands.insert(0, MenuCommand("Move Curve (G)", "cad_workbench.move_body", "EMPTY_ARROWS"))
+        if (numbers := numbers_command()).enabled:
+            commands.insert(1, numbers)
         return [*commands, None, *CADWORKBENCH_MT_display.commands(context)]
 
     def draw(self, context):
@@ -496,6 +502,8 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
     @staticmethod
     def commands(context):
         obj = context.active_object
+        if subd_body.available(context):
+            return [MenuCommand("Subdivision to CAD", "cad_workbench.subdivision_body", "MOD_SUBSURF")]
         if curves.is_profile(obj) or (obj and curves.REGION_KEY in obj):
             commands = [command for command in CADWORKBENCH_MT_curves.commands(context)
                         if command and not command.heading and command.operator != "cad_workbench.curve"]
@@ -504,6 +512,8 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
                                                {"kind": "CIRCLE", "target": obj.name}))
             commands.extend(command for command in CADWORKBENCH_MT_modify.surface_commands(context)
                             if command.enabled and command.operator != "cad_workbench.offset_curve")
+            if (numbers := numbers_command()).enabled:
+                commands.insert(0, numbers)
             return commands
         elif obj is not None and obj.select_get() and cad_interaction.is_body(obj):
             commands = [command for command in CADWORKBENCH_MT_modify.topology_commands(context) if command.enabled]
@@ -525,14 +535,21 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
                                 if command and command.operator == "cad_workbench.boolean")
             if bpy.ops.cad_workbench.move_vertex.poll():
                 commands.append(context_quick_action(context))
+            if subd_body.editable_steps(context):
+                commands.append(MenuCommand("Edit Mesh", "cad_workbench.subdivision_edit", "EDITMODE_HLT"))
             if bpy.ops.cad_workbench.separate_bodies.poll():
                 commands.append(MenuCommand("Separate Bodies", "cad_workbench.separate_bodies", "OUTLINER_OB_EMPTY"))
             commands.extend((MenuCommand("Move CAD (G)", "cad_workbench.move_body", "EMPTY_ARROWS",
                                          enabled=bpy.ops.cad_workbench.move_body.poll()),
+                             MenuCommand("Rotate CAD (R)", "cad_workbench.rotate_body", "CON_ROTLIKE",
+                                         enabled=bpy.ops.cad_workbench.rotate_body.poll()),
+                             MenuCommand("Transform CAD (G, N)", "cad_workbench.move_body", "PREFERENCES",
+                                         {"numbers": True}, bpy.ops.cad_workbench.move_body.poll()),
                              MenuCommand("Duplicate CAD (Shift+D)", "cad_workbench.duplicate_body", "DUPLICATE",
                                          enabled=bpy.ops.cad_workbench.duplicate_body.poll()),
                              MenuCommand("Align by Surface", "cad_workbench.align_by_surface", "FACESEL",
                                          enabled=bpy.ops.cad_workbench.align_by_surface.poll()),
+                             MenuCommand("Measure (Shift+M)", "cad_workbench.measure", "DRIVER_DISTANCE"),
                              MenuCommand("Frame CAD Object", "cad_workbench.frame", "VIEWZOOM"),
                              MenuCommand("Create Mesh Copy", "cad_workbench.mesh_copy", "MESH_DATA")))
             return commands
@@ -540,6 +557,13 @@ class CADWORKBENCH_MT_context_actions(bpy.types.Menu):
 
     def draw(self, context):
         draw_native_menu(self.layout, self.commands(context))
+
+
+def numbers_command():
+    """The panel with exact X / Y / Z for the picked curve points or the selected curves."""
+    points = bpy.ops.cad_workbench.move_curve_point.poll()
+    return MenuCommand("Move by Numbers (G, N)", f"cad_workbench.{'move_curve_point' if points else 'move_body'}",
+                       "PREFERENCES", {"numbers": True}, points or bpy.ops.cad_workbench.move_body.poll())
 
 
 def context_quick_action(context):
@@ -573,7 +597,7 @@ class CADWORKBENCH_MT_context(bpy.types.Menu):
                     (CADWORKBENCH_MT_sketch_actions, "TOOL_SETTINGS")]
         quick = context_quick_action(context)
         obj = context.active_object
-        actions = obj is not None and obj.select_get() and cad_interaction.is_cad(obj)
+        actions = (obj is not None and obj.select_get() and cad_interaction.is_cad(obj)) or subd_body.available(context)
         return [(CADWORKBENCH_MT_primitives, "MESH_CUBE"), (CADWORKBENCH_MT_curves, "CURVE_DATA"),
                 (CADWORKBENCH_MT_select, "RESTRICT_SELECT_OFF"), (CADWORKBENCH_MT_modify, "MODIFIER"),
                 (CADWORKBENCH_MT_display, "SHADING_SOLID"), (quick if quick.enabled else None, quick.icon),
@@ -855,6 +879,11 @@ DOCK_ICONS = {
         ((3, 1), (13, 1), (13, 11), (9, 15), (3, 15), (3, 1)),
         ((9, 15), (9, 11), (13, 11)), ((6, 5), (10, 5)), ((6, 8), (10, 8)),
     ),
+    # Measure: a dimension line between its two extension lines.
+    measure.CADWORKBENCH_OT_measure: (
+        ((1, 2), (1, 14)), ((15, 2), (15, 14)), ((1, 9), (15, 9)),
+        ((4, 11.5), (1, 9), (4, 6.5)), ((12, 11.5), (15, 9), (12, 6.5)),
+    ),
 }
 
 def arc_path(x, y, rx, ry, start=0, end=2 * pi):
@@ -922,8 +951,11 @@ COMMAND_GLYPHS = {
                            ((3, 9), (8, 7), (13, 9))),
     "AUTOMERGE_ON": (((1, 4), (6, 4), (6, 12), (1, 12), (1, 4)),
                     ((15, 4), (10, 4), (10, 12), (15, 12), (15, 4)), ((6, 8), (10, 8))),
+    "MOD_SUBSURF": (((1, 1), (15, 1), (15, 15), (1, 15), (1, 1)), arc_path(8, 8, 5.5, 5.5)),
+    "EDITMODE_HLT": (((2, 3), (14, 3), (8, 14), (2, 3)), ((8, 14), (8, 3))),
     "TRASH": (((2, 12), (14, 12)), ((4, 12), (5, 2), (11, 2), (12, 12)), ((6, 12), (6, 15), (10, 15), (10, 12))),
     "MOD_MIRROR": mirror_wings(),
+    "DRIVER_DISTANCE": DOCK_ICONS[measure.CADWORKBENCH_OT_measure],
     "MESH_CUBE": DOCK_ICONS[CADWORKBENCH_MT_primitives],
     "MESH_CYLINDER": (arc_path(8, 12, 6, 3), arc_path(8, 4, 6, 3, pi, 2 * pi),
                       ((2, 12), (2, 4)), ((14, 12), (14, 4))),
@@ -1057,6 +1089,7 @@ def dock_buttons(context):
     if sketch_editor.session(context) is None:
         menus.insert(0, CADWORKBENCH_MT_primitives)
         menus.extend((CADWORKBENCH_MT_modify, CADWORKBENCH_MT_select, CADWORKBENCH_MT_step))
+    menus.append(measure.CADWORKBENCH_OT_measure)   # a tool, not a menu: a click starts it
     scale = panel_scale(context)
     height, gap = 28 * scale, 4 * scale
     width = min(106 * scale, (context.region.width - 26 * scale - (len(menus) - 1) * gap) / len(menus))
@@ -1122,26 +1155,124 @@ def inside_box(location, box):
     return left <= x < left + width and bottom <= y < bottom + height
 
 
-def box_controls(context):
-    from . import primitive_draw
-
+def corner_buttons(context, count, width=142):
+    """Places of the buttons in the lower right corner of the view, from the bottom up."""
     region = context.region
     scale = panel_scale(context)
-    width, height, gap = 142 * scale, 27 * scale, 4 * scale
+    width, height, gap = width * scale, 27 * scale, 4 * scale
     right = region.width
     if context.space_data.show_region_ui:
         sidebar = next((item for item in context.area.regions if item.type == "UI"), None)
         if sidebar is not None and sidebar.width > 1:
             right = min(right, sidebar.x - region.x)
     x = right - width - 15 * scale
-    buttons = dock_buttons(context)
+    buttons = dock_buttons(context) if dock_visible(context) else ()
     bottom = 15 * scale
     if buttons and x < buttons[-1][1] + buttons[-1][3] + 10 * scale:
         bottom = 82 * scale
-    if x < 6 * scale or bottom + 2 * height + gap > region.height:
+    if x < 6 * scale or bottom + count * (height + gap) - gap > region.height:
         return ()
-    return [(key, field, label, (x, bottom + offset * (height + gap), width, height))
-            for offset, (key, field, label) in enumerate(reversed(primitive_draw.BOX_OPTIONS))]
+    return [(x, bottom + offset * (height + gap), width, height) for offset in range(count)]
+
+
+def box_controls(context):
+    from . import primitive_draw
+
+    options = tuple(reversed(primitive_draw.BOX_OPTIONS))
+    return [(*option, bounds) for option, bounds in zip(options, corner_buttons(context, len(options)))]
+
+
+def subdivision_controls(context):
+    """The buttons that stay on screen while a body made from a mesh is picked, or its mesh is edited:
+    (operator, its properties, label, key, icon, place)."""
+    if not cad_view_visible(context) or not context.space_data.show_gizmo:
+        return ()
+    if context.mode == "OBJECT" and (menu_is_open(context) or active_tool_label(context) != "CAD Select"):
+        return ()
+    step = subd_body.live_step(context)
+    if step is None:
+        return ()
+    live = "CHECKBOX_HLT" if subd_body.is_live(step) else "CHECKBOX_DEHLT"
+    options = (("object.mode_set", {"mode": "OBJECT"}, "Back to Body", "Tab", "CHECKMARK")
+               if context.mode == "EDIT_MESH" else
+               ("cad_workbench.subdivision_edit", {"target": step.name}, "Edit Mesh", "Tab", "EDITMODE_HLT"),
+               ("cad_workbench.subdivision_live", {"target": step.name}, "Live", "", live))
+    return [(*option, bounds) for option, bounds in zip(options, corner_buttons(context, len(options)))]
+
+
+class CADWORKBENCH_GT_corner_button(bpy.types.Gizmo):
+    """Takes the clicks of one button of subdivision_controls. In Edit Mode the tool under the mouse would get them
+    before any key map of the add-on; a gizmo comes before every tool."""
+    bl_idname = "CADWORKBENCH_GT_corner_button"
+    __slots__ = ("place",)
+
+    def draw(self, context):
+        pass   # drawn with the dock, so that it looks the same and stays during a drag
+
+    def test_select(self, context, location):
+        controls = subdivision_controls(context)
+        key = context.region.as_pointer()
+        inside = self.place < len(controls) and inside_box(location, controls[self.place][-1])
+        hot = _hot_buttons.get(key)
+        if inside and hot != self.place:
+            _hot_buttons[key] = self.place
+            context.region.tag_redraw()
+        elif not inside and hot == self.place:
+            del _hot_buttons[key]
+            context.region.tag_redraw()
+        return 0 if inside else -1
+
+
+class CADWORKBENCH_OT_corner_button(bpy.types.Operator):
+    bl_idname = "cad_workbench.corner_button"
+    bl_label = "Subdivision Body"
+    bl_options = {"INTERNAL"}
+
+    place: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return bool(subdivision_controls(context))
+
+    @classmethod
+    def description(cls, context, properties):
+        controls = subdivision_controls(context)
+        if properties.place >= len(controls):
+            return ""
+        operator = controls[properties.place][0]
+        if operator == "object.mode_set":
+            return "Leave the mesh and go back to the body"
+        return getattr(subd_body, "CADWORKBENCH_OT_" + operator.partition(".")[2]).bl_description
+
+    def execute(self, context):
+        controls = subdivision_controls(context)
+        if self.place >= len(controls):
+            return {"CANCELLED"}
+        operator, values, *_ = controls[self.place]
+        group, _, name = operator.partition(".")
+        try:
+            return getattr(getattr(bpy.ops, group), name)("EXEC_DEFAULT", True, **values)
+        except RuntimeError as error:
+            self.report({"WARNING"}, error_text(error))
+            return {"CANCELLED"}
+
+
+class CADWORKBENCH_GGT_subdivision(bpy.types.GizmoGroup):
+    bl_idname = "CADWORKBENCH_GGT_subdivision"
+    bl_label = "Subdivision Body"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "WINDOW"
+    bl_options = {"PERSISTENT"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(subdivision_controls(context))
+
+    def setup(self, context):
+        for place in range(2):
+            gizmo = self.gizmos.new(CADWORKBENCH_GT_corner_button.bl_idname)
+            gizmo.place = place
+            gizmo.target_set_operator(CADWORKBENCH_OT_corner_button.bl_idname).place = place
 
 
 def popup_hit(context, location):
@@ -1176,7 +1307,8 @@ def run_menu_command(context, command):
                                 "cad_workbench.join_curves", "cad_workbench.close_curve", "cad_workbench.edges_to_curves", "cad_workbench.rebuild_points", "cad_workbench.center_curve_origin", "cad_workbench.spline_type", "cad_workbench.scale_curve_points",
                                 "cad_workbench.revolve", "cad_workbench.spiral", "cad_workbench.extrude_curve",
                                 "cad_workbench.offset_curve", "cad_workbench.thicken", "cad_workbench.shell", "cad_workbench.pipe",
-                                "cad_workbench.bridge_curve", "cad_workbench.bridge_surface"}
+                                "cad_workbench.bridge_curve", "cad_workbench.bridge_surface",
+                                "cad_workbench.subdivision_body", "cad_workbench.subdivision_edit"}
     command.action()("INVOKE_DEFAULT", undo, **command.properties)
 
 
@@ -1209,7 +1341,10 @@ class CADWORKBENCH_OT_dock_click(bpy.types.Operator):
         if action != self.pressed:
             return {"CANCELLED"}
         key = context.region.as_pointer()
-        if isinstance(action, str):
+        if action == measure.CADWORKBENCH_OT_measure.__name__:
+            _open_menus.pop(key, None)
+            bpy.ops.cad_workbench.measure("INVOKE_DEFAULT")
+        elif isinstance(action, str):
             if _open_menus.get(key) == action:
                 _open_menus.pop(key)
             else:
@@ -1340,7 +1475,7 @@ def draw_readout(shader, rows, x, y, scale):
     """Dimension rows (text, state) in one panel with its lower left corner at x, y; the text is always opaque.
 
     States: 'live' follows the mouse, 'active' takes the next typed digit, 'typing' is being typed, 'locked' is fixed,
-    'snap' names what the cursor has caught.
+    'snap' names what the cursor has caught, 'next' is 'active' for a value whose neighbours have panels of their own.
     """
     width, height = readout_size([text for text, _ in rows], scale)
     line = max(1.0, scale)
@@ -1352,7 +1487,7 @@ def draw_readout(shader, rows, x, y, scale):
     for index, (text, state) in enumerate(rows):
         bottom = y + height - scale - READOUT_ROW * scale * (index + 1)
         # A lone value needs no mark for where typing goes; among several the active one is tinted.
-        if state == "typing" or state == "active" and len(rows) > 1:
+        if state in {"typing", "next"} or state == "active" and len(rows) > 1:
             rounded_rect(shader, x + 2 * line, bottom + scale, width - 4 * line, (READOUT_ROW - 2) * scale, 3.5 * scale,
                          ui_color("active", 1.0 if state == "typing" else 0.4))
         blf.color(0, *(READOUT_GREEN if state in {"locked", "snap"} else text_color))
@@ -1393,6 +1528,10 @@ def draw_dock():
         if dock_visible(context):
             draw_dock_controls(context, shader, lines, scale, color_text, color_icon)
             draw_box_controls(context, shader, lines, scale, color_text, color_icon)
+        hot = _hot_buttons.get(context.region.as_pointer())
+        for place, (_, _, label, key, icon, bounds) in enumerate(subdivision_controls(context)):
+            draw_corner_button(shader, lines, scale, bounds, icon, label, key, color_text, color_icon, hot == place)
+        if dock_visible(context):
             if (pie := _context_pies.get(context.region.as_pointer())) is not None:
                 draw_context_pie(context, pie, shader, lines, color_text, color_icon)
     finally:
@@ -1419,7 +1558,8 @@ def draw_dock_controls(context, shader, lines, scale, color_text, color_icon):
                      11 * scale, ui_color("background", 0.89 * panel_opacity()))
         blf.size(0, 11 * scale)
         for menu, x, y, button_width, height in buttons:
-            active = opened == menu.__name__
+            tool = menu is measure.CADWORKBENCH_OT_measure
+            active = opened == menu.__name__ or tool and active_tool_label(context) == menu.bl_label
             hot = hovered == menu.__name__
             fill = (ui_color("active", 0.74) if active else ui_color("active", 0.58) if hot
                     else ui_color("button", 0.35))
@@ -1434,8 +1574,9 @@ def draw_dock_controls(context, shader, lines, scale, color_text, color_icon):
                 blf.position(0, icon_x + 23 * scale, mid_y - 4 * scale, 0)
                 blf.draw(0, caption)
                 gpu.state.blend_set("ALPHA")
-            draw_dock_lines(lines, (((0, 0), (3, 3), (6, 0)),),
-                            icon_x + label_width + 21 * scale, mid_y - scale, scale, color_icon)
+            if not tool:
+                draw_dock_lines(lines, (((0, 0), (3, 3), (6, 0)),),
+                                icon_x + label_width + 21 * scale, mid_y - scale, scale, color_icon)
         status = active_tool_label(context)
         if status:
             blf.size(0, 11 * scale)
@@ -1519,18 +1660,26 @@ def draw_box_controls(context, shader, lines, scale, color_text, color_icon):
     session = primitive_draw.active_box(context)
     if session is None:
         return
-    for key, field, label, (x, y, width, height) in box_controls(context):
+    for key, field, label, bounds in box_controls(context):
         icon = "CHECKBOX_HLT" if getattr(session, field) else "CHECKBOX_DEHLT"
-        rounded_rect(shader, x, y, width, height, 6 * scale, ui_color("background", 0.99 * panel_opacity()))
-        draw_dock_lines(lines, COMMAND_GLYPHS[icon], x + 8 * scale, y + (height - 16 * scale) / 2, scale, color_icon)
-        blf.size(0, 11 * scale)
-        blf.color(0, *color_text)
-        blf.position(0, x + 30 * scale, y + 9 * scale, 0)
-        blf.draw(0, label)
+        draw_corner_button(shader, lines, scale, bounds, icon, label, key, color_text, color_icon)
+
+
+def draw_corner_button(shader, lines, scale, bounds, icon, label, key, color_text, color_icon, hot=False):
+    x, y, width, height = bounds
+    rounded_rect(shader, x, y, width, height, 6 * scale, ui_color("background", 0.99 * panel_opacity()))
+    if hot:
+        rounded_rect(shader, x, y, width, height, 6 * scale, ui_color("active", 0.58))
+    draw_dock_lines(lines, COMMAND_GLYPHS[icon], x + 8 * scale, y + (height - 16 * scale) / 2, scale, color_icon)
+    blf.size(0, 11 * scale)
+    blf.color(0, *color_text)
+    blf.position(0, x + 30 * scale, y + 9 * scale, 0)
+    blf.draw(0, label)
+    if key:
         blf.color(0, *color_icon)
-        blf.position(0, x + width - 19 * scale, y + 9 * scale, 0)
+        blf.position(0, x + width - max(19 * scale, blf.dimensions(0, key)[0] + 11 * scale), y + 9 * scale, 0)
         blf.draw(0, key)
-        gpu.state.blend_set("ALPHA")
+    gpu.state.blend_set("ALPHA")
 
 
 def configure_owners(workspace):
@@ -1679,9 +1828,10 @@ def on_load(_):
 
 @persistent
 def before_load(_):
-    from . import primitive_draw
+    from . import primitive_draw, primitive_handles
 
     primitive_draw.clear_sessions()
+    primitive_handles.clear()
     release_engine()
 
 
@@ -1704,7 +1854,8 @@ CLASSES = (
     CADWORKBENCH_MT_step, CADWORKBENCH_MT_display, CADWORKBENCH_MT_sketch_actions, CADWORKBENCH_MT_context_actions,
     CADWORKBENCH_OT_view_mode, CADWORKBENCH_OT_view_light, CADWORKBENCH_MT_display_pie, CADWORKBENCH_MT_context, CADWORKBENCH_OT_context_menu, CADWORKBENCH_OT_modeling_shortcut,
     CADWORKBENCH_OT_dock_click, CADWORKBENCH_OT_dock_hover, CADWORKBENCH_OT_close_dock,
-    CADWORKBENCH_OT_navigate_dock,
+    CADWORKBENCH_OT_navigate_dock, CADWORKBENCH_OT_corner_button, CADWORKBENCH_GT_corner_button,
+    CADWORKBENCH_GGT_subdivision,
 )
 
 
@@ -1736,6 +1887,7 @@ def register():
             )
             object_shortcuts, view_shortcuts = [], []
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_body", "G", "PRESS", head=True))
+            object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.rotate_body", "R", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_cutout", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_topology", "G", "PRESS", head=True))
             object_shortcuts.append(object_mode.keymap_items.new("cad_workbench.move_vertex", "G", "PRESS", head=True))

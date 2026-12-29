@@ -397,6 +397,7 @@ def accept_history(context, obj):
         obj[PREVIEW_HINTS_KEY] = json.dumps(hints)
     obj.cad_workbench_operand_a = None
     obj.cad_workbench_operand_b = None
+    obj.cad_workbench_cage = None
     obj.cad_workbench_region_sources.clear()
     # Steps still pointing at what is removed would lose their source: keep anything another body uses.
     graph = dependency_graph(context)

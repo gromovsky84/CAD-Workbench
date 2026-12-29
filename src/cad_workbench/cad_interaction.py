@@ -126,6 +126,13 @@ def sketch_point_under(context, cursor):
     return obj, index
 
 
+def sketch_curve_under(context, cursor):
+    """Whether a curve of the open sketch runs under the cursor."""
+    objects = [(obj, data) for obj in visible_cad_objects(context) if not obj.hide_select
+               and (data := viewport.geometry(context, obj)) is not None]
+    return curve_under_cursor(context, objects, cursor, "AUTO") is not None
+
+
 def wire_point_under(context, cursor):
     """The nearest trimmed, joined or copied curve with a point under the cursor, or None."""
     choices = [
@@ -1071,14 +1078,23 @@ class CADWORKBENCH_OT_select_topology(bpy.types.Operator):
                 self.report({"INFO"}, "The points of this curve cannot be moved. "
                                       "Rebuild Curve turns it into an editable spline.")
         if (mode == "AUTO" and editing is not None and not whole and not self.loop
-                and sketch_point_under(context, cursor) is not None):
-            mode = "POINT"   # a sketch curve point under the cursor wins over regions and edges
+                and (sketch_point_under(context, cursor) is not None
+                     or not (self.extend and editing.faces) and sketch_curve_under(context, cursor))):
+            # A point or a curve under the cursor wins over the regions beside it; Shift goes on adding regions
+            # once one is picked.
+            mode = "POINT"
+            if not self.extend:
+                editing.selected = 0
         kept_edges = selection.edges_by_body if self.extend and editing is not None else {}
         if editing is not None and mode in {"AUTO", "FACE"}:
             clear_selection(context)
             if kept_edges:
                 retain_edge_groups(context, selection, kept_edges)
             if sketch_editor.select_region(context, event, self.extend):
+                if not self.extend:
+                    # A curve picked before is no longer shown as selected, so X must not delete it.
+                    for obj in context.selected_objects:
+                        obj.select_set(False)
                 return {"FINISHED"}
         objects = [
             (obj, data) for obj in visible_cad_objects(context) if not obj.hide_select
@@ -1290,6 +1306,10 @@ class CADWORKBENCH_OT_mesh_edit_guard(bpy.types.Operator):
         return context.mode == "OBJECT" and in_workspace(context) and is_cad(context.active_object)
 
     def execute(self, context):
+        from . import subd_body
+
+        if subd_body.editable_steps(context):
+            return bpy.ops.cad_workbench.subdivision_edit("EXEC_DEFAULT", True)
         self.report({"INFO"}, "Use CAD selection modes: ` (Ё) for Auto, 1–4 for the rest. Move a sketch point with G.")
         return {"FINISHED"}
 
@@ -2010,6 +2030,7 @@ class CADWORKBENCH_WST_face(bpy.types.WorkSpaceTool):
         ("cad_workbench.move_topology", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.move_cutout", {"type": "G", "value": "PRESS"}, None),
         ("cad_workbench.move_body", {"type": "G", "value": "PRESS"}, None),
+        ("cad_workbench.rotate_body", {"type": "R", "value": "PRESS"}, None),
         *(("cad_workbench.point_axis", {"type": axis, "value": "PRESS"}, {"properties": [("axis", axis)]})
           for axis in curves.WORLD_AXES),
         ("cad_workbench.extrude_shortcut", {"type": "E", "value": "PRESS"}, None),
@@ -2105,12 +2126,13 @@ def set_round_preview(context, matrix, radius, height, *, kind):
 
 
 def draw_viewport():
-    from . import (arrays, history_highlight, history_ui, mirror, operation_preview, primitive_draw, sketch_extrusion,
-                   sketch_ops, spiral, surfaces)
+    from . import (arrays, cursor_snap, history_highlight, history_ui, mirror, operation_preview, primitive_draw,
+                   sketch_extrusion, sketch_ops, spiral, subd_body, surfaces)
 
     context = bpy.context
     if not in_workspace(context):
         return
+    subd_body.refresh_drawn(context)
     selection = context.window_manager.cad_workbench_selection
     edge_groups = selection.edges_by_body
     point_groups = selection.points_by_curve
@@ -2182,8 +2204,13 @@ def draw_viewport():
             if array_face and obj.session_uid == array_face[0]:
                 shown.mode, shown.index, shown.faces = "FACE", array_face[1], (array_face[1],)
             drawables.append((matrix, geometry, shown, selected, viewport.deformation(obj)))
+        ghosts = []
+        for color, bodies in operation_preview.ghosts(context):
+            models = [(body.matrix_world, viewport.geometry(context, body)) for body in bodies]
+            ghosts.append((color, [item for item in models if item[1] is not None]))
         if operation:
             from . import move_topology
+
 
             matrix, geometry, _ = operation
             shown = SimpleNamespace(mode="BODY", index=0, edges=())
@@ -2206,14 +2233,22 @@ def draw_viewport():
             gpu.state.depth_mask_set(False)
             if view is not None:
                 drawables.sort(key=lambda item: (view.view_matrix @ (item[0] @ item[1].pivot)).z)
-        if not wireframe:
+        view_distance = view.view_distance if view is not None else 1.0
+        if transparent:
+            def fill(matrix, geometry, shown, selected, temporary):
+                extruded = bool(extrusion and extrusion[1] is geometry)
+                return lambda gather: geometry.draw_fill(shown, selected, temporary, transparent=True,
+                                                         extrusion=extruded, matrix=matrix, gather=gather)
+
+            viewport.draw_blended(context.region, view_distance, [(item[0], fill(*item)) for item in drawables])
+        elif not wireframe:
             for matrix, geometry, shown, selected, temporary in drawables:
                 with gpu.matrix.push_pop():
                     gpu.matrix.multiply_matrix(matrix)
-                    geometry.draw_fill(shown, selected, temporary, transparent=transparent,
+                    geometry.draw_fill(shown, selected, temporary,
                                        extrusion=bool(extrusion and extrusion[1] is geometry), matrix=matrix)
             # Blender's Solid-mode Cavity, so shading can be judged on CAD bodies as on meshes.
-            if not transparent and (cavity := viewport.cavity_settings(context)) is not None:
+            if (cavity := viewport.cavity_settings(context)) is not None:
                 bodies = [(matrix, geometry, temporary) for matrix, geometry, _, _, temporary in drawables
                           if geometry.triangles]
                 if bodies:
@@ -2260,6 +2295,9 @@ def draw_viewport():
                             geometry.draw_hidden_curve(geometry.whole_selected(shown, selected), scale,
                                                        surface_curve=getattr(shown, "surface_curve", False))
                 gpu.state.depth_test_set("LESS_EQUAL")
+            if ghosts:
+                viewport.draw_ghosts(context.region, view_distance, ghosts, scale, wireframe=wireframe,
+                                     show_edges=show_edges)
             # Curves last: one lying on a surface's edge (a Loft's section) is drawn over that edge, not under it.
             for matrix, geometry, shown, selected, temporary in sorted(drawables, key=lambda item: not item[1].triangles):
                 with gpu.matrix.push_pop():
@@ -2283,11 +2321,12 @@ def draw_viewport():
             points = None if key in model.batches else [point for index in range(1, len(model.edges) + 1)
                                                       if index not in model.seam_edges for point in model.line_vertices(index)]
             gpu.state.depth_test_set("NONE")
+            if operand and model.triangles and not wireframe:
+                viewport.draw_blended(context.region, view_distance, [(matrix, lambda gather: model.draw_surfaces(
+                    model.vertices, (0.28, 0.73, 1.0, 0.13), (), False, matrix=matrix, gather=gather))])
             with gpu.matrix.push_pop():
                 gpu.matrix.multiply_matrix(matrix)
                 if operand and model.triangles:
-                    if not wireframe:
-                        model.draw_surfaces(model.vertices, (0.28, 0.73, 1.0, 0.13), (), False, matrix=matrix)
                     model.draw_outline(scale, bool(view and view.is_perspective), (0.37, 0.78, 1.0, 0.8))
                 if points or key in model.batches:
                     model.draw_lines(key, points, (0.37, 0.78, 1.0, 0.7), 1.8 * scale)
@@ -2311,7 +2350,10 @@ def draw_viewport():
             shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
             batch = batch_for_shader(shader, "LINES", {"pos": lines})
             viewport.draw_polyline(shader, batch, (0.60, 0.55, 1.0, 0.94), 1.7 * scale)
+        gpu.state.depth_test_set("NONE")
+        subd_body.draw_cage(context, scale)
         curves.draw_sketch()
+        cursor_snap.draw_cursor(context)
     finally:
         gpu.state.depth_mask_set(False)
         gpu.state.depth_test_set("NONE")

@@ -14,7 +14,7 @@ from . import (
     placement, primitive_request, rebuild_history, sketch_ops, surfaces, update_primitive, viewport,
     origin_matrix, run_engine, with_origin,
 )
-from . import bridge, bridge_surface, history_highlight, history_remove, operation_preview, snapping, surface_edit
+from . import bridge, bridge_surface, history_highlight, history_remove, operation_preview, snapping, subd_body, surface_edit
 
 
 LARGE_VALUE_MM = 500.0
@@ -85,11 +85,13 @@ def update_preview(options, context):
             request = face_tools.loop_request(node.cad_workbench_operand_a[BREP_KEY], loop_step(node, values))
         elif action in {"direct_feature", "chamfer"}:
             source = node.cad_workbench_operand_a
-            config = {**values, **{key: value for key, value in fixed.items() if key not in {"edge_set", "face_set"}}}
+            config = {**values, **{key: value for key, value in fixed.items() if key not in {"edge_set", "face_set", "joint_data"}}}
             if fixed.get("edge_set"):
                 config["edges"] = json.loads(fixed["edge_set"])
             if fixed.get("face_set"):
                 config["faces"] = json.loads(fixed["face_set"])
+            if fixed.get("joint_data"):
+                config.update(json.loads(fixed["joint_data"]))
             if action == "chamfer":
                 request = chamfers.chamfer_request(source, config)
             elif config["kind"] == "FILLET" and config["distance"] == 0:
@@ -227,6 +229,8 @@ def parameters(context, obj, index):
         args = {"kind": kind, "element": step[element], "edge_set": json.dumps(step["edges"]) if "edges" in step else ""}
         if "faces" in step:
             args["face_set"] = json.dumps(step["faces"])
+        if joints := direct_features.saved_joints(step):
+            args["joint_data"] = joints
         return "direct_feature", values, args
     elif chamfers.CHAMFER_KEY in obj:
         step = chamfers.settings_for(obj)
@@ -395,6 +399,9 @@ def draw_settings(context, layout):
         if step["mode"] != "MERGE":
             panel.operator("cad_workbench.mirror_apply", icon="CHECKMARK").target = obj.name
         return
+    if subd_body.KEY in obj:
+        subd_body.draw_settings(context, panel, obj)
+        return
     if surface_edit.KEY in obj:
         row = panel.row()
         row.operator_context = "INVOKE_REGION_WIN"
@@ -453,13 +460,16 @@ def draw_settings(context, layout):
     fields = list(values)
     if "profile" in fields:
         fields.remove("profile")
-        profiles = panel.row(align=True)
-        profiles.enabled = not args["edge_set"]
-        profiles.prop(options, "profile")
+        panel.prop(options, "profile")
         if options.profile not in direct_features.TENSION_PROFILES:
             fields.remove("tension")
-        if options.profile != "VARIABLE":
+        if options.profile != "VARIABLE" or args.get("joint_data"):
             fields.remove("end_radius")
+        if options.profile == "VARIABLE" and options.profile == values["profile"] and not obj.hide_get():
+            row = panel.row()
+            row.operator_context = "INVOKE_REGION_WIN"
+            button = row.operator("cad_workbench.direct_feature", text="Fillet Settings", icon="PREFERENCES")
+            button.kind, button.target = "FILLET", obj.name
         if options.profile != "ROUND" and "overdrive" in fields:
             fields.remove("overdrive")
     if "symmetric" in fields and options.symmetric:
@@ -468,7 +478,7 @@ def draw_settings(context, layout):
         widget = numeric_widget(options, field, values[field])
         if field == "distance" and "profile" in values:
             label = {"ROUND": "Radius (mm)", "CHORDAL": "Chord Width (mm)",
-                     "VARIABLE": "Start Radius (mm)"}.get(options.profile, "Setback (mm)")
+                     "VARIABLE": "All Radii (mm)" if args.get("joint_data") else "Start Radius (mm)"}.get(options.profile, "Setback (mm)")
             panel.prop(options, widget, text=label)
         elif field == "extrude_body":
             panel.row(align=True).prop(options, field, expand=True)
@@ -749,7 +759,7 @@ class CADWORKBENCH_OT_history_move(bpy.types.Operator):
 def placement_preview(context):
     from . import cad_move, cad_ui
 
-    if cad_move.move_gizmo_active(context) or cad_ui.active_tool_label(context) == "Move CAD":
+    if cad_move.move_gizmo_active(context) or cad_ui.active_tool_label(context) in {"Move CAD", "Rotate CAD", "Transform CAD"}:
         return None
     options = options_for(context)
     if options is None or options.index >= 0 or not options.node.get(PRIMITIVE_KEY):
@@ -785,7 +795,8 @@ class CADWORKBENCH_GGT_history_move(bpy.types.GizmoGroup):
         if (not cad_interaction.in_workspace(context) or context.mode != "OBJECT" or context.region_data is None
                 or cad_ui.menu_is_open(context) or sketch_editor.session(context) is not None
                 or cad_move.move_gizmo_active(context)
-                or cad_ui.active_tool_label(context) in {"Edit Surface", "Move Vertex", "Move CAD"}):
+                or cad_ui.active_tool_label(context) in {"Edit Surface", "Move Vertex", "Move CAD", "Rotate CAD",
+                                                         "Transform CAD"}):
             return False
         options = options_for(context)
         return options is not None and options.index < 0 and bool(options.node.get(PRIMITIVE_KEY))

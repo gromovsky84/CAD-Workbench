@@ -374,7 +374,8 @@ class DialogPanel:
         (box, label, target, values, effective, tension, text) in region pixels. The operator's
         viewport_badges(context) gives (world point, label, (data, property), values[, effective value
         [, (data, tension property)]]). A badge with a tension shows it beside a G1/G2 label, and a sideways
-        drag on the badge sets it. With the operator's `badges_apart`, a badge that would cover an earlier one is
+        drag on the badge sets it. Without values the badge is a number field of its own, the label its name: a
+        sideways drag changes it, a click types it. With the operator's `badges_apart`, a badge that would cover an earlier one is
         left out until the view is closer."""
         from bpy_extras.view3d_utils import location_3d_to_region_2d
 
@@ -396,6 +397,8 @@ class DialogPanel:
             effective = extra[0] if extra else None
             tension = extra[1] if len(extra) > 1 and label != "G0" else None
             text = f"{label}  {getattr(*tension):.2f}" if tension is not None else label
+            if values is None:
+                text = f"{label}  " + (self.typed + "|" if self.editing == tension else f"{getattr(*tension):.5g}")
             width = blf.dimensions(0, text)[0] + 12 * s
             height = 17 * s
             x, y = pixel.x - width / 2, pixel.y + 7 * s
@@ -417,9 +420,13 @@ class DialogPanel:
         s = self.scale
         mouse = getattr(self, "mouse", None)
         dragged = self.drag.target if self.drag is not None else None
-        for box, _, _, _, _, tension, label in self.badges(context):
-            lit = (mouse is not None and cad_ui.inside_box(mouse, box)) or (tension is not None and tension == dragged)
+        for box, _, _, values, _, tension, label in self.badges(context):
+            lit = (mouse is not None and cad_ui.inside_box(mouse, box)) or (
+                tension is not None and tension in (dragged, self.editing))
             x, y, w, h = box
+            if values is None:   # a dot on the place the number belongs to
+                cad_ui.rounded_rect(fill, x + w / 2 - 4 * s, y - 11 * s, 8 * s, 8 * s, 4 * s, cad_ui.ui_color("border"))
+                cad_ui.rounded_rect(fill, x + w / 2 - 3 * s, y - 10 * s, 6 * s, 6 * s, 3 * s, cad_ui.ui_color("accent"))
             cad_ui.rounded_rect(fill, x - s, y - s, w + 2 * s, h + 2 * s, 6 * s, cad_ui.ui_color("border"))
             cad_ui.rounded_rect(fill, x, y, w, h, 5 * s, cad_ui.ui_color("active") if lit else cad_ui.ui_color("background"))
             blf.size(0, 10 * s)
@@ -431,6 +438,11 @@ class DialogPanel:
         if index is None or index >= len(badges):
             return
         box, _, target, values, effective, *_ = badges[index]
+        if values is None:
+            self.commit_typed(context)
+            self.editing, self.typed = target, ""
+            self.area.tag_redraw()
+            return
         current = getattr(*target)
         if all(isinstance(value, int) for value in values):
             # A number badge ("−  U 3  +") is a stepper: its left half steps down, its right half up.
@@ -525,7 +537,7 @@ class DialogPanel:
                 if kind == "NUMBER":
                     number, unit = self.display_value(*target)
                     shown = self.typed + "|" if self.editing == target else (
-                        f"{number:.5g}{unit}" if isinstance(number, float) else f"{number}")
+                        f"{number:{getattr(self.operator, 'number_format', '.5g')}}{unit}" if isinstance(number, float) else f"{number}")
                     if self.editing != target:
                         dragging = self.drag is not None and self.drag.target == target
                         mouse = getattr(self, "mouse", None)

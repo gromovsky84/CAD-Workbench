@@ -173,9 +173,24 @@ def warm_mode(context):
 _brep_only = False
 # The ORIGIN_KEY of the placed step History recomputes now: its result comes back from the same origin as before.
 _body_origin = None
+# While a mesh is edited (subd_body.py) the bodies made from it are meshed as coarsely as during a drag.
+_draft = False
+
+
+@contextlib.contextmanager
+def draft_meshes():
+    """Results inside get the quick mesh of a dragged size; forget them in the viewport once the edit is over."""
+    global _draft
+    before, _draft = _draft, True
+    try:
+        yield
+    finally:
+        _draft = before
 
 
 def brep_only_request(request):
+    if _draft:
+        request = {**request, "draft_mesh": True}
     if _body_origin is not None:
         request = {**request, "body_origin": _body_origin}
     return {**request, "brep_only": True} if _brep_only else request
@@ -237,6 +252,8 @@ ABANDONED_WAIT = 3.0   # seconds to let an abandoned preview finish before a fre
 
 def run_engine(context, request, source=None, destination=None, *, mesh_output=False, resolution=None):
     request = brep_only_request(request)
+    if _draft and resolution is None:
+        resolution = drag_resolution(context)
     batch = engine_pool.active()
     if batch is not None and source is None and destination is None:
         linear, angular = resolution if resolution is not None else preview_resolution(context, mesh_output)
@@ -725,10 +742,13 @@ def remap_without_step(context, source, settings, pending):
     if not (old and new):
         raise ValueError("The original geometry is no longer available.")
     blend = "distance" in settings and "edge" in settings and settings.get("kind", "CHAMFER") in {"FILLET", "CHAMFER"}
-    found = run_engine(context, {"action": "REMAP_WITHOUT_STEP", "old": old, "new": new, "blend": blend, **numbers})
+    reshaped = isinstance(pending[source]["lost_parts"], subd_body.Reshaped)
+    found = run_engine(context, {"action": "REMAP_WITHOUT_STEP", "old": old, "new": new, "blend": blend and not reshaped,
+                                 "nearest": reshaped, **numbers})
     edges, faces, vertices, chains = ({int(number): item for number, item in found[name].items()}
                                       for name in ("edges", "faces", "vertices", "chains"))
-    gone = "What this step works on went with the removed step. Delete it too: turn on Also Delete Dependent Steps."
+    gone = ("What this step works on is gone from the edited mesh." if reshaped else
+            "What this step works on went with the removed step. Delete it too: turn on Also Delete Dependent Steps.")
     updated, lost = dict(settings), 0
     if "edge" in settings:
         picked = settings.get("edges") or [settings["edge"]]
@@ -1385,7 +1405,7 @@ def open_primitive_settings(window, area, name):
             return None
         with bpy.context.temp_override(window=window, area=area, region=region):
             if bpy.context.mode == "OBJECT":
-                bpy.ops.cad_workbench.primitive("INVOKE_DEFAULT", edit=True, target=name)
+                bpy.ops.cad_workbench.primitive("INVOKE_DEFAULT", edit=True, created=True, target=name)
         return None
 
     bpy.app.timers.register(open_panel, first_interval=0.01)
@@ -1398,6 +1418,7 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
 
     kind: EnumProperty(items=PRIMITIVES)
     edit: bpy.props.BoolProperty(options={"HIDDEN"})
+    created: bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})   # just drawn: Cancel removes the primitive
     target: StringProperty(options={"HIDDEN"})
     length: FloatProperty(name="Length (mm)", default=100.0, min=0.001)
     width: FloatProperty(name="Width (mm)", default=60.0, min=0.001)
@@ -1436,6 +1457,8 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
             self.target = obj.name
             self.position_x, self.position_y, self.position_z = self.position
             self.original = (tuple(obj[DIMENSIONS_KEY]), tuple(self.position))
+            if viewport_dialog.available(context):
+                self.size_handles = primitive_handles.SizeHandles(context, self)   # first, so the panel covers them
             return (viewport_dialog.start(self, context, f"{self.kind.title()} Settings")
                     or context.window_manager.invoke_props_dialog(self))
         if self.placement in {"DRAW", "DRAW_CENTER"} and not self.placed:
@@ -1460,6 +1483,25 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
             return {"RUNNING_MODAL"}
         return self.execute(context)
 
+    def set_position(self, position):
+        self.position = position
+        self.position_x, self.position_y, self.position_z = position
+
+    def close_handles(self, context):
+        if handles := getattr(self, "size_handles", None):
+            self.size_handles = None
+            handles.close(context)
+
+    def discard_created(self, context, obj):
+        """Cancel in the panel of a just drawn primitive removes it, unless something was already built on it."""
+        if history_consumers(context.scene).get(obj):
+            return False
+        cad_mode.clear_selection(context)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if not bpy.app.background:
+            bpy.ops.ed.undo_push(message="Cancel Primitive")   # the drawn primitive has an undo step of its own
+        return True
+
     def edited_values(self):
         if any(self.properties.is_property_set(f"position_{axis}") for axis in "xyz"):
             self.position = (self.position_x, self.position_y, self.position_z)
@@ -1480,10 +1522,16 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
         return True
 
     def cancel(self, context):
+        self.close_handles(context)
         if self.edit and (original := getattr(self, "original", None)) is not None:
             self.original = None
             obj = bpy.data.objects.get(self.target)
-            if obj is not None and obj.get(PRIMITIVE_KEY) == self.kind and self.edited_values() != original:
+            if obj is None or obj.get(PRIMITIVE_KEY) != self.kind:
+                pass
+            # With the panel still open it is Blender that ends the operator (a closed window), not the user.
+            elif self.created and getattr(self, "viewport_panel", None) is None and self.discard_created(context, obj):
+                pass
+            elif self.edited_values() != original:
                 try:
                     update_primitive(context, obj, *original)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1498,6 +1546,11 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
             context.area.header_text_set(None)
 
     def modal(self, context, event):
+        if (panel := getattr(self, "viewport_panel", None)) is not None:
+            if context.area != panel.area or context.workspace != panel.workspace or context.scene != panel.scene:
+                self.original = None   # leaving the view closes the panel; the primitive stays as it is
+            elif (handles := getattr(self, "size_handles", None)) and (result := handles.modal(context, event)) is not None:
+                return result
         if (panel_result := viewport_dialog.forward(self, context, event)) is not None:
             return panel_result
         if session := getattr(self, "draw_session", None):
@@ -1559,6 +1612,7 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
 
     def execute(self, context):
         if self.edit:
+            self.close_handles(context)
             self.edited_values()
         current = (bpy.data.objects.get(self.target) if self.target else context.active_object) if self.edit else None
         if self.edit and (current is None or current.get(PRIMITIVE_KEY) != self.kind):
@@ -1569,6 +1623,7 @@ class CADWORKBENCH_OT_primitive(bpy.types.Operator):
             try:
                 update_primitive(context, current, dimensions, self.position if self.properties.is_property_set("position") else None)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.created = False   # OK that failed returns the drawn size; it does not remove the primitive
                 self.report({"ERROR"}, str(error))
                 return {"CANCELLED"}
             return {"FINISHED"}
@@ -1642,6 +1697,9 @@ class CADWORKBENCH_OT_boolean(viewport_dialog.ViewportDialog, bpy.types.Operator
             # Live mirrors follow the base of a Cut or Intersection, and every body of a Union.
             preview.continues = (frozenset(body.session_uid for body in bodies[:1])
                                  if self.kind in {"CUT", "COMMON"} else None)
+            # The bodies show see-through over the result: what a Cut takes away, what the others are made of.
+            preview.ghosts = (((viewport.GHOST_REMOVED, bodies[1:]),) if self.kind == "CUT" else
+                              ((viewport.GHOST_BASE, bodies[:1]), (viewport.GHOST_TOOL, bodies[1:])))
             preview.queue(boolean_request(context, self.kind, *bodies, check_cut_overlap=True) if bodies else None)
         return True
 
@@ -1765,6 +1823,8 @@ class CADWORKBENCH_PT_tools(bpy.types.Panel):
     def draw_header_preset(self, context):
         # Right side of the panel header: opens the author's GitHub Sponsors page.
         self.layout.operator("wm.url_open", text="Support", icon="FUND").url = SPONSOR_URL
+        # Keeps the button clear of the drag dots.
+        self.layout.separator(factor=3.0)
 
     def draw(self, context):
         layout = self.layout
@@ -1983,6 +2043,11 @@ def draw_history(layout, context, obj, seen, depth=0):
             row.label(text="", icon="BLANK1")
             label = direct.EDIT_LABELS[kind]
             choose(context, row, obj, f"{label}  {distance:+.3f} mm", "EMPTY_ARROWS", index=index)
+    elif subd_body.KEY in obj:
+        failed = subd_body.ERROR_KEY in obj
+        choose(context, row, obj, obj.name, "ERROR" if failed else "MOD_SUBSURF")
+        if subd_body.cage_of(context, obj) is not None:
+            row.operator("cad_workbench.subdivision_edit", text="", icon="EDITMODE_HLT").target = obj.name
     elif obj.get(BOOLEAN_KEY):
         label = next(label for kind, label, _ in BOOLEANS if kind == obj[BOOLEAN_KEY])
         choose(context, row, obj, label, "MOD_BOOLEAN")
@@ -2017,11 +2082,12 @@ CLASSES = (
 from . import arrays, chamfers, curves, direct, sketch_ops, viewport, sketch_editor
 from . import cad_interaction as cad_mode
 from . import cad_feedback, cad_ui, curve_cut, direct_features, face_tools, mirror, mirror_curves, sketch_extrusion, snapping, surfaces
-from . import primitive_draw, cad_move, surface_edit, history_ui, operation_preview, snap_state
+from . import primitive_draw, primitive_handles, cad_move, surface_edit, history_ui, operation_preview, snap_state
 from . import offset_tools, revolve, spiral
 from . import move_topology
-from . import cursor_snap, mesh_snap
+from . import cursor_snap, measure, mesh_snap
 from . import bridge, bridge_surface
+from . import subd_body
 from . import diagnostics
 
 
@@ -2106,12 +2172,14 @@ def register():
     offset_tools.register()
     bridge.register()
     bridge_surface.register()
+    subd_body.register()
     history_ui.register()
     sketch_extrusion.register()
     cad_ui.register()
     cad_feedback.register()
     cursor_snap.register()
     mesh_snap.register()
+    measure.register()
     bpy.types.VIEW3D_HT_header.prepend(draw_cad_button)
 
 
@@ -2119,13 +2187,16 @@ def unregister():
     snap_state.restore_all()
     viewport_dialog.clear()
     primitive_draw.clear_sessions()
+    primitive_handles.clear()
     bpy.types.VIEW3D_HT_header.remove(draw_cad_button)
+    measure.unregister()
     mesh_snap.unregister()
     cursor_snap.unregister()
     cad_feedback.unregister()
     cad_ui.unregister()
     sketch_extrusion.unregister()
     history_ui.unregister()
+    subd_body.unregister()
     bridge_surface.unregister()
     bridge.unregister()
     offset_tools.unregister()

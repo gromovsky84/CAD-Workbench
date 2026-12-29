@@ -117,7 +117,7 @@ void main()
     rgb = s >= limit ? positive : s <= -limit ? negative : under;
     rgb *= 0.55 + 0.45 * facing;
   }
-  fragColor = vec4(rgb, alpha);
+  fragColor = gather > 0.0 ? gathered(rgb, alpha, viewPosition.z, gather) : vec4(rgb, alpha);
 }
 """
 
@@ -127,6 +127,8 @@ _shader = None
 def shader():
     global _shader
     if _shader is None:
+        from .viewport import GATHERED
+
         interface = gpu.types.GPUStageInterfaceInfo("cad_diagnostics_interface")
         interface.smooth("VEC3", "viewPosition")
         interface.smooth("VEC3", "viewNormal")
@@ -145,13 +147,14 @@ def shader():
         info.push_constant("FLOAT", "stripes")
         info.push_constant("FLOAT", "limit")
         info.push_constant("FLOAT", "alpha")
+        info.push_constant("FLOAT", "gather")
         info.vertex_in(0, "VEC3", "pos")
         info.vertex_in(1, "VEC3", "nor")
         info.vertex_in(2, "VEC2", "curv")
         info.vertex_out(interface)
         info.fragment_out(0, "VEC4", "fragColor")
         info.vertex_source(VERTEX)
-        info.fragment_source(FRAGMENT)
+        info.fragment_source(GATHERED + FRAGMENT)
         _shader = gpu.shader.create_from_info(info)
     return _shader
 
@@ -192,8 +195,9 @@ def pull_direction(scene):
     return tuple(-value for value in axis) if scene.cad_workbench_draft_flip else axis
 
 
-def draw(batch, auto, alpha):
-    """Draw one body's analysis batch with the scene's settings (the model-view matrix is the body's)."""
+def draw(batch, auto, alpha, gather=0.0):
+    """Draw one body's analysis batch with the scene's settings (the model-view matrix is the body's).
+    `gather`: the view distance in the first pass of viewport.draw_blended, else 0."""
     context = bpy.context
     scene = context.scene
     current = mode(context)
@@ -220,6 +224,7 @@ def draw(batch, auto, alpha):
     program.uniform_float("stripes", float(scene.cad_workbench_zebra_stripes))
     program.uniform_float("limit", math.sin(math.radians(scene.cad_workbench_draft_angle)))
     program.uniform_float("alpha", alpha)
+    program.uniform_float("gather", gather)
     batch.draw(program)
 
 

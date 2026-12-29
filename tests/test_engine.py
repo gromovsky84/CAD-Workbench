@@ -1868,6 +1868,152 @@ def _():
     return "; ".join(results)
 
 
+@case("Conic, G2, Chordal and Variable fillets along a smooth chain: straight, arc, straight round a box side, at large size")
+def _():
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.TopAbs import TopAbs_EDGE
+
+    size, bend = 1000.0, 500.0
+
+    def middles(shape):
+        for number, item in enumerate(engine.unique_shapes(shape, TopAbs_EDGE), 1):
+            edge = engine.shape_cast("Edge")(item)
+            curve = BRepAdaptor_Curve(edge)
+            yield number, edge, curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2)
+
+    box = BRepPrimAPI_MakeBox(size, size, size).Shape()
+    maker = BRepFilletAPI_MakeFillet(box)
+    maker.Add(bend, next(edge for _, edge, point in middles(box) if point.X() < 1 and point.Z() > size - 1))
+    body = maker.Shape()
+    chain = [number for number, _, point in middles(body)
+             if point.Y() < 1 and point.Z() > 1 and point.X() < size - 1]
+    assert len(chain) == 3, chain
+    brep, before = engine.pack_shape(body), engine.solid_volume(body)
+
+    def removed(edges, distance, profile, **more):
+        result = call({**RES, "action": "FILLET", "brep": brep, "edge": edges[0], "edges": edges, "distance": distance,
+                       "profile": profile, "tension": 0.5, **more})
+        shape = engine.read_shape(result["brep"])
+        assert engine.is_valid(shape) and len(result["fillet_faces"]) == 3, (profile, distance, result["fillet_faces"])
+        return before - engine.solid_volume(shape)
+
+    out = []
+    # 505 and 700: more than the radius of the arc, the tools of the straight edges run through each other.
+    for distance in (100.0, 428.0, 500.0, 505.0, 700.0):
+        conic, g2, chordal = (removed(chain, distance, profile) for profile in ("CONIC", "G2", "CHORDAL"))
+        assert 0 < chordal < g2 < conic, (distance, chordal, g2, conic)
+        if distance <= bend:   # a conic of tension 0.5 is the circle
+            round_volume = removed(chain, distance, "ROUND")
+            assert abs(conic - round_volume) < 1e-4 * round_volume, (distance, conic, round_volume)
+        out.append(f"{distance:.0f}: {g2:.0f}")
+    assert abs(removed(chain[:1], 300.0, "G2") - removed(chain, 300.0, "G2")) < 1, "one edge stands for its chain"
+    tapered = removed(chain, 300.0, "VARIABLE", end_radius=2.0)
+    assert removed(chain, 2.0, "ROUND") < tapered < removed(chain, 300.0, "ROUND"), tapered
+    assert abs(removed(chain[1:] + chain[:1], 300.0, "VARIABLE", end_radius=2.0) - tapered) < 1e-6 * tapered
+    return "; ".join(out)
+
+
+@case("Conic, G2, Chordal and Variable fillets between curved faces: two crossed rod ends (16 edges round) and the rim of a hole across a cylinder")
+def _():
+    operands = json.loads((ROOT / "tests" / "data" / "crossed_rod_ends.json").read_text())
+    brep = call({"action": "BOOLEAN", "kind": "COMMON", "check_cut_overlap": True, "operands": operands})["brep"]
+    body = engine.read_shape(brep)
+    before = engine.solid_volume(body)
+    outline, rim = [1], [12]   # one edge stands for its closed chain
+
+    def removed(picked, distance, profile, **more):
+        result = call({**RES, "action": "FILLET", "brep": brep, "edge": picked[0], "edges": picked,
+                       "distance": distance, "profile": profile, "tension": 0.5, **more})
+        shape = engine.read_shape(result["brep"])
+        faces, number = list(engine.shape_faces(shape)), {tuple(outline): 8, tuple(rim): 1}[tuple(picked)]
+        assert engine.is_valid(shape), (profile, distance)
+        # A Round names only the faces of the edges that were asked for.
+        assert profile == "ROUND" or len(result["fillet_faces"]) == number, (profile, distance)
+        # Tangent to the faces beside it, all along its borders.
+        around = engine.edge_adjacency(shape)
+        blends = [faces[index - 1] for index in result["fillet_faces"]]
+        for blend in blends:
+            for edge in engine.face_edges(blend):
+                other = [engine.shape_cast("Face")(face) for face in around.FindFromKey(edge) if not face.IsSame(blend)]
+                assert engine.smooth_across(edge, blend, *(other or [blend]), limit=1 - math.cos(math.radians(1.2))), (profile, distance)
+        return before - engine.solid_volume(shape)
+
+    out = []
+    for picked, distance in ((outline, 100.0), (outline, 256.0), (rim, 31.195), (rim, 256.0)):
+        conic, g2, chordal = (removed(picked, distance, profile) for profile in ("CONIC", "G2", "CHORDAL"))
+        assert 0 < chordal < g2 < conic, (distance, chordal, g2, conic)
+        out.append(f"{len(picked)} at {distance:.0f}: {g2 / 1e6:.1f}")
+    for picked in (outline, rim):
+        small, large = (removed(picked, size, "ROUND") for size in (100.0, 300.0))
+        assert small < removed(picked, 100.0, "VARIABLE", end_radius=300.0) < large
+        joints = engine.run({"action": "FILLET_JOINTS", "brep": brep, "edge": picked[0], "edges": picked})
+        count = len(joints["joints"])
+        assert joints["closed"] and count == (12 if picked is outline else 2), count   # 4 of 16 edges are 5 mm long
+        level = removed(picked, 100.0, "VARIABLE", end_radius=1.0, joint_shares=[1.0] * count)
+        assert abs(level - small) < 0.02 * small, (level, small)
+        assert small < removed(picked, 100.0, "VARIABLE", end_radius=1.0, joint_shares=[1.0, 3.0] * (count // 2)) < large
+    # Level stretches beside changing ones: these sets failed from every edge Open CASCADE could start on.
+    for radii in ([27.64, 50, 84.01, 50, 32.02, 50, 29.96, 50, 50, 15.92, 50, 50],
+                  [300, 300, 524.47, 300, 300, 286.27, 300, 187.64, 300, 151.19, 300, 133.85],
+                  [22.96, 50, 50, 58.08, 50, 50, 50, 50, 50, 50, 50, 89.78],
+                  [206, 206, 206, 206, 206, 206, 206, 206, 133.1, 206, 298.39, 132.38]):
+        size = max(radii)
+        assert removed(outline, size, "VARIABLE", end_radius=1.0, joint_shares=[radius / size for radius in radii]) > 0
+    try:
+        removed(outline, 206.0, "VARIABLE", end_radius=1.0, joint_shares=[1.0] * 10 + [17.0, 1.0])
+    except ValueError as error:
+        assert "joint 11 " in str(error), error
+    else:
+        raise AssertionError("a radius of 3.5 m was accepted")
+    return "; ".join(out)
+
+
+@case("Conic and G2 fillets at a high Tension are meshed in whole rows: the blended normals follow the surface, no ragged highlight")
+def _():
+    from collections import Counter
+
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    operands = json.loads((ROOT / "tests" / "data" / "crossed_rod_ends.json").read_text())
+    brep = call({"action": "BOOLEAN", "kind": "COMMON", "check_cut_overlap": True, "operands": operands})["brep"]
+    out = []
+    for edge, distance, profile, tension in ((1, 111.52, "CONIC", 1.0), (1, 111.52, "G2", 1.0), (1, 111.52, "G2", 0.0),
+                                             (12, 60.0, "CONIC", 1.0), (12, 60.0, "G2", 1.0)):
+        result = engine.run({**RES, "action": "FILLET", "brep": brep, "edge": edge, "edges": [edge],
+                             "distance": distance, "profile": profile, "tension": tension})
+        shape = engine.read_shape(result["brep"])
+        mesh = engine.preview(shape, RES["deflection"], 0.25, relative_limit=240)
+        sides = Counter(tuple(sorted((t[i], t[i - 1]))) for t in mesh["triangles"] for i in range(3))
+        assert set(sides.values()) == {2}, (profile, tension, "open mesh")
+        worst = 0.0
+        faces = list(engine.shape_faces(shape))
+        for number in result["fillet_faces"]:
+            triangulation = BRep_Tool.Triangulation_s(faces[number - 1], TopLoc_Location())
+            surface = BRep_Tool.Surface_s(faces[number - 1])
+
+            def normal(u, v):
+                along_u, along_v = gp_Vec(), gp_Vec()
+                surface.D1(u, v, gp_Pnt(), along_u, along_v)
+                return along_u.Crossed(along_v).Normalized()
+
+            for index in range(1, triangulation.NbTriangles() + 1):
+                places = [triangulation.UVNode(node) for node in triangulation.Triangle(index).Get()]
+                blended = gp_Vec()
+                for place in places:
+                    blended.Add(normal(place.X(), place.Y()))
+                middle = normal(sum(place.X() for place in places) / 3, sum(place.Y() for place in places) / 3)
+                worst = max(worst, math.degrees(blended.Angle(middle)))
+        # BRepMesh's scattered triangles were up to 8 degrees off here.
+        assert worst < 0.3, (profile, tension, worst)
+        assert len(mesh["triangles"]) < 60_000, (profile, tension, len(mesh["triangles"]))
+        out.append(f"{profile} {tension:g}: {worst:.2f} deg, {len(mesh['triangles'])} triangles")
+    return "; ".join(out)
+
+
 @case("Overdrive chamfers on two edges meeting at a corner cut each other the same together and one after another, at large size")
 def _():
     from OCP.BRepAdaptor import BRepAdaptor_Curve
@@ -4297,6 +4443,31 @@ def several_body_boolean():
     return summary(result)
 
 
+@case("BOOLEAN of two rod ends crossed at 90 degrees: the flat end of each only touches the round of the other")
+def crossed_rod_ends():
+    operands = json.loads((ROOT / "tests" / "data" / "crossed_rod_ends.json").read_text())
+    whole = solid_volume(operands[0]["brep"])
+    for order in (operands, operands[::-1]):
+        volumes, solids = {}, {}
+        for kind in ("COMMON", "FUSE", "CUT"):
+            result = call({"action": "BOOLEAN", "kind": kind, "check_cut_overlap": True, "operands": order})
+            shape = engine.read_shape(result["brep"])
+            volumes[kind] = engine.solid_volume(shape)
+            solids[kind] = len(engine.unique_shapes(shape, engine.TopAbs_SOLID_kind()))
+        assert solids == {"COMMON": 1, "FUSE": 1, "CUT": 2}, solids
+        assert math.isclose(volumes["COMMON"] / whole, 0.3309, abs_tol=1e-3), volumes
+        assert math.isclose(volumes["CUT"] + volumes["COMMON"], whole, rel_tol=1e-4), volumes
+        assert math.isclose(volumes["FUSE"], 2 * whole - volumes["COMMON"], rel_tol=1e-4), volumes
+    apart = [operands[0], {**operands[1], "matrix": [[*row[:3], row[3] + 1e5] for row in operands[1]["matrix"]]}]
+    try:
+        call({"action": "BOOLEAN", "kind": "COMMON", "operands": apart})
+    except ValueError as error:
+        assert "do not overlap" in str(error), error
+    else:
+        raise AssertionError("bodies apart")
+    return f"common part {volumes['COMMON'] / whole:.4f} of a body"
+
+
 @case("FILLET and CHAMFER on a Union of a ring and three round-ended blades: all edges, a tangent chain, part of a corner")
 def _():
     from OCP.TopAbs import TopAbs_SOLID
@@ -4564,6 +4735,95 @@ def _():
                        "tool": {"kind": "PLANE", "plane": [[0, 0, 0], [1, 0, 0]]}})["pieces"]
         assert len(pieces) == 2, (name, "plane", len(pieces))
     return f"faces {counts}"
+
+
+@case("Loft along a center line: star to tilted ellipse, an elbow, a round contour of uneven speed, at large size")
+def _():
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.gp import gp_Pnt
+
+    k = 20
+    identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    c, s = math.cos(0.45), math.sin(0.45)
+
+    def curve(segments, closed=False, matrix=identity):
+        return {"profile": {"kind": "BEZIER", "closed": closed,
+                            "segments": [[[v * k for v in p] for p in segment] for segment in segments]}, "matrix": matrix}
+
+    def circle(radius, matrix):
+        return {"profile": {"kind": "CIRCLE", "closed": True, "radius": radius * k},
+                "matrix": [[*row[:3], row[3] * k] for row in matrix]}
+
+    star = []
+    for index in range(5):
+        a, b = (2 * math.pi * (index + end) / 5 for end in (0, 1))
+        first, last = ([50 * math.cos(t), 50 * math.sin(t), 0] for t in (a, b))
+        dent = [15 * math.cos((a + b) / 2), 15 * math.sin((a + b) / 2), 0]
+        star.append([first, dent, dent, last])
+    line = curve([[[0, 0, 0], [0, 0, 60], [-10, 0, 110], [-60, 0, 170]]])
+    ellipse = circle(1, [[60 * c, 0, -s, -60], [0, 45, 0, 0], [60 * s, 0, c, 170]])
+    result = call({"action": "LOFT", "sections": [ellipse, curve(star, True)], "center_line": line})
+    shape = engine.read_shape(result["brep"])
+    assert len(list(engine.shape_faces(shape))) == 5 and engine.is_valid(shape)
+
+    def off(point):
+        return BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(gp_Pnt(*(v * k for v in point))).Vertex(), shape).Value()
+
+    assert max(off(segment[0]) for segment in star) < 1e-3   # the corners of the star
+    assert max(off((-60 + 60 * c * math.cos(t), 45 * math.sin(t), 170 + 60 * s * math.cos(t)))
+               for t in (0.1, 1, 2, 3, 4, 5, 6)) < 1e-3
+
+    # Round an elbow the tube keeps its thickness.
+    bend = 100 * 0.5522847
+    elbow = curve([[[0, 0, 0], [0, 0, bend], [100 - bend, 0, 100], [100, 0, 100]]])
+    turned = [[0, 0, 1, 100], [0, 1, 0, 0], [-1, 0, 0, 100]]
+    flat = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    result = call({"action": "LOFT", "sections": [circle(30, flat), circle(30, turned)], "center_line": elbow})
+    shape = engine.read_shape(result["brep"])
+    middle = 100 - 100 * math.sqrt(0.5), 0, 100 * math.sqrt(0.5)
+    assert abs(off(middle) - 30 * k) < 0.02 * k, off(middle)
+    try:
+        call({"action": "LOFT", "sections": [circle(130, flat), circle(130, turned)], "center_line": elbow})
+    except ValueError as error:
+        assert "bends more tightly" in str(error)
+    else:
+        raise AssertionError("a Loft folded over itself was accepted")
+
+    # A smooth contour that passes its start at two speeds must not leave a crease along the Loft.
+    loop = curve([[[40, 0, 0], [40, 20, 0], [10, 40, 0], [-10, 40, 0]], [[-10, 40, 0], [-50, 40, 0], [-40, -30, 0], [0, -30, 0]],
+                  [[0, -30, 0], [30, -30, 0], [40, -40, 0], [40, 0, 0]]], True)
+    result = call({"action": "LOFT", "sections": [loop, ellipse], "center_line": line})
+    faces = list(engine.shape_faces(engine.read_shape(result["brep"])))
+    crease = engine.sibling("loft_center").crease(BRep_Tool.Surface_s(faces[0]))
+    assert len(faces) == 1 and crease < 1e-4, (len(faces), crease)
+    return "5 faces, elbow and seam checked"
+
+
+@case("MEASURE reads sizes, distances and angles of a turned metre-sized body and of two shafts")
+def _():
+    turn = math.radians(30)
+    turned = [[math.cos(turn), -math.sin(turn), 0, 100], [math.sin(turn), math.cos(turn), 0, 0], [0, 0, 1, 0]]
+    block, shaft = box(3000, 2000, 500), call({"action": "PRIMITIVE", "primitive": "CYLINDER", "dimensions": [10, 40]})
+
+    def measured(*items):
+        found = call({"action": "MEASURE", "items": [
+            {"brep": body["brep"], "matrix": matrix, "kind": kind, "index": index} for body, matrix, kind, index in items]})
+        return {label: value for label, value, _ in found["rows"]}
+
+    sizes = measured((block, turned, "BODY", 0))
+    for label, value in (("Size X", 3000), ("Size Y", 2000), ("Size Z", 500), ("Volume", 3e9), ("Surface Area", 17e6)):
+        assert math.isclose(sizes[label], value, rel_tol=1e-9), sizes
+    opposite = [measured((block, turned, "FACE", 1), (block, turned, "FACE", index)) for index in range(2, 7)]
+    assert sorted(round(rows["Distance"], 6) for rows in opposite) == [0, 0, 0, 0, 3000], opposite
+    assert sorted(round(rows["Angle"], 6) for rows in opposite) == [0, 90, 90, 90, 90], opposite
+    straight = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    away = [[1, 0, 0, 60], [0, 1, 0, 80], [0, 0, 1, 5]]
+    wall = next(index for index in (1, 2, 3) if "Radius" in measured((shaft, straight, "FACE", index)))
+    apart = measured((shaft, straight, "FACE", wall), (shaft, away, "FACE", wall))
+    assert math.isclose(apart["Center Distance"], 100) and math.isclose(apart["Distance"], 80, rel_tol=1e-7), apart
+    return "sizes, faces and shafts checked"
 
 
 print("\n===== ENGINE RESULTS")

@@ -7,7 +7,7 @@ import subprocess
 import time
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Vector
 
@@ -28,18 +28,30 @@ FEATURES = {
 }
 FILLET_PROFILES = (
     ("ROUND", "Round", "Constant circular radius across the selected edges"),
-    ("VARIABLE", "Variable", "Vary the circular radius from one end of an open edge to the other"),
+    ("VARIABLE", "Variable", "Change the circular radius along an edge or a smooth chain of edges, open or closed"),
     ("CONIC", "Conic", "Tangent conic cross-section with adjustable tension"),
     ("G2", "G2", "Curvature-continuous cross-section with adjustable tension"),
     ("CHORDAL", "Chordal", "Circular section sized by the chord between its two contact points"),
 )
 TENSION_PROFILES = {"CONIC", "G2"}
+VARY_MODES = (
+    ("ENDS", "End to End", "One radius at the start, another at the end, a smooth change between them. "
+                           "On a closed contour the end is the point opposite the start"),
+    ("JOINTS", "At Joints", "A radius of its own at every joint of the edges, a smooth change between them"),
+)
+MAX_JOINT_FIELDS = 16   # more joints than this are only set by the numbers in the viewport
 SHEET_FILLET_PROFILES = {"ROUND", "VARIABLE"}
 MERGE_FLUSH_TOOLTIP = "Join neighboring faces when the push makes their surfaces level within 0.005 mm"
 ENGINE_RESTART_SECONDS = 0.8
 ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 _review_previews = {}
-_push_drag = None   # the running Push Face arrow drag: its arrow follows the dragged size
+_arrow_drag = None   # the running drag of the arrow: the arrow follows the dragged size
+
+
+class CADWORKBENCH_PG_joint_radius(bpy.types.PropertyGroup):
+    """The radius of a Variable fillet at one joint of its edges, as the open panel shows it."""
+
+    radius: FloatProperty(name="Radius (mm)", description="Radius at this joint", default=1.0, min=0.001, precision=3)
 
 
 class CADWORKBENCH_PG_fillet_options(bpy.types.PropertyGroup):
@@ -84,6 +96,12 @@ def draw_fillet_options(layout, context, feature):
 
 def settings_for(obj):
     return json.loads(obj[FEATURE_KEY])
+
+
+def saved_joints(settings):
+    """`joint_data` of the operator for a saved Variable fillet, "" when it changes from end to end."""
+    joints = {key: settings[key] for key in ("joint_shares", "joint_points") if settings.get(key)}
+    return json.dumps(joints) if "joint_shares" in joints else ""
 
 
 def origin_field(space, name="origin"):
@@ -190,6 +208,9 @@ def feature_request(source, settings, pending=None):
             request["simplify_cut"] = True
         if request["profile"] == "VARIABLE":
             request["end_radius"] = settings["end_radius"]
+            for key in ("joint_shares", "joint_points"):
+                if settings.get(key):
+                    request[key] = settings[key]
         if settings.get("trim_intersections"):
             request["trim_intersections"] = True
     if kind in {"FILLET", "CHAMFER"} and settings.get("overdrive") and request.get("profile", "ROUND") == "ROUND":
@@ -298,9 +319,9 @@ def selected_feature(context):
 def push_offset(context, obj):
     """The size a Push Face on `obj` shows now (its arrow drag, else its open settings panel), so the arrow
     sits on the pushed face instead of inside the body."""
-    drag = _push_drag
+    drag = _arrow_drag
     try:
-        if drag is not None and drag.preview_source == obj:
+        if drag is not None and drag.kind == "PUSH_FACE" and drag.preview_source == obj:
             return drag.drag_size()
     except ReferenceError:
         pass
@@ -311,6 +332,43 @@ def push_offset(context, obj):
                     and operator.kind == "PUSH_FACE" and not operator.drag and not operator.target
                     and getattr(operator, "dialog_object", None) == obj):
                 return operator.distance
+        except ReferenceError:
+            continue
+    return 0.0
+
+
+def arrow_side(context, operator):
+    """Which way the arrow of an open Fillet or Chamfer panel stands off the edge: 1 outward, -1 inward.
+
+    A Fillet grows outward and a Chamfer inward, except on a concave edge (a shaft into a wall), where the fill
+    grows outward. The side stays when the panel's Fillet | Chamfer switch is used, so the arrow does not jump."""
+    side = getattr(operator, "arrow_side", 0)
+    if not side:
+        side = -1 if operator.kind == "CHAMFER" and not concave_selection(context) else 1
+        operator.arrow_side = side
+    return side
+
+
+def edge_offset(context, obj, kind):
+    """How far (mm) the Fillet / Chamfer arrow stands from its zero along its axis: the size shown now, from the
+    running drag or the open panel. Zero is the sharp edge, or the applied size for a finished fillet."""
+    try:
+        if _arrow_drag is not None and _arrow_drag.kind == "FILLET" and _arrow_drag.preview_source == obj:
+            return _arrow_drag.arrow_offset()
+    except ReferenceError:
+        pass
+    for panel in viewport_dialog._open_panels:
+        operator = panel.operator
+        try:
+            if (panel.area != context.area or not isinstance(operator, CADWORKBENCH_OT_direct_feature)
+                    or operator.kind not in {"FILLET", "CHAMFER"} or operator.drag
+                    or getattr(operator, "dialog_object", None) != obj):
+                continue
+            if kind == "EDIT_FILLET":
+                if operator.target == obj.name:
+                    return operator.distance - settings_for(obj)["distance"]
+            elif not operator.target:
+                return arrow_side(context, operator) * operator.distance
         except ReferenceError:
             continue
     return 0.0
@@ -355,8 +413,6 @@ def set_panel_edges(context, operator, edges, peers):
         operator.edge = edges[0]
     else:
         operator.element = edges[0]
-        if any(len(numbers) > 1 for numbers in (edges, *peers.values())):
-            operator.profile = "ROUND"   # the other profiles take a single edge
     operator.edge_set = json.dumps(list(edges)) if len(edges) > 1 else ""
     preview = getattr(operator, "preview" if isinstance(operator, chamfers.CADWORKBENCH_OT_chamfer) else "dialog_preview",
                       None)
@@ -416,6 +472,8 @@ def handle_pose(context, kind, *, follow=True):
     elif abs(axis.normalized().dot(eye)) > 0.998:
         # In a head-on view, dragging up increases the offset along the exact normal.
         axis = up * axis.length
+    if follow and kind in {"FILLET", "EDIT_FILLET"} and (offset := edge_offset(context, obj, kind)):
+        point = point + axis.normalized() * (offset / millimeters_per_unit(context.scene))
     return point, axis
 
 
@@ -437,6 +495,10 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
     tension: FloatProperty(name="Tension", description="Change the shape between the two contact edges",
                            default=0.5, min=0.0, max=1.0, precision=2, options={"SKIP_SAVE"})
     end_radius: FloatProperty(name="End Radius (mm)", default=2.0, min=0.001, precision=3, options={"SKIP_SAVE"})
+    vary: EnumProperty(name="Radii", items=VARY_MODES, options={"SKIP_SAVE"})
+    # {"joint_shares": radii at the joints as shares of `distance`, "joint_points": where these are (mm)}
+    joint_data: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    joints: CollectionProperty(type=CADWORKBENCH_PG_joint_radius, options={"HIDDEN", "SKIP_SAVE"})
     clamp_size: BoolProperty(name="Clamp Size", description=chamfers.CLAMP_TOOLTIP, options={"SKIP_SAVE"})
     overdrive: BoolProperty(name="Overdrive", description=chamfers.OVERDRIVE_TOOLTIP, options={"SKIP_SAVE"})
     merge_flush: BoolProperty(name="Merge Flush Faces", default=True, description=MERGE_FLUSH_TOOLTIP,
@@ -459,6 +521,17 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
 
     def dragging_chamfer(self):
         return self.kind == "FILLET" and self.drag and not self.edit_selected and not self.target and self.distance < 0
+
+    def arrow_offset(self):
+        """How far (mm) the dragged Fillet / Chamfer arrow stands from its zero (see edge_offset)."""
+        amount = self.drag_size()
+        if self.edit_selected:
+            return amount - self.applied_distance
+        return self.side * abs(amount) if self.pull < 0 else amount
+
+    def released_side(self):
+        """The side of the edge the drag leaves the arrow on."""
+        return self.side if self.pull < 0 else -1 if self.distance < 0 else 1
 
     def drag_label(self):
         if self.dragging_chamfer():
@@ -485,6 +558,8 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                 settings["profile"] = self.profile
                 if self.profile == "VARIABLE":
                     settings["end_radius"] = self.end_radius
+                    if self.joint_mode() and self.joint_data:
+                        settings.update(json.loads(self.joint_data))
                 if self.profile in TENSION_PROFILES:
                     settings["tension"] = self.tension
             elif getattr(self, "trim_intersections", False):
@@ -503,6 +578,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if not self.properties.is_property_set("overdrive"):
             self.overdrive = context.scene.cad_workbench_fillet_options.overdrive
         self.held_panel = None
+        self.side, self.pull = 1, 1   # see take_over_review
         self.peers = ""
         if self.kind in {"FILLET", "CHAMFER"} and not self.target and not self.edit_selected:
             edge_group.lead_with_original(context)
@@ -529,6 +605,8 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             self.profile = settings.get("profile", "ROUND")
             self.tension = settings.get("tension", 0.5)
             self.end_radius = settings.get("end_radius", 2.0)
+            self.joint_data = saved_joints(settings)
+            self.vary = "JOINTS" if self.joint_data else "ENDS"
             self.trim_intersections = settings.get("trim_intersections", False)
             self.overdrive = settings.get("overdrive", False)
         else:
@@ -544,7 +622,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             if self.kind in {"FILLET", "CHAMFER"}:
                 self.peers = edge_group.dump(edge_group.picked_peers(context, context.active_object))
             if not self.single_edges():
-                self.profile = "ROUND"   # the other profiles take a single edge of each body
+                self.profile = "ROUND"   # any set of edges starts Round; the panel offers the other profiles
             elif self.kind in {"FILLET", "CHAMFER"}:
                 options = context.scene.cad_workbench_fillet_options
                 if not self.properties.is_property_set("profile"):
@@ -560,9 +638,9 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             if operation_preview.available(context):
                 self.dialog_object = obj if self.target else context.active_object
                 self.dialog_source = self.dialog_object.cad_workbench_operand_a if self.target else self.dialog_object
-                self.dialog_snapshot, self.dialog_result, self.dialog_error = _review_previews.get(
-                    context.area.as_pointer(), (None, None, ""),
-                ) if self.review else (None, None, "")
+                self.dialog_snapshot, self.dialog_result, self.dialog_error, self.arrow_side = _review_previews.get(
+                    context.area.as_pointer(), (None, None, "", 0),
+                ) if self.review else (None, None, "", 0)
                 self.dialog_preview = operation_preview.OperationPreview(
                     context, replace=(self.dialog_object,), 
                     matrix=step_frame(obj) if self.target else self.dialog_object.matrix_world,
@@ -582,23 +660,27 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if self.kind == "PUSH_FACE":
             face_point, _ = handle_pose(context, self.kind, follow=False)
         scale = millimeters_per_unit(context.scene)
-        start = location_3d_to_region_2d(context.region, context.region_data, point)
-        end = location_3d_to_region_2d(context.region, context.region_data, point + axis / scale)
-        delta = end - start if end is not None and start is not None else Vector((0, 0))
-        if self.kind == "FILLET" and start is not None:
-            # Keep radius sensitivity stable when the actual 3D axis points towards the camera.
-            up = context.region_data.view_rotation @ Vector((0, 1, 0))
-            end = location_3d_to_region_2d(context.region, context.region_data, point + up / scale)
-            if end is not None:
-                upright = end - start
-                if upright.length_squared > 1e-8:
-                    direction = upright if delta.length < 0.1 * upright.length else delta
-                    delta = direction.normalized() * upright.length
-        if delta.length_squared < 1e-6:
-            self.release_panel(context)
-            return {"CANCELLED"}
-        self.screen_to_mm = delta / delta.length_squared
+        if self.kind == "FILLET":
+            from . import cad_move
+
+            # The arrow keeps under the pointer. An axis that points towards the camera is short on screen: there
+            # the size changes at most about three times faster, and straight up when the axis is almost a dot.
+            pixels, step = cad_move.body_axis_projection(context.region, context.region_data, point, axis.normalized())
+            if pixels is None:
+                self.release_panel(context)
+                return {"CANCELLED"}
+            direction = pixels.normalized() if pixels.length >= 0.1 else Vector((0, 1))
+            self.screen_to_mm = direction * (step * scale / max(0.35, pixels.length))
+        else:
+            start = location_3d_to_region_2d(context.region, context.region_data, point)
+            end = location_3d_to_region_2d(context.region, context.region_data, point + axis / scale)
+            delta = end - start if end is not None and start is not None else Vector((0, 0))
+            if delta.length_squared < 1e-6:
+                self.release_panel(context)
+                return {"CANCELLED"}
+            self.screen_to_mm = delta / delta.length_squared
         self.mouse_start = Vector((event.mouse_x, event.mouse_y))
+        self.applied_distance = self.distance   # for a finished fillet: the size its arrow's zero stands for
         self.start_distance = handoff if handoff is not None else self.distance if self.edit_selected else 0.0
         self.distance = self.start_distance
         self.typed = ""
@@ -640,9 +722,8 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         if self.held_panel is not None:
             # The settings panel stays on screen during the drag; only its preview gives way to the drag's.
             self.held_panel.operator.dialog_preview.queue(None)
-        if self.kind == "PUSH_FACE":
-            global _push_drag
-            _push_drag = self
+        global _arrow_drag
+        _arrow_drag = self
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -661,16 +742,23 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                 continue
             if self.kind != "FILLET" and old.kind != self.kind:
                 continue
+            if old.target != target:
+                # That panel edits something else: the drag starts from this arrow's own size.
+                old.superseded = True
+                panel.cancel(context)
+                continue
             start = -old.distance if old.kind == "CHAMFER" and self.kind == "FILLET" else old.distance
-            # Going on from a Chamfer panel, the pointer pulls the chamfer face: on a convex edge it cuts deeper
-            # inward (against the arrow), on a concave edge (a shaft into a wall) the fill grows outward, along
-            # the arrow. It stays a chamfer down to zero.
-            self.grow_chamfer = (old.kind == "CHAMFER" and self.kind == "FILLET"
-                                 and concave_selection(context))
+            if self.kind == "FILLET" and not target:
+                # The arrow stands at the panel's size, and pulling it further from the edge always means larger.
+                # On its usual side (Fillet outward, Chamfer inward) a pull past the edge turns one into the other;
+                # on the other side the size stops at zero.
+                self.side = arrow_side(context, old)
+                self.pull = 1 if self.side == (-1 if old.kind == "CHAMFER" else 1) else -1
             if self.kind == "FILLET" and old.kind == "FILLET":
                 self.profile, self.tension, self.end_radius = old.profile, old.tension, old.end_radius
+                self.vary, self.joint_data = old.vary, old.joint_data
             self.clamp_size, self.overdrive = old.clamp_size, old.overdrive
-            if getattr(old, "dialog_preview", None) is not None and old.target == target:
+            if getattr(old, "dialog_preview", None) is not None:
                 self.held_panel, self.held_distance = panel, old.distance
             else:
                 old.superseded = True
@@ -698,7 +786,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         """The drag ends in the settings panel that stayed open: it takes the released size and its preview."""
         panel = self.held_panel
         old = panel.operator
-        settings = self.settings()
+        settings, side = self.settings(), self.released_side()
         if settings["kind"] != old.kind and not old.can_switch_shape():
             return None
         result = self.preview_result if self.preview_amount == self.distance else None
@@ -707,6 +795,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         error = self.preview_error if self.last_attempt == self.distance else ""
         self.finish_drag(context)
         self.held_panel = None
+        old.arrow_side = side
         old.kind = settings["kind"]
         old.distance = settings["distance"]
         old.dialog_snapshot = settings, self.source_brep
@@ -731,6 +820,59 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
 
     def peer_bodies(self):
         return [obj for obj, _ in edge_group.load(self.peers)]
+
+    def joint_mode(self):
+        """Whether the radii are set joint by joint: on one body, its chain of edges has the joints."""
+        return self.kind == "FILLET" and self.profile == "VARIABLE" and self.vary == "JOINTS" and not self.peers
+
+    def sync_joints(self, context):
+        """Find the joints of the edges the open panel works on, and match its fields with `joint_data`. The common
+        size in `distance` scales all radii; a field changes its own only."""
+        if not self.joint_mode():
+            return
+        source = self.dialog_source
+        place = source.get(BREP_KEY), self.element, self.edge_set
+        if place != getattr(self, "joint_place", None):
+            request = {"action": "FILLET_JOINTS", "brep": place[0], "edge": self.element}
+            if self.edge_set:
+                request["edges"] = json.loads(self.edge_set)
+            saved = json.loads(self.joint_data) if self.joint_data else {}
+            found = run_engine(context, {**request, **saved})
+            points = [[round(value, 3) for value in point] for point in found["joints"]]
+            shares, known = found["joint_shares"], getattr(self, "joint_points", None)
+            if known is not None and sorted(known) != sorted(points):
+                shares = [1.0] * len(points)   # other edges were picked: the old radii say nothing about them
+            self.joint_place, self.joint_shares, self.joint_points = place, shares, points
+            self.joints.clear()
+            for _ in points:
+                self.joints.add()
+            self.joint_shown = None
+        if self.joint_shown is not None and self.distance == self.joint_size:
+            for index, joint in enumerate(self.joints):
+                if joint.radius != self.joint_shown[index]:
+                    self.joint_shares[index] = joint.radius / self.distance
+        self.show_joint_radii()
+        self.joint_data = json.dumps({"joint_shares": self.joint_shares, "joint_points": self.joint_points})
+
+    def show_joint_radii(self):
+        """The fields at the common size the panel has now."""
+        if not self.joint_mode() or len(self.joints) != len(getattr(self, "joint_shares", ())) or self.distance <= 0:
+            return
+        for joint, share in zip(self.joints, self.joint_shares):
+            joint.radius = share * self.distance
+        self.joint_size, self.joint_shown = self.distance, [joint.radius for joint in self.joints]
+
+    def viewport_badges(self, context):
+        """The radii at the joints, dragged or typed in the viewport."""
+        body = getattr(self, "dialog_object", None)
+        if self.drag or not self.joint_mode() or body is None or body.hide_get():
+            return []
+        points = getattr(self, "joint_points", ())
+        if len(points) != len(self.joints):
+            return []
+        matrix, scale = step_frame(body) if self.target else body.matrix_world, millimeters_per_unit(context.scene)
+        return [(matrix @ (Vector(point) / scale), str(number), (joint, "radius"), None, None, (joint, "radius"))
+                for number, (point, joint) in enumerate(zip(points, self.joints), 1)]
 
     def single_edges(self):
         return not self.edge_set and all(len(edges) == 1 for _, edges in edge_group.load(self.peers))
@@ -762,22 +904,30 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             shape.prop_enum(self, "kind", "FILLET", text="Fillet")
             shape.prop_enum(self, "kind", "CHAMFER", text="Chamfer")
         if self.kind == "FILLET":
-            profiles = self.layout.row(align=True)
-            profiles.enabled = self.single_edges()
-            profiles.prop(self, "profile")
+            self.layout.prop(self, "profile")
             if self.profile in TENSION_PROFILES:
                 size_label = "Setback (mm)"
             elif self.profile == "CHORDAL":
                 size_label = "Chord Width (mm)"
             elif self.profile == "VARIABLE":
-                size_label = "Start Radius (mm)"
+                size_label = "All Radii (mm)" if self.joint_mode() else "Start Radius (mm)"
+                if not self.peers:
+                    self.layout.row(align=True).prop(self, "vary", expand=True)
         self.layout.prop(self, "distance", text=size_label)
         if self.kind == "PUSH_FACE":
             self.layout.prop(self, "merge_flush")
         if self.kind == "FILLET" and self.profile in TENSION_PROFILES:
             self.layout.prop(self, "tension", slider=True)
-        if self.kind == "FILLET" and self.profile == "VARIABLE":
+        if self.kind == "FILLET" and self.profile == "VARIABLE" and not self.joint_mode():
             self.layout.prop(self, "end_radius")
+        elif self.joint_mode():
+            if len(self.joints) > MAX_JOINT_FIELDS:
+                viewport_dialog.note(self.layout, "Drag the numbers at the joints", icon="INFO")
+            else:
+                for index, joint in enumerate(self.joints):
+                    if index % 2 == 0:
+                        row = self.layout.row(align=True)
+                    row.prop(joint, "radius", text=str(index + 1))
         preview = getattr(self, "dialog_preview", None)
         if (self.kind == "PUSH_FACE" and preview is not None
                 and preview.request == preview.completed and preview.result is not None
@@ -815,6 +965,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
             panel.title = "Resize Fillet" if self.edit_selected else FEATURES[self.kind][0]
         if preview := getattr(self, "dialog_preview", None):
             try:
+                self.sync_joints(context)
                 preview.queue_quick(context, self.dialog_request(context))
             except ERRORS as error:
                 preview.queue(None)
@@ -894,10 +1045,12 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                         self.preview_error = ""
             except ERRORS as error:
                 self.last_attempt, self.preview_error = amount, str(error)
-        if (panel := getattr(self, "held_panel", None)) is not None and not self.dragging_chamfer():
+        if (panel := getattr(self, "held_panel", None)) is not None:
+            kind, shown = ("CHAMFER", abs(amount)) if self.dragging_chamfer() else (self.kind, amount)
             try:
-                if panel.operator.kind == self.kind and panel.operator.distance != amount:
-                    panel.operator.distance = amount   # the held panel shows the dragged size
+                if panel.operator.kind == kind and panel.operator.distance != shown:
+                    panel.operator.distance = shown   # the held panel shows the dragged size
+                    panel.operator.show_joint_radii()
                     panel.area.tag_redraw()
             except ReferenceError:
                 self.held_panel = None
@@ -919,8 +1072,9 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         event = snapping.fine_event(self, event, self.mouse_start)
         mouse = Vector((event.mouse_x, event.mouse_y))
         delta = (mouse - self.mouse_start).dot(self.screen_to_mm)
-        if getattr(self, "grow_chamfer", False):
-            self.distance = min(-0.001, self.start_distance - round(delta, 2))
+        if self.pull < 0:
+            size = max(0.001, abs(self.start_distance) + self.side * round(delta, 2))
+            self.distance = math.copysign(size, self.start_distance)
         else:
             self.distance = self.start_distance + round(delta, 2)
         if self.kind == "FILLET" and snapping.modes(context, event) & snapping.GRID_MODES:
@@ -1024,13 +1178,14 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
         error = self.preview_error if self.last_attempt == self.distance else ""
         key = context.area.as_pointer()
         self.finish_drag(context)
-        _review_previews[key] = (settings, self.source_brep), result, error
+        _review_previews[key] = (settings, self.source_brep), result, error, self.released_side()
         try:
             bpy.ops.cad_workbench.direct_feature(
                 "INVOKE_DEFAULT", review=True, kind=settings["kind"], target=self.target,
                 distance=settings["distance"], face_set=self.face_set, merge_flush=self.merge_flush,
                 profile=self.profile, tension=self.tension,
                 end_radius=settings.get("end_radius", self.end_radius), clamp_size=self.clamp_size,
+                vary=self.vary, joint_data=self.joint_data,
                 overdrive=self.overdrive,
             )
         finally:
@@ -1040,9 +1195,9 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
     def finish_drag(self, context):
         from . import cad_ui, snapping
 
-        global _push_drag
-        if _push_drag is self:
-            _push_drag = None
+        global _arrow_drag
+        if _arrow_drag is self:
+            _arrow_drag = None
         snapping.show_axis_cue(context)
         if self.timer is not None:
             context.window_manager.event_timer_remove(self.timer)
@@ -1109,7 +1264,7 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                 typed = float(self.typed)
                 if math.isfinite(typed) and abs(typed) < 1e9:
                     # A typed size on a chamfer drag is the chamfer's distance.
-                    self.distance = -abs(typed) if getattr(self, "grow_chamfer", False) and typed else typed
+                    self.distance = -abs(typed) if self.start_distance < 0 and typed and self.kind == "FILLET" else typed
             except ValueError:
                 pass
         if self.kind == "FILLET" and self.edit_selected and self.distance < 0.001:
@@ -1150,6 +1305,10 @@ class CADWORKBENCH_OT_direct_feature(bpy.types.Operator):
                 self.tension = previous.get("tension", 0.5)
             if not self.properties.is_property_set("end_radius"):
                 self.end_radius = previous.get("end_radius", 2.0)
+            if not self.properties.is_property_set("joint_data"):
+                self.joint_data = saved_joints(previous)
+            if not self.properties.is_property_set("vary"):
+                self.vary = "JOINTS" if self.joint_data else "ENDS"
             if not self.properties.is_property_set("edge_set") and previous.get("edges"):
                 self.edge_set = json.dumps(previous["edges"])
         source = obj.cad_workbench_operand_a if obj is not None else bpy.data.objects.get(self.source or "")
@@ -1215,6 +1374,7 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
         self.arrow.line_width = 2.0
         self.arrow.scale_basis = 0.85
         self.arrow.use_draw_modal = True
+        direct.pin_arrow(self.arrow)
 
     def draw_prepare(self, context):
         from . import move_topology
@@ -1242,7 +1402,7 @@ class CADWORKBENCH_GGT_direct_feature(bpy.types.GizmoGroup):
         self.arrow.scale_basis = 0.5 if kind == "PUSH_FACE" and move_topology.cutout_rim(context) else 0.85
 
 
-CLASSES = (CADWORKBENCH_PG_fillet_options, CADWORKBENCH_OT_direct_feature, CADWORKBENCH_GGT_direct_feature)
+CLASSES = (CADWORKBENCH_PG_joint_radius, CADWORKBENCH_PG_fillet_options, CADWORKBENCH_OT_direct_feature, CADWORKBENCH_GGT_direct_feature)
 
 
 def register():

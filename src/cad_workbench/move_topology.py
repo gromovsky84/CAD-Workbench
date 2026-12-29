@@ -51,8 +51,10 @@ def picked_vertices(selection, obj):
 
 def selected_elements(context):
     """(body, edges, vertices) picked on the active solid, or None."""
+    from . import subd_body
+
     obj = context.active_object
-    if (not is_solid_body(obj) or not obj.select_get() or sketch_editor.session(context) is not None
+    if (not (is_solid_body(obj) or subd_body.moves_cage(context, obj)) or not obj.select_get() or sketch_editor.session(context) is not None
             or context.mode != "OBJECT"):
         return None
     selection = context.window_manager.cad_workbench_selection
@@ -541,6 +543,52 @@ class CADWORKBENCH_OT_move_topology(MoveElements, bpy.types.Operator):
         if found is None:
             return None, None
         return found[0], new_settings(context, *found, offset)
+
+    cage_points = None   # for a body made from a mesh: the picked points; the mesh is moved instead
+
+    def invoke(self, context, event):
+        from . import subd_body
+
+        found = selected_elements(context)
+        if found is None or not subd_body.moves_cage(context, found[0]):
+            return super().invoke(context, event)
+        # Moving the vertex itself would bend only the faces around it and break the smooth surface.
+        body, edges, vertices = found
+        model = viewport.geometry(context, body)
+        self.cage_points = [model.points[index - 1] for index in vertices] + [
+            model.edges[edge - 1][end] for edge in edges for end in (0, -1)]
+        self.source, self.area = body, context.area
+        if not self.drag_handle:
+            return self.move_cage(context)
+        # A plain click only picks the vertex.
+        self.start = event.mouse_x, event.mouse_y
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if self.cage_points is None:
+            return super().modal(context, event)
+        if event.type == "MOUSEMOVE":
+            limit = 3 * context.preferences.system.ui_scale
+            if max(abs(event.mouse_x - self.start[0]), abs(event.mouse_y - self.start[1])) < limit:
+                return {"RUNNING_MODAL"}
+            return self.move_cage(context)
+        if (event.type in {"ESC", "RIGHTMOUSE"} or event.type == "LEFTMOUSE" and event.value == "RELEASE"
+                or context.area != self.area):
+            return {"CANCELLED"}
+        return {"RUNNING_MODAL"}
+
+    def move_cage(self, context):
+        from . import subd_body
+
+        try:
+            subd_body.move_cage(context, self.source, self.cage_points, release=self.drag_handle,
+                                axis=None if self.axis_handle < 0 else self.axis_handle)
+        except (*ERRORS, RuntimeError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Editing the mesh of the body. Tab goes back to the body")
+        return {"FINISHED"}
 
     def locate(self, context, event):
         self.pivot = element_pivot(context, *selected_elements(context))

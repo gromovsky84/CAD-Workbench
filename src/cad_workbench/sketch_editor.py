@@ -1072,7 +1072,7 @@ class CADWORKBENCH_OT_edit_sketch(bpy.types.Operator):
 
         cad_interaction.clear_selection(context)
         cad_interaction.restore_selection_tool(context)
-        selection.mode = "POINT"
+        selection.mode = "AUTO"
         if not bpy.app.timers.is_registered(tick):
             bpy.app.timers.register(tick, first_interval=0.01)
         context.area.tag_redraw()
