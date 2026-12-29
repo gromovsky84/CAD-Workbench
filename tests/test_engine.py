@@ -3434,6 +3434,55 @@ def refit_edit(brep, face, refit, offsets=()):
                       "offsets": list(offsets)})
 
 
+@case("Edit Surface edge points: neighbours follow on a sloped block and a smooth Loft body, also large")
+def _():
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    def outline(points):
+        maker = BRepBuilderAPI_MakePolygon()
+        for point in points:
+            maker.Add(gp_Pnt(*point))
+        maker.Close()
+        return maker.Wire()
+
+    def edges_moved(shape, spot, offsets):
+        faces = list(engine.shape_faces(shape))
+        face = 1 + min(range(len(faces)), key=lambda i: center(faces[i]).Distance(gp_Pnt(*spot)))
+        brep = engine.pack_shape(shape)
+        net = engine.run({"action": "SURFACE_CONTROL_NET", "brep": brep, "face": face})
+        size = [len(net["poles"]), len(net["poles"][0])]
+        assert net["keep_boundary"] and not net["fixed"], net["fixed"]
+        result = call({"action": "EDIT_SURFACE", "brep": brep, "face": face, "size": size,
+                       "offsets": [(u % size[0], v % size[1], move) for u, v, move in offsets]})
+        assert result["solid"]
+        assert len(list(engine.shape_faces(engine.read_shape(result["brep"])))) == len(faces)
+
+    def center(face):
+        from OCP.BRepGProp import BRepGProp
+        from OCP.GProp import GProp_GProps
+
+        properties = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, properties)
+        return properties.CentreOfMass()
+
+    for k in (1.0, 20.0):
+        block = BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(outline(
+            [(0, 0, 0), (0, 100 * k, 0), (0, 100 * k, 80 * k), (0, 35 * k, 80 * k), (0, 0, 40 * k)])).Face(),
+            gp_Vec(100 * k, 0, 0)).Shape()
+        sections = BRepOffsetAPI_ThruSections(True, False)
+        for x, y, z in ((30, 20, 0), (45, 30, 30), (25, 15, 70)):
+            sections.AddWire(outline([(a * x * k, b * y * k, z * k) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]))
+        sections.Build()
+        move = (4 * k, -8 * k, 6 * k)
+        for point in ((-1, 1), (1, -1), (-1, -1)):   # inside two sides, and a corner
+            edges_moved(block, (50 * k, 67 * k, 80 * k), [(*point, move)])
+            edges_moved(sections.Shape(), (0, -28 * k, 35 * k), [(*point, move)])
+    return "sloped block and Loft: side and corner points, 100 mm and 2 m"
+
+
 @case("Edit Surface refit: sheet, box top and fillet face with Degree/Spans/Continuity/Flatness/Weight")
 def _():
     out = []

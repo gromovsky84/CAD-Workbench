@@ -4321,6 +4321,69 @@ def tangent_links(shape, excluded):
     return sorted(links)
 
 
+def cut_links(shape, edge_index, face_edges, excluded):
+    """Pairs of edges that continue one cut across the edge between two faces, for Alt-click loop selection.
+
+    A Loop Split or an imprinted contour bends where the body does, so its pieces are not tangent there. Where
+    four edges meet, the cut goes on in the one that shares no face with it. Only smooth edges are paired
+    (the surface runs on across them): a real corner of the body never leads the selection over it.
+    `face_edges` lists every face's edge numbers, as in preview()."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.BRepLProp import BRepLProp_SLProps
+    from OCP.TopAbs import TopAbs_REVERSED, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+
+    vertices, faces = shape_index(shape, TopAbs_VERTEX), list(shape_faces(shape))
+    incident, sides, smooth = {}, {}, {}
+    for index, numbers in enumerate(face_edges):
+        for number in numbers:
+            sides.setdefault(number, set()).add(index)
+    for number in range(1, edge_index.Extent() + 1):
+        edge = shape_cast("Edge")(edge_index.FindKey(number))
+        if number in excluded or number not in sides or BRep_Tool.Degenerated_s(edge):
+            continue
+        for vertex in {vertices.FindIndex(end) for end in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))
+                       if not end.IsNull()}:
+            incident.setdefault(vertex, []).append(number)
+
+    def is_smooth(number):
+        if number in smooth:
+            return smooth[number]
+        smooth[number] = False
+        if len(sides[number]) != 2:
+            return False
+        edge = shape_cast("Edge")(edge_index.FindKey(number))
+        pieces = []
+        for index in sides[number]:
+            face = faces[index]
+            pieces.append((BRepAdaptor_Surface(face, False), BRepAdaptor_Curve2d(edge, face),
+                           face.Orientation() == TopAbs_REVERSED))
+        for step in (0.1, 0.5, 0.9):
+            normals = []
+            for surface, curve, turned in pieces:
+                first, last = curve.FirstParameter(), curve.LastParameter()
+                uv = curve.Value(first + step * (last - first))
+                props = BRepLProp_SLProps(surface, uv.X(), uv.Y(), 1, 1e-7)
+                if not props.IsNormalDefined():
+                    return False
+                normals.append(props.Normal().Reversed() if turned else props.Normal())
+            if normals[0].Angle(normals[1]) > math.radians(1):
+                return False
+        smooth[number] = True
+        return True
+
+    links = set()
+    for around in incident.values():
+        if len(around) != 4:
+            continue
+        for number in around:
+            across = [other for other in around if other != number and not sides[number] & sides[other]]
+            if len(across) == 1 and number < across[0] and is_smooth(number) and is_smooth(across[0]):
+                links.add((number, across[0]))
+    return links
+
+
 def edge_adjacency(shape):
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
     from OCP.TopExp import TopExp
@@ -18514,6 +18577,36 @@ def refit_surface(spline, refit):
     return surface, deviation
 
 
+def _flat_net(face, area):
+    """A B-spline surface on a flat face with four corners whose sides do not run along the plane's U and V (a
+    trapezoid, a turned rectangle, curved sides), or None. The sides stay exactly on the face's edges."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.GProp import GProp_GProps
+
+    if BRepAdaptor_Surface(face).GetType() != GeomAbs_Plane:
+        return None
+    outer, inner = _face_wires(face)
+    if inner:
+        return None
+    edges, explorer = [], BRepTools_WireExplorer(outer, face)
+    while explorer.More():
+        edges.append(explorer.Current())
+        explorer.Next()
+    patch = _coons_patch(edges, shape_size(face), corners_only=True)
+    if patch is None:
+        return None
+    # A concave outline would fold the net over itself: its area then differs.
+    made, folded = BRepBuilderAPI_MakeFace(patch, SURFACE_TOLERANCE), GProp_GProps()
+    if not made.IsDone():
+        return None
+    BRepGProp.SurfaceProperties_s(made.Face(), folded)
+    return _spline_surface(patch) if math.isclose(area, folded.Mass(), rel_tol=1e-5, abs_tol=1e-8) else None
+
+
 def surface_controls(shape, face_index, refit=None):
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -18535,10 +18628,10 @@ def surface_controls(shape, face_index, refit=None):
     actual, full = GProp_GProps(), GProp_GProps()
     BRepGProp.SurfaceProperties_s(face, actual)
     BRepGProp.SurfaceProperties_s(rectangular, full)
-    if not math.isclose(actual.Mass(), full.Mass(), rel_tol=1e-5, abs_tol=1e-8):
+    if math.isclose(actual.Mass(), full.Mass(), rel_tol=1e-5, abs_tol=1e-8):
+        spline = GeomConvert.SurfaceToBSplineSurface_s(Geom_RectangularTrimmedSurface(surface, *bounds))
+    elif (spline := _flat_net(face, actual.Mass())) is None:
         raise ValueError("Edit Surface needs a face with a four-sided U/V boundary.")
-    trimmed = Geom_RectangularTrimmedSurface(surface, *bounds)
-    spline = GeomConvert.SurfaceToBSplineSurface_s(trimmed)
     if spline.IsUClosed() or spline.IsVClosed():
         raise ValueError("Split the surface at its seam to open the U/V control net before editing.")
     spline.IncreaseDegree(max(3, spline.UDegree()), max(3, spline.VDegree()))
@@ -18565,6 +18658,403 @@ def surface_controls(shape, face_index, refit=None):
         if len(vertices) == len(corner_keys) == 8 and abs(depth) > SURFACE_TOLERANCE:
             box_offset = normal.Multiplied(depth)
     return face, faces, spline, box_offset, (original, deviation)
+
+
+def _spline_surface(surface):
+    from OCP.Geom import Geom_BSplineSurface
+
+    return surface if isinstance(surface, Geom_BSplineSurface) else Geom_BSplineSurface.DownCast_s(surface)
+
+
+def _spline_curve(curve):
+    from OCP.Geom import Geom_BSplineCurve
+
+    return curve if isinstance(curve, Geom_BSplineCurve) else Geom_BSplineCurve.DownCast_s(curve)
+
+
+def _collapsed_controls(poles):
+    """(u, v) of the net's points on a side drawn together in one point (the tip of a three-sided face)."""
+    rows, columns = len(poles), len(poles[0])
+    found = []
+    for side in ([(0, v) for v in range(columns)], [(rows - 1, v) for v in range(columns)],
+                 [(u, 0) for u in range(rows)], [(u, columns - 1) for u in range(rows)]):
+        first = poles[side[0][0]][side[0][1]]
+        if all(first.Distance(poles[u][v]) <= SURFACE_TOLERANCE for u, v in side):
+            found.extend(side)
+    return [list(item) for item in sorted(set(found))]
+
+
+def _surface_side(surface, side):
+    """The curve along one side (U0, U1, V0 or V1) of a B-spline surface, as a B-spline."""
+    u0, u1, v0, v1 = surface.Bounds()
+    curve = (surface.UIso(u0 if side == "U0" else u1) if side[0] == "U"
+             else surface.VIso(v0 if side == "V0" else v1))
+    return _spline_curve(curve)
+
+
+def _curve_parameter(curve, point):
+    """(distance, parameter) of the curve's nearest point; the curve's ends count too."""
+    from OCP.GeomAPI import GeomAPI_ProjectPointOnCurve
+
+    found = [(point.Distance(curve.Value(t)), t) for t in (curve.FirstParameter(), curve.LastParameter())]
+    projected = GeomAPI_ProjectPointOnCurve(point, curve)
+    if projected.NbPoints():
+        found.append((projected.LowerDistance(), projected.LowerDistanceParameter()))
+    distance, parameter = min(found)
+    for reach, end in found[:2]:
+        if reach <= distance + 1e-9:
+            return reach, end   # exactly the end, not a hair before it
+    return distance, parameter
+
+
+def _curve_piece(curve, first, last):
+    """The curve between two parameters as a B-spline that runs from `first` to `last`, on parameters 0 to 1."""
+    from OCP.GeomConvert import GeomConvert
+
+    low, high = min(first, last), max(first, last)
+    piece = _spline_curve(curve.Copy())
+    if low > curve.FirstParameter() or high < curve.LastParameter():
+        piece = GeomConvert.SplitBSplineCurve_s(piece, low, high, 1e-12)
+    if last < first:
+        piece.Reverse()
+    start, span = piece.FirstParameter(), piece.LastParameter() - piece.FirstParameter()
+    knots = collection_type("real_array")(1, piece.NbKnots())
+    for index in range(1, piece.NbKnots() + 1):
+        knots.SetValue(index, 0.0 if index == 1 else 1.0 if index == piece.NbKnots()
+                       else (piece.Knot(index) - start) / span)
+    piece.SetKnots(knots)
+    return piece
+
+
+def _follow_boundary(shape, face, updated, before, after, sides, tolerance, *, drag=False):
+    """The body with `face` replaced by `updated`, whose sides in `sides` have moved: the edges on those sides
+    follow the new surface, the edges that end on them follow with that end, and the faces around are rebuilt on
+    their new outline. `before` and `after` are the face's surface without and with the moved points."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.GeomAbs import GeomAbs_Line
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.gp import gp_Vec
+
+    size = shape_size(shape)
+    precision = max(1e-6, 1e-7 * size)
+    edge_index, vertex_index = shape_index(shape, TopAbs_EDGE), shape_index(shape, TopAbs_VERTEX)
+    face_index = shape_index(shape, TopAbs_FACE)
+    curves = {side: (_surface_side(before, side), _surface_side(after, side)) for side in ("U0", "U1", "V0", "V1")}
+
+    def ends(edge):
+        """Vertex numbers at the curve's first and last parameter."""
+        return (vertex_index.FindIndex(TopExp.FirstVertex_s(edge)), vertex_index.FindIndex(TopExp.LastVertex_s(edge)))
+
+    new_edges, laid, places = {}, {}, {}   # places: vertex number -> its new position
+    for item in unique_shapes(face, TopAbs_EDGE):
+        edge = shape_cast("Edge")(item)
+        if BRep_Tool.Degenerated_s(edge):
+            continue
+        adaptor = BRepAdaptor_Curve(edge)
+        first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+        samples = [adaptor.Value(first + (last - first) * f) for f in (0.0, 0.31, 0.5, 0.77, 1.0)]
+        side = min(curves, key=lambda name: max(_curve_parameter(curves[name][0], spot)[0] for spot in samples))
+        if side not in sides:
+            continue
+        old, new = curves[side]
+        t0, t1 = (_curve_parameter(old, spot)[1] for spot in (samples[0], samples[-1]))
+        if abs(t1 - t0) < 1e-9:
+            raise ValueError("An edge of this face cannot follow the moved points.")
+        number, piece = edge_index.FindIndex(edge), _curve_piece(new, t0, t1)
+        made = BRepBuilderAPI_MakeEdge(piece)
+        if not made.IsDone():
+            raise ValueError("The move would collapse an edge to a point. Try a smaller distance.")
+        new_edges[number] = made.Edge(), "side"
+        laid[number] = _curve_piece(old, t0, t1), piece
+        for vertex, spot in zip(ends(edge), (piece.Value(0.0), piece.Value(1.0))):
+            places[vertex] = spot
+
+    vertex_edges, edge_faces = collection_type("shape_adjacency")(), collection_type("shape_adjacency")()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_VERTEX, TopAbs_EDGE, vertex_edges)
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, edge_faces)
+    for vertex in places:
+        for item in vertex_edges.FindFromKey(vertex_index.FindKey(vertex)):
+            edge, number = shape_cast("Edge")(item), edge_index.FindIndex(item)
+            if number in new_edges:
+                continue
+            if BRep_Tool.Degenerated_s(edge):
+                continue   # the tip of a three-sided face: that face is rebuilt without it
+            edge = shape_cast("Edge")(edge_index.FindKey(number))
+            adaptor = BRepAdaptor_Curve(edge)
+            first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+            start, end = adaptor.Value(first), adaptor.Value(last)
+            new_start, new_end = (places.get(at, spot) for at, spot in zip(ends(edge), (start, end)))
+            if max(start.Distance(new_start), end.Distance(new_end)) < 1e-9:
+                continue
+            if new_start.Distance(new_end) < MOVE_MIN_EDGE and start.Distance(end) >= MOVE_MIN_EDGE:
+                raise ValueError("The move would collapse an edge to a point. Try a smaller distance.")
+            none = gp_Vec(0, 0, 0)
+            old = _bent_curve(edge, first, last, none, none)
+            if adaptor.GetType() == GeomAbs_Line:
+                made = BRepBuilderAPI_MakeEdge(new_start, new_end)
+            else:
+                made = BRepBuilderAPI_MakeEdge(_bent_curve(edge, first, last, gp_Vec(start, new_start),
+                                                           gp_Vec(end, new_end)))
+            if not made.IsDone():
+                raise ValueError("Could not rebuild an edge after the move.")
+            new_edges[number] = made.Edge(), "rebuilt"
+            new = _bent_curve(edge, first, last, gp_Vec(start, new_start), gp_Vec(end, new_end))
+            laid[number] = tuple(_curve_piece(curve, curve.FirstParameter(), curve.LastParameter())
+                                 for curve in (old, new))
+
+    changed = {face_index.FindIndex(item) for number in new_edges
+               for item in edge_faces.FindFromKey(edge_index.FindKey(number))}
+    others = []
+    for number in range(1, face_index.Extent() + 1):
+        other = shape_cast("Face")(face_index.FindKey(number))
+        if other.IsSame(face):
+            continue
+        if number in changed:
+            other = _moved_face(other, False, edge_index, new_edges, None, precision, size,
+                                bend=lambda item, edges: _bent_face(item, edges, edge_index, laid, size))
+        others.append(other)
+    faces = [updated, *others]
+    if unique_shapes(shape, TopAbs_SOLID):
+        return _sew_moved_faces(faces, size, len(faces), check=not drag, tolerance=tolerance)
+
+    def open_edges(body):
+        found = collection_type("shape_adjacency")()
+        TopExp.MapShapesAndAncestors_s(body, TopAbs_EDGE, TopAbs_FACE, found)
+        return sum(found.FindFromIndex(index).Size() == 1 for index in range(1, found.Extent() + 1)
+                   if not BRep_Tool.Degenerated_s(shape_cast("Edge")(found.FindKey(index))))
+    result = sew_shapes(faces, tolerance)
+    if len(unique_shapes(result, TopAbs_FACE)) != len(faces) or open_edges(result) > open_edges(shape):
+        raise ValueError("The neighbouring surfaces could not follow the moved points. Try a smaller distance.")
+    return result
+
+
+def _plain_surface(spline, tolerance):
+    """The surface without weights, on few and even knots, or None where that strays further than `tolerance`."""
+    u0, u1, v0, v1 = spline.Bounds()
+    spots = [(u0 + (u1 - u0) * (i + 0.5) / 13, v0 + (v1 - v0) * (j + 0.5) / 13) for i in range(13) for j in range(13)]
+    for spans in (4, 8, 24):
+        fitted, deviation = refit_surface(spline, {"degree": (5, 5), "spans": (spans, spans), "continuity": "G0"})
+        if deviation <= tolerance and all(spline.Value(u, v).Distance(fitted.Value(u, v)) <= tolerance
+                                          for u, v in spots):
+            return fitted
+    return None
+
+
+def _shift_curve(side, old, new):
+    """How far each point of `side` (parameters 0 to 1) goes when `old`, the same line at any pace, becomes `new`:
+    a pair of curves on one set of knots whose control points differ by that shift."""
+    from OCP.GeomAPI import GeomAPI_Interpolate
+    from OCP.gp import gp_Pnt
+
+    count = 25   # its knots fall on those of _plain_surface()
+    points = collection_type("pnt_harray")(1, count)
+    paces = collection_type("real_harray")(1, count)
+    for index in range(count):
+        t = _curve_parameter(old, side.Value(index / (count - 1)))[1]
+        start, end = old.Value(t), new.Value(t)
+        points.SetValue(index + 1, gp_Pnt(end.X() - start.X(), end.Y() - start.Y(), end.Z() - start.Z()))
+        paces.SetValue(index + 1, index / (count - 1))
+    # Points that all coincide cannot be interpolated: count from a line instead, and take it off again.
+    base = [index / (count - 1) for index in range(count)]
+    for index, value in enumerate(base, 1):
+        spot = points.Value(index)
+        points.SetValue(index, gp_Pnt(spot.X() + value, spot.Y(), spot.Z()))
+    fitted = GeomAPI_Interpolate(points, paces, False, 1e-9)
+    fitted.Perform()
+    if not fitted.IsDone():
+        return None
+    moved = fitted.Curve()
+    still = _spline_curve(moved.Copy())
+    degree = still.Degree()
+    knots = [value for i in range(1, still.NbKnots() + 1) for value in [still.Knot(i)] * still.Multiplicity(i)]
+    for index in range(1, still.NbPoles() + 1):
+        still.SetPole(index, gp_Pnt(sum(knots[index:index + degree]) / degree, 0.0, 0.0))
+    return still, moved
+
+
+def _bent_face(face, outer_edges, edge_index, laid, size):
+    """_bend_face() with the control points as they are, else (a side runs along its edge at another pace, or with
+    other weights) with the shifts measured along the sides."""
+    bent = _bend_face(face, outer_edges, edge_index, laid, size, measured=False)
+    return bent if bent is not None else _bend_face(face, outer_edges, edge_index, laid, size, measured=True)
+
+
+def _bend_face(face, outer_edges, edge_index, laid, size, *, measured):
+    """A four-sided curved face bent to its new outline: its own surface with the control points moved, the shift
+    of the four sides blended across the inside, so a Loft or a round keeps its shape between them. None where the
+    face is not four-sided in U/V or its sides are divided otherwise than the edges (then a new patch is made)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepTools import BRepTools
+    from OCP.Geom import Geom_RectangularTrimmedSurface
+    from OCP.GeomConvert import GeomConvert
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.gp import gp_Vec
+
+    bounds = BRepTools.UVBounds_s(face)
+    surface = BRep_Tool.Surface_s(face)
+    whole = BRepBuilderAPI_MakeFace(surface, *bounds, SURFACE_TOLERANCE)
+    if not whole.IsDone():
+        return None
+    actual, full = GProp_GProps(), GProp_GProps()
+    BRepGProp.SurfaceProperties_s(face, actual)
+    BRepGProp.SurfaceProperties_s(whole.Face(), full)
+    if math.isclose(actual.Mass(), full.Mass(), rel_tol=1e-5, abs_tol=1e-8):
+        spline = GeomConvert.SurfaceToBSplineSurface_s(Geom_RectangularTrimmedSurface(surface, *bounds))
+    elif (spline := _flat_net(face, actual.Mass())) is None:
+        return None
+    if spline.IsUPeriodic():
+        spline.SetUNotPeriodic()
+    if spline.IsVPeriodic():
+        spline.SetVNotPeriodic()
+    if measured and (spline.IsURational() or spline.IsVRational()):
+        if (spline := _plain_surface(spline, SURFACE_TOLERANCE / 20)) is None:
+            return None
+    # Both directions on 0 to 1, so the knots of the sides can be taken over as they are.
+    for along_u, count in ((True, spline.NbUKnots()), (False, spline.NbVKnots())):
+        values = [spline.UKnot(i) if along_u else spline.VKnot(i) for i in range(1, count + 1)]
+        knots = collection_type("real_array")(1, count)
+        for index, value in enumerate(values, 1):
+            knots.SetValue(index, 1.0 if index == count else (value - values[0]) / (values[-1] - values[0]))
+        spline.SetUKnots(knots) if along_u else spline.SetVKnots(knots)
+
+    reach = max(SURFACE_TOLERANCE / 2 if measured else 1e-5, 2e-6 * size)
+    fractions = (0.0, 0.13, 0.31, 0.5, 0.68, 0.87, 1.0)
+    edges = [shape_cast("Edge")(item) for item in unique_shapes(face, TopAbs_EDGE)]
+    edges = [edge for edge in edges if not BRep_Tool.Degenerated_s(edge)]
+    moved, tips = {}, []   # side -> (old curve, new curve) in the side's direction, None where the side stays
+    for side in ("U0", "U1", "V0", "V1"):
+        curve = _surface_side(spline, side)
+        spots = [curve.Value(f) for f in fractions]
+        if all(spot.Distance(spots[0]) <= reach for spot in spots):
+            moved[side] = None   # a tip: it goes with the end of the sides that meet there
+            tips.append(side)
+            continue
+        found = []
+        for edge in edges:
+            adaptor = BRepAdaptor_Curve(edge)
+            first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+            if (max(_curve_parameter(curve, adaptor.Value(first + (last - first) * f))[0] for f in fractions) <= reach
+                    and abs(_curve_parameter(curve, adaptor.Value(first))[1]
+                            - _curve_parameter(curve, adaptor.Value(last))[1]) > 1e-3):
+                found.append(edge_index.FindIndex(edge))
+        if len(found) != 1:
+            return None
+        if found[0] not in laid:
+            moved[side] = None
+            continue
+        old, new = laid[found[0]]
+        if old.Value(0.0).Distance(spots[0]) > reach:
+            old, new = _curve_piece(old, 1.0, 0.0), _curve_piece(new, 1.0, 0.0)
+        if measured:
+            if (pair := _shift_curve(curve, old, new)) is None:
+                return None
+            moved[side] = pair
+            continue
+        if any(old.Value(f).Distance(spot) > reach for f, spot in zip(fractions, spots)):
+            return None   # the same line at another pace: its control points do not match the side's
+        moved[side] = old, new
+
+    # One degree and one set of knots for the surface and the curves on its sides.
+    def curve_knots(curve):
+        return [(curve.Knot(i), curve.Multiplicity(i)) for i in range(2, curve.NbKnots())]
+
+    degrees = [spline.UDegree(), spline.VDegree()]
+    for side, pair in moved.items():
+        if pair:
+            axis = side[0] == "U"   # the side at a constant U runs along V
+            degrees[axis] = max(degrees[axis], pair[0].Degree())
+    spline.IncreaseDegree(*degrees)
+    wanted = [[(spline.UKnot(i), spline.UMultiplicity(i)) for i in range(2, spline.NbUKnots())],
+              [(spline.VKnot(i), spline.VMultiplicity(i)) for i in range(2, spline.NbVKnots())]]
+    moved = {side: pair and tuple(_spline_curve(curve.Copy()) for curve in pair) for side, pair in moved.items()}
+    for side, pair in moved.items():
+        for curve in pair or ():
+            curve.IncreaseDegree(degrees[side[0] == "U"])
+        if pair:
+            wanted[side[0] == "U"].extend(curve_knots(pair[0]))
+    merged = []
+    for values in wanted:
+        knots = []
+        for value, multiplicity in sorted(values):
+            if knots and value - knots[-1][0] < 1e-9:
+                knots[-1][1] = max(knots[-1][1], multiplicity)
+            else:
+                knots.append([value, multiplicity])
+        merged.append(knots)
+    for value, multiplicity in merged[0]:
+        spline.InsertUKnot(value, multiplicity, 1e-9, False)
+    for value, multiplicity in merged[1]:
+        spline.InsertVKnot(value, multiplicity, 1e-9, False)
+    rows, columns = spline.NbUPoles(), spline.NbVPoles()
+    if rows * columns > 40000:
+        return None
+    shifts = {}
+    for side, pair in moved.items():
+        axis = side[0] == "U"
+        count = columns if axis else rows
+        if pair is None:
+            shifts[side] = [gp_Vec(0, 0, 0)] * count
+            continue
+        old, new = pair
+        for curve in pair:
+            for value, multiplicity in merged[axis]:
+                curve.InsertKnot(value, multiplicity, 1e-9, False)
+        if old.NbPoles() != count or new.NbPoles() != count:
+            return None
+        weights = [(spline.Weight(1 if side == "U0" else rows, i) if axis
+                    else spline.Weight(i, 1 if side == "V0" else columns)) / old.Weight(i) for i in range(1, count + 1)]
+        if max(weights) - min(weights) > 1e-6 * max(weights):
+            return None
+        shifts[side] = [gp_Vec(old.Pole(i), new.Pole(i)) for i in range(1, count + 1)]
+
+    def places(along_u, count, degree):
+        """Where along its direction (0 to 1) each control point acts most."""
+        knots = [value for i in range(1, (spline.NbUKnots() if along_u else spline.NbVKnots()) + 1)
+                 for value in [spline.UKnot(i) if along_u else spline.VKnot(i)]
+                 * (spline.UMultiplicity(i) if along_u else spline.VMultiplicity(i))]
+        return [sum(knots[i + 1:i + 1 + degree]) / degree for i in range(count)]
+    along_u, along_v = places(True, rows, spline.UDegree()), places(False, columns, spline.VDegree())
+    for side in tips:
+        across, end = ("V0", "V1") if side[0] == "U" else ("U0", "U1"), 0 if side[1] == "0" else -1
+        spare = next((name for name in across if name not in tips), None)
+        if spare is None:
+            return None
+        shifts[side] = [shifts[spare][end]] * len(shifts[side])
+    low_u, high_u, low_v, high_v = (shifts[side] for side in ("U0", "U1", "V0", "V1"))
+    corners = low_u[0], low_u[-1], high_u[0], high_u[-1]
+    if any(a.Subtracted(b).Magnitude() > 2 * reach for a, b in zip(corners, (low_v[0], high_v[0], low_v[-1],
+                                                                          high_v[-1]))):
+        return None
+    for i, s in enumerate(along_u):
+        for j, t in enumerate(along_v):
+            shift = gp_Vec(0, 0, 0)
+            for vector, share in ((low_u[j], 1 - s), (high_u[j], s), (low_v[i], 1 - t), (high_v[i], t),
+                                  (corners[0], -(1 - s) * (1 - t)), (corners[1], -(1 - s) * t),
+                                  (corners[2], -s * (1 - t)), (corners[3], -s * t)):
+                if share:
+                    shift.Add(vector.Multiplied(share))
+            if shift.Magnitude() > 1e-12:
+                spline.SetPole(i + 1, j + 1, spline.Pole(i + 1, j + 1).Translated(shift))
+    # The new sides must lie on the edges the other neighbours were given.
+    rims = [_surface_side(spline, side) for side in ("U0", "U1", "V0", "V1")]
+    for edge in outer_edges:
+        if BRep_Tool.Degenerated_s(edge):
+            continue
+        adaptor = BRepAdaptor_Curve(edge)
+        first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+        spots = [adaptor.Value(first + (last - first) * f) for f in fractions]
+        gap = min(max(_curve_parameter(rim, spot)[0] for spot in spots) for rim in rims)
+        if gap > max(SURFACE_TOLERANCE * 0.8 if measured else 1e-6, 1e-6 * size):
+            return None
+    made = BRepBuilderAPI_MakeFace(spline, SURFACE_TOLERANCE)
+    return made.Face() if made.IsDone() else None
 
 
 def deform_surface(request, *, control_net=False):
@@ -18597,17 +19087,24 @@ def deform_surface(request, *, control_net=False):
         tolerance = max(SURFACE_TOLERANCE, 2.5 * deviation)
     if control_net:
         return {"poles": [[list(point.Coord()) for point in row] for row in original],
-                "keep_boundary": keep_boundary, "degree": list(source[:2]),
+                "keep_boundary": keep_boundary, "fixed": _collapsed_controls(original) if keep_boundary else [],
+                "degree": list(source[:2]),
                 "spans": [source[2] - source[0], source[3] - source[1]], "deviation": deviation}
     if tuple(request["size"]) != (rows, columns):
         raise ValueError("The surface control net has changed since this edit.")
     if not request["offsets"] and not refit:
         return shape
+    before = _spline_surface(spline.Copy())
+    sides = set()   # sides of the net with a moved point; a corner belongs to two
+    fixed = set(map(tuple, _collapsed_controls(original))) if keep_boundary else ()
     for u, v, offset in request["offsets"]:
         if not (0 <= u < rows and 0 <= v < columns and len(offset) == 3 and all(map(math.isfinite, offset))):
             raise ValueError("Invalid surface control point.")
-        if keep_boundary and (u in {0, rows - 1} or v in {0, columns - 1}):
-            raise ValueError("Boundary points are fixed on this joined face.")
+        if (u, v) in fixed:
+            raise ValueError("The points of a side drawn together in one point stay fixed on a joined face.")
+        if keep_boundary:
+            sides.update(side for side, met in (("U0", u == 0), ("U1", u == rows - 1), ("V0", v == 0),
+                                                ("V1", v == columns - 1)) if met)
         spline.SetPole(u + 1, v + 1, original[u][v].Translated(gp_Vec(*offset)))
 
     def make_face(surface):
@@ -18621,6 +19118,8 @@ def deform_surface(request, *, control_net=False):
     updated = make_face(spline)
     if len(faces) == 1:
         return updated
+    if sides:
+        return _follow_boundary(shape, face, updated, before, spline, sides, tolerance, drag=bool(request.get("drag")))
     if box_offset is None:
         result = sew_shapes([updated, *(other for other in faces if not face.IsSame(other))], tolerance)
     else:
@@ -21547,6 +22046,11 @@ def preview(shape, deflection, angular_deflection=0.25, *, relative_limit=0, sha
         hidden_seams |= split_surface_edges(shape, edge_index)
     except Exception:   # display extra only: never lose the preview over it
         pass
+    links = tangent_links(shape, hidden_seams)
+    try:
+        links = sorted({*links, *cut_links(shape, edge_index, face_edges, hidden_seams)})
+    except Exception:   # selection extra only: never lose the preview over it
+        pass
     dimensions = cylinder_from_faces(faces) if topology["solid_count"] == 1 else None
     cylinder_data = {}
     if dimensions is not None:
@@ -21564,7 +22068,7 @@ def preview(shape, deflection, angular_deflection=0.25, *, relative_limit=0, sha
         "inner_loops": inner_wire_loops(shape, edge_index, seams),
         **({"surface_normals": surface_normals} if normals else {}),
         **({"surface_curvatures": surface_curvatures} if curvature else {}),
-        "seam_edges": sorted(hidden_seams), "edge_links": tangent_links(shape, hidden_seams),
+        "seam_edges": sorted(hidden_seams), "edge_links": links,
         **topology_preview(shape, deflection, edges), **topology, **cylinder_data,
     }
 
@@ -23967,7 +24471,8 @@ def _face_wires(face):
     return outer, inner
 
 
-def _moved_face(face, translate, edge_index, new_edges, offset, tolerance, size):
+def _moved_face(face, translate, edge_index, new_edges, offset, tolerance, size, *, bend=None):
+    from OCP.BRep import BRep_Tool
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
     from OCP.BRepTools import BRepTools_WireExplorer
     from OCP.gp import gp_Trsf
@@ -23998,7 +24503,9 @@ def _moved_face(face, translate, edge_index, new_edges, offset, tolerance, size)
         explorer = BRepTools_WireExplorer(wire, face)
         edges = []
         while explorer.More():
-            edges.append(replaced(explorer.Current()))
+            # A face bent with its neighbours may have its tip moved: the old tip is no part of the new outline.
+            if bend is None or not BRep_Tool.Degenerated_s(explorer.Current()):
+                edges.append(replaced(explorer.Current()))
             explorer.Next()
         return edges
 
@@ -24010,25 +24517,28 @@ def _moved_face(face, translate, edge_index, new_edges, offset, tolerance, size)
         return planar
     if inner_edges:
         raise ValueError("A face with holes would have to bend. Move the edges so that it stays flat.")
+    if bend is not None and (bent := bend(face, outer_edges)) is not None:
+        return bent
     ruled = _ruled_face(face, outer_edges, edge_index, tolerance)
     if ruled is not None:
         return ruled
     coons = _coons_face(outer_edges, size)
     if coons is not None:
         return coons
+    if bend is not None:
+        # Not a filling surface: on such outlines it swells far off the face, or crashes inside Open CASCADE.
+        raise ValueError("A neighbouring face could not follow the moved points. Try a smaller distance.")
     return _filled_face(face, outer_edges, size)
 
 
-def _coons_face(outer_edges, size):
-    """A Coons patch on the new boundary, cut into four sides at its sharpest corners: it holds the boundary
-    curves exactly, so the edges it shares with the neighbouring faces stay tight."""
+def _coons_patch(outer_edges, size, *, corners_only=False):
+    """The surface of a Coons patch on a closed row of edges, cut into four sides at its sharpest corners, or None.
+    `corners_only`: only for an outline with exactly four corners."""
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Curve
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
     from OCP.Geom import Geom_TrimmedCurve
     from OCP.GeomConvert import GeomConvert, GeomConvert_CompCurveToBSplineCurve
     from OCP.GeomFill import GeomFill_BSplineCurves, GeomFill_CoonsStyle
-    from OCP.ShapeFix import ShapeFix_Face
     from OCP.TopAbs import TopAbs_REVERSED
     from OCP.gp import gp_Pnt, gp_Vec
 
@@ -24055,6 +24565,8 @@ def _coons_face(outer_edges, size):
         incoming, outgoing = tangent(curve, True), tangent(curves[(index + 1) % len(curves)], False)
         angle = incoming.Angle(outgoing) if incoming.Magnitude() > 1e-12 and outgoing.Magnitude() > 1e-12 else math.pi
         turns.append((angle, index))
+    if corners_only and sum(angle > 0.02 for angle, _ in turns) != 4:
+        return None
     sides_wanted = 4 if len(curves) >= 4 else 3
     corners = sorted(index for _, index in sorted(turns, reverse=True)[:sides_wanted])
     sides = []
@@ -24080,8 +24592,20 @@ def _coons_face(outer_edges, size):
             side.IncreaseDegree(3)   # a Coons patch wants at least four poles a side
     try:
         filling = GeomFill_BSplineCurves(*sides, GeomFill_CoonsStyle)
-        patch = filling.Surface()
+        return filling.Surface()
     except Exception:   # noqa: BLE001 - OCCT raises Standard_Failure subclasses
+        return None
+
+
+def _coons_face(outer_edges, size):
+    """A Coons patch on the new boundary, cut into four sides at its sharpest corners: it holds the boundary
+    curves exactly, so the edges it shares with the neighbouring faces stay tight."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.ShapeFix import ShapeFix_Face
+
+    patch = _coons_patch(outer_edges, size)
+    if patch is None:
         return None
     wire = _make_wire(outer_edges)
     if wire is None:
@@ -24223,13 +24747,13 @@ def _filled_face(face, outer_edges, size):
     return shape_cast("Face")(filling.Shape())
 
 
-def _sew_moved_faces(faces, size, count, *, check=True):
+def _sew_moved_faces(faces, size, count, *, check=True, tolerance=0.0):
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
     from OCP.BRepLib import BRepLib
     from OCP.ShapeFix import ShapeFix_Solid
     from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL
 
-    sewing = BRepBuilderAPI_Sewing(max(1e-6, 1e-6 * size))
+    sewing = BRepBuilderAPI_Sewing(max(1e-6, 1e-6 * size, tolerance))
     for face in faces:
         sewing.Add(face)
     sewing.Perform()

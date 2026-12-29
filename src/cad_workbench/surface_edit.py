@@ -35,8 +35,11 @@ def selected_face(context):
     return None
 
 
-def request(brep, config):
-    return {"action": "EDIT_SURFACE", "brep": brep, **config}
+def request(brep, config, *, drag=False):
+    payload = {"action": "EDIT_SURFACE", "brep": brep, **config}
+    if drag:
+        payload["drag"] = True   # leaves out the slow check that the body does not cut through itself
+    return payload
 
 
 def selected_vertex(context):
@@ -177,7 +180,7 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
         self.area, self.workspace, self.scene = context.area, context.workspace, context.scene
         self.preview = operation_preview.OperationPreview(context, replace=(visible,), matrix=self.matrix)
         self.handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_net, (), "WINDOW", "POST_PIXEL")
-        suffix = " · Boundary fixed" if self.locked else ""
+        suffix = " · Neighbouring faces follow the edge points" if self.joined else ""
         title = "Move Vertex" if self.vertex else self.bl_label
         hint = ("X / Y / Z to constrain" if self.vertex else
                 "Drag points · Shift-click or drag a box to select several · A all · G move")
@@ -210,6 +213,8 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
         row.prop(self, "spans_u")
         row.prop(self, "spans_v")
         layout.prop(self, "weight")
+        if self.preview.error:
+            layout.label(text=self.preview.error, icon="ERROR")
 
     def refit_fields(self):
         return tuple(getattr(self, name) for name in REFIT_FIELDS)
@@ -236,7 +241,8 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
             self.selected = self.highlight = self.dragged = None
             self.picked, self.box = set(), None
         self.poles, self.size = poles, size
-        self.locked = info["keep_boundary"]
+        self.joined = info["keep_boundary"]   # other faces share the net's sides and follow them
+        self.fixed = {tuple(point) for point in info["fixed"]}   # the tip of a three-sided face
         self.deviation = info.get("deviation", 0.0)
 
     def check(self, context):
@@ -279,7 +285,7 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
         return badges
 
     def movable(self, u, v):
-        return not self.locked or (0 < u < self.size[0] - 1 and 0 < v < self.size[1] - 1)
+        return (u, v) not in self.fixed
 
     def world_point(self, u, v):
         point = self.poles[u][v]
@@ -371,7 +377,7 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
         delta = position - (self.poles[u][v] + (self.drag_starts.get((u, v)) or zero))
         for point, start in self.drag_starts.items():
             self.offsets[point] = (start or zero) + delta
-        self.preview.queue(request(self.brep, self.config()))
+        self.preview.queue(request(self.brep, self.config(), drag=self.joined))
 
     def begin_drag(self, point, mouse, *, latched=False):
         self.dragged = self.selected = point
@@ -425,6 +431,8 @@ class CADWORKBENCH_OT_edit_surface(bpy.types.Operator):
                         self.cancel(context)
                         return {"CANCELLED"}
                     return self.apply_edit(context)
+                if moved and self.joined:
+                    self.preview.queue(request(self.brep, self.config()))   # the full check, ready for OK
             elif event.type in {"X", "Y", "Z"} and event.value == "PRESS":
                 index = "XYZ".index(event.type)
                 self.axis = None if self.axis == index else index

@@ -1,4 +1,4 @@
-# CAD Workbench 0.4.75: User Guide
+# CAD Workbench 0.4.76: User Guide
 
 🇷🇺 [Русская версия](USER_GUIDE.ru.md)
 
@@ -30,7 +30,7 @@ In all panels, **Enter / right-click / OK** apply and **Esc** or **Cancel** canc
 | Action | How |
 |---|---|
 | Add or remove an edge or face | **Shift + left-click** (edges also on other bodies) |
-| Edge chain, cutout outline, surface border | **Alt + left-click** (add **Shift** to extend the selection) |
+| Edge chain, cutout outline, surface border, a whole cut round the body (**Loop Split**) | **Alt + left-click** (add **Shift** to extend the selection) |
 | Whole body | double-click in **Auto** mode |
 | Several elements at once | drag a box with the left button, or press **B** |
 | Similar faces or edges | **Select → Similar Faces / Parallel Faces / Same Surface Type / Similar Edges** |
@@ -119,7 +119,7 @@ Clicking empty space closes the settings of a History step and discards a previe
 - **Shell:** hollows a body. Select the faces to leave open (with none, the body stays closed and becomes hollow inside) and set **Thickness** with the arrow or a number: negative grows inward, positive outward.
 - **Cut / Split Body:** cuts a body or surface with a curve, plane, surface or another body. **Split Body** gives separate pieces, **Cut in Body** keeps one body with new edges, **Extend Tool** extends a cutting surface, **Swap Body and Tool** swaps the roles.
 - **Remove Face (Shift+X):** removes a face (or several selected ones) and leaves an open border.
-- **Edit Surface:** the control point net of a four-sided face. Drag points with the mouse or **G**; select with a box or **Shift**, **A** selects all. **Refit** rebuilds the face (**Spans**, **Degree**, **Continuity Free/G0/G1/G2**, **Flatness**). **OK**, **Enter** or **right-click** apply, **Cancel** or **Esc** cancels.
+- **Edit Surface:** the control point net of a four-sided face (a flat one may be a trapezoid or turned). Drag points with the mouse or **G**; select with a box or **Shift**, **A** selects all. Edge and corner points move too: the neighbouring faces of a body or a Loft follow. A neighbour with holes cannot bend, so move its edge within its plane. **Refit** rebuilds the face (**Spans**, **Degree**, **Continuity Free/G0/G1/G2**, **Flatness**). **OK**, **Enter** or **right-click** apply, **Cancel** or **Esc** cancels.
 
 ## 7. Surfaces (Modify: Surfaces)
 

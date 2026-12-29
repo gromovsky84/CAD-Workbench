@@ -11,7 +11,10 @@ A hybrid CAD add-on for Blender built on **Open CASCADE (OCCT)**: direct modelin
 - **Direct editing:** fillet (round, conic, G2, chordal, variable, Overdrive), chamfer, push face, change diameter, Move Edges / Vertices, Shell, remove face (several at once), control-point surface editing with refit.
 - **Splitting:** Loop Split (Ctrl+R), Split Face (Surface / View / Section modes), cut by curve, Cut / Split Body by curve, plane, surface or body.
 - **Surfaces:** loft (with guides, and G1/G2 from body edges), revolve, patch (G0/G1/G2, guides, quad sided), sew, thicken, pipe.
+- **Subdivision to CAD:** an exact body from a mesh with a Subdivision Surface modifier, linked to it for live editing.
 - **Bodies:** union / cut / intersection, Live Mirror (the copy follows the original), align, Extrude Region (separate / normals / direction, taper, inset), arrays (along curve, on surface, radial, rectangular).
+- **Exact transforms:** move and rotate by numbers (Transform CAD), also for curve points.
+- **Measure:** exact sizes, distances, angles, areas and volumes.
 - **Diagnostics:** zebra stripes, curvature maps (mean, Gaussian, min, max) and draft analysis on the exact surfaces.
 - **History:** edit any step and dependent steps rebuild; freeze, delete or accept history.
 - **Exchange:** STEP import/export, mesh copies for rendering.

@@ -478,7 +478,7 @@ class CopyGeometry(viewport.Geometry):
 class MeshCopyPreview:
     """The mesh the present settings give, shown in place of the body (a session of operation_preview)."""
 
-    continues, mirrors = frozenset(), None
+    continues, mirrors, ghosts = frozenset(), None, ()   # what operation_preview asks of a session while drawing
     TOO_DENSE = ", too dense to show"
 
     def __init__(self, context, obj):
